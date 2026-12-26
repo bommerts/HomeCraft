@@ -122,7 +122,7 @@ pub const CAD_WALLS: i32 = 219;
 pub const CAD_TERRAIN: i32 = 220;
 pub const IFC_OPEN: i32 = 221;
 pub const IFC_FILE: i32 = 222;
-pub const CHIEF_OPEN: i32 = 223;
+pub const BINARY_PLAN_OPEN: i32 = 223;
 pub const TRACE_FILE: i32 = 224;
 pub const PANORAMA_FILE: i32 = 225;
 pub const WALK_FILE: i32 = 226;
@@ -2388,7 +2388,7 @@ pub struct TabOrder {
 pub const PATH_CHARS: i32 = 32768;
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct ChiefReport {
+pub struct PlanImportReport {
     pub version: u32,
     pub skipped: i32,
     pub fitted: i32,

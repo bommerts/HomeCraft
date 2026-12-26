@@ -133,7 +133,7 @@ enum Command {
     CAD_TERRAIN,
     IFC_OPEN,
     IFC_FILE,
-    CHIEF_OPEN,
+    BINARY_PLAN_OPEN,
     TRACE_FILE,
     PANORAMA_FILE,
     WALK_FILE,
@@ -2627,10 +2627,10 @@ typedef struct {
     bool shifted, molding_varies;
     wchar_t product[128], build[64];
     const wchar_t *error;
-} ChiefReport;
-void chief_summary(const ChiefReport *report, Json *p, wchar_t summary[2048]);
-Json *parse_chief(const unsigned char *bytes, size_t size, ChiefReport *report);
-Json *read_chief(const wchar_t *path, ChiefReport *report);
+} PlanImportReport;
+void binary_plan_summary(const PlanImportReport *report, Json *p, wchar_t summary[2048]);
+Json *parse_binary_plan(const unsigned char *bytes, size_t size, PlanImportReport *report);
+Json *read_binary_plan(const wchar_t *path, PlanImportReport *report);
 bool write_pixels(FILE *f, BYTE *pixels, int width, int height);
 bool encode_pixels(FILE *f, BYTE *pixels, int width, int height, Json *options);
 bool write_webp(FILE *f, const BYTE *pixels, int width, int height, int quality);

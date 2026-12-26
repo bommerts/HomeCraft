@@ -1,9 +1,7 @@
 # Roadmap
 
-Features planned for HomeCraft. The app is modelled on Chief
-Architect Premier X18: its feature set and its interface (menus, toolbars,
-specification dialogs, view tabs, side windows, hotkeys). See
-[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md) for the interface specification.
+Completed and planned features for HomeCraft. See the
+[interface reference](docs/UI-REFERENCE.md) for menus, toolbars and hotkeys.
 
 ## Done
 
@@ -17,11 +15,11 @@ specification dialogs, view tabs, side windows, hotkeys). See
 - [x] First-person walk-through where walls stop you, plus a mini-map
 - [x] Undo and redo, `.house` files, autosave
 - [x] Native Windows desktop app in Rust with Win32 controls and OpenGL
-- [x] Chief Architect X18 interface: one menu bar (native in the desktop app),
+- [x] Desktop interface with a native menu bar,
       icon toolbars with flyouts and a Child Tool Palette, Tool Search, Edit
       Toolbar, right-click menus, view tabs and tiling, Library Browser,
       Project Browser, Active Layer Display Options, Specification dialogs
-      with live 3D preview, searchable Default Settings, Chief hotkeys, dark mode
+      with live 3D preview, searchable Default Settings, keyboard shortcuts, dark mode
 
 ### Structure
 

@@ -1,10 +1,6 @@
 # User interface reference
 
-This is the spec for the HomeCraft interface. Its menus, toolbars,
-hotkeys and workflows follow the conventions of Chief Architect Premier X18,
-so that people who know that product feel at home. The icons, text and code are
-written for this project. Chief Architect is a trademark of Chief Architect, Inc.;
-this project is not affiliated with or endorsed by Chief Architect, Inc.
+This guide describes the menus, toolbars, hotkeys and workflows in HomeCraft.
 
 This design reference dates from the Electron edition. Its implementation
 notes, file paths, command counts and missing-feature labels describe that
@@ -14,34 +10,29 @@ stage of development. The native Rust editor uses Win32 controls. See the
 
 ## 0. How to read this document
 
-**Source tags.** Each statement carries one of these tags:
+**Source tags** record how the original design was documented.
 
 | Tag | Meaning |
 |---|---|
-| **[M p.N]** | Read in the *Chief Architect Premier X18 Reference Manual*, page N. |
-| **[T]** | Read in the X18 *Tutorial Guide*. Its "Hotkeys used in this chapter" boxes list some default hotkeys. |
-| **[H]** | Read in X18's installed default hotkey file (`Hotkeys/UserHotkeys.xml`), joined by key with Chief's public default-hotkey list for the command names. The complete list of default keys (§5.1). |
-| **[N]** | Read in the X18 new-features list, changelog or update notes. |
-| **[I]** | **Inferred.** Not stated in the texts we have. It comes from familiarity with the Chief X-series UI (screenshots, earlier versions) or is a design decision made here. Check it against the running product when you can. Where an [I] item is a *decision* rather than a recollection, it says so. |
+| **[M p.N]** | Reference manual, page N. |
+| **[T]** | Tutorial guide. |
+| **[H]** | Default hotkey list (§5.1). |
+| **[N]** | Release notes. |
+| **[I]** | Inferred behaviour or a design decision. |
 
-The manual describes *what* each item does and *which menu it lives in*. It
-does **not** print the full menu order, the default toolbar layout or a
-complete hotkey table, because those appear only as screenshots. Menu and
-toolbar **order** below is therefore [I] unless an item is marked otherwise.
-The **membership** of each menu is [M]. Every item was found as a
-`Menu> Submenu> Item` path in the manual.
+Menu and toolbar order is inferred unless marked otherwise.
 
 **Mapping notation** (used in §2, §3 and §4):
 
 - `→ file.save` means one of our existing command ids (or tool ids) implements the item.
-- `→ OURS` marks one of our features that has no Chief equivalent, placed where Chief would naturally put it.
+- `→ OURS` marks a HomeCraft feature.
 - `MISSING (cheap: …)` means we lack the item and it can be built with existing APIs in about a day or less. The note says how.
-- `MISSING (skip)` means we lack it and will not build it now. The item is still shown, greyed out, so the menus *look* like Chief's (see the §2 rule).
+- `MISSING (skip)` marks a disabled item outside the current scope (§2).
 
 **Names used throughout**
 
-- *Tab* means a view window in the tabbed document area (Chief: "view window").
-- *Side window* means a dockable panel (Chief: Library Browser, Project Browser, …).
+- *Tab* means a view window in the tabbed document area.
+- *Side window* means a dockable panel (Library Browser, Project Browser, …).
 - *Parent button* means a toolbar button with a blue triangle that opens a family of *child tools*.
 - *Edit Toolbar* means the selection-dependent toolbar above the status bar.
 
@@ -53,7 +44,7 @@ The **membership** of each menu is [M]. Every item was found as a
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
-│ [icon] Chief-style title: "Sample House - [Floor Plan: Working Plan View] - Open 3D…" _ □ X │ title bar (native)
+│ [icon] Sample House - [Floor Plan: Working Plan View] - HomeCraft                _ □ X │ title bar (native)
 ├───────────────────────────────────────────────────────────────────────────────────────┤
 │ File Edit Build Terrain CAD Tools 3D View Window Library Account Help                  │ menu bar
 ├───────────────────────────────────────────────────────────────────────────────────────┤
@@ -81,7 +72,7 @@ The **membership** of each menu is [M]. Every item was found as a
 
 The pieces, top to bottom:
 
-1. **Title bar.** Native window frame [I]. In Electron keep `frame: true` (Windows) and set the title from the active tab: `<Document> - [<view type>: <view name>] - HomeCraft` [I]. Chief names the document and the view type, or the saved view's name if it has one, in every view window's title and tab [M p.181].
+1. **Title bar.** Native window frame [I]. In Electron keep `frame: true` (Windows) and set the title from the active tab: `<Document> - [<view type>: <view name>] - HomeCraft` [I]. Show the document and the view type, or the saved view's name if it has one, in every view window's title and tab [M p.181].
 2. **Menu bar** directly below the title bar [M p.18]. Items with an icon on the left also have a toolbar button. Default hotkeys are shown right-aligned [M p.18]. A submenu shows an arrow on its right [M p.18].
 3. **Toolbars** are docked at the top in **two rows** in the Default configuration [I]. Toolbars belong to *view types*: the toolbars in a plan view differ from those in a camera view, a layout or a Materials List [M p.158]. A tool that cannot be used in the current view is drawn pale grey [M p.158]. Every toolbar has a dotted grab bar on its left and can be docked to any side or floated [M p.161]. The button size defaults to 20 px [M p.160]. See §3.
 4. **Child Tool Palette.** A side window docked on the **left** by default [M p.158]. It shows the child tools of the last parent button pressed. It applies only when Preferences > Appearance > Toolbars is set to *Child Tool Palette*. The other mode is *Drop Down*, where an arrow beside a parent button opens a list [M p.125]. **Decision [I]:** ship *Child Tool Palette* as the default and support both.
@@ -108,7 +99,7 @@ The full button list with icons is in §3. Summary:
 
 ### 1.3 View tabs (tabbed document interface)
 
-- Chief opens view windows as **tabs by default** [M p.181]. Each tab shows an **icon for its view type** (the same icons as in the Project Browser), the **file name, view type and view name**, and a **close ×** [M p.181].
+- Open view windows as **tabs by default** [M p.181]. Each tab shows an **icon for its view type** (the same icons as in the Project Browser), the **file name, view type and view name**, and a **close ×** [M p.181].
 - Hovering a tab shows the full path of the file [M p.181].
 - Click a tab to activate it. **Middle-click a tab to close it** [M p.15, p.187]. Tabs can be reordered by dragging. When the tabs overflow, left and right **scroll arrows** appear [M p.181].
 - **How views open as tabs:**
@@ -126,7 +117,7 @@ The full button list with icons is in §3. Summary:
   - **Swap Views** (F7) toggles between the two most recent views.
   - **Select Next Tab** / **Select Previous Tab** are Ctrl+Tab and Ctrl+Shift+Tab.
   - The bottom of the Window menu lists the open views with a check mark beside the active one. With more than 8 open, **More Windows…** opens a Select Window dialog [M p.182–183].
-  - X18 adds a **Select Current Tab** toolbar drop-down listing all open views [N].
+  - The **Select Current Tab** toolbar drop-down lists all open views [N].
 - **Closing:** Ctrl+W or Ctrl+F4 closes the active view. File > Close All 3D Views and File > Close All Views close many at once [M p.187].
 - **How this replaces our layouts:**
   - Our layout `split` becomes *Window > Tile Vertically* of a Floor Plan tab and a 3D tab.
@@ -156,7 +147,7 @@ General behaviour [M p.17]:
 | **Active Layer Display Options** | right [M p.211] | no [I] | View > Active Layer Display Options |
 | **Action History** | right [M p.317] | no | View > Action History. MISSING (cheap: list of undo-stack labels, click to roll back) |
 | **Walkthrough Preview** | right | no | View > Walkthrough Preview, 3D > Walkthroughs, Edit Toolbar on a path (cameras/preview.ts) |
-| *Object Properties* (OURS) | right, tabbed with the others | **no** | Our current Properties panel, kept as an optional side window. Chief edits objects through Specification dialogs (§8) |
+| *Object Properties* (OURS) | right, tabbed with the others | **no** | Our current Properties panel, kept as an optional side window. Edit objects through Specification dialogs (§8) |
 
 ### 1.5 Edit Toolbar placement
 
@@ -199,16 +190,16 @@ object or edit handle opens Help on that topic [M p.33].
 **Top-level order:** **File · Edit · Build · Terrain · CAD · Tools · 3D · View · Window · Library · Account · Help**. (Our app omits Account: it has no licensing or online account.)
 
 - All twelve menus exist [M]. Each is used as a `Menu>` path prefix in the manual: File 126×, Build 158×, Tools 138×, Edit 95×, CAD 91×, 3D 86×, View 52×, Terrain 38×, Window 23×, Library 10×, Help 9×, Account 5×.
-- The order is [I]. It follows the long-standing Chief/Home Designer sequence `File Edit Build Terrain CAD Tools 3D View Window Help`, with Library and Account inserted before Help. (`ca-x18-reference.md` lists `… Tools, 3D, CAD, View …`. If a screenshot settles it, change only `MENU_ORDER`.)
+- The order is inferred [I] and set by `MENU_ORDER`.
 - On macOS the app menu ("HomeCraft") comes first and holds About, Preferences and Quit [M p.123].
 
 **Rules for Agent A**
 
 - Our menu bar must contain exactly these menus. `Openings`, `Interior`, `Electrical`, `Site` and `Annotate` disappear: their items move to the places shown.
-- Show `MISSING (skip)` items **disabled** (greyed) so the menus look like Chief's. Hide only items marked *hidden*. `MISSING (cheap)` items are disabled until someone builds them.
+- Show `MISSING (skip)` items **disabled** (greyed). Hide only items marked *hidden*. `MISSING (cheap)` items are disabled until someone builds them.
 - Each item shows its toolbar icon on the left, if it has one [M p.18, p.125] (Preferences > Appearance > Menus > Show Icons). The hotkey is right-aligned. A submenu shows ▸.
 - Separators are shown as `———`.
-- Hotkeys in **bold** are Chief defaults confirmed in [M]/[T]/[H]. Others are [I] or ours. §5.1 is the complete default list.
+- Hotkeys in **bold** are defaults confirmed in [M]/[T]/[H]. Others are [I] or ours. §5.1 is the complete default list.
 
 ### 2.1 File
 
@@ -218,7 +209,7 @@ object or edit handle opens Help on that topic [M p.33].
 | ——— | | |
 | New Plan | Ctrl+N [I] | → `file.new` |
 | New Layout | | MISSING (cheap: opens an empty Layout tab; the layout feature already stores sheets) |
-| New Project | | MISSING (skip: Chief Project Management) |
+| New Project | | MISSING (skip: project management) |
 | Templates ▸ New Plan From Template… | | → `templates.new` |
 | Templates ▸ Save as Template… | | → `templates.save` |
 | Templates ▸ Save Defaults as My Defaults | | → `templates.saveDefaults` (OURS) |
@@ -259,7 +250,7 @@ object or edit handle opens Help on that topic [M p.33].
 | Item | Mapping |
 |---|---|
 | Import Drawing (DWG/DXF)… | → `cad.import` |
-| Import IFC (BIM)… | → `ifc.import` (OURS, Chief has no IFC; placed right after Import Drawing) |
+| Import IFC (BIM)… | → `ifc.import` (OURS, placed right after Import Drawing) |
 | Import PDF… | MISSING (skip) |
 | Import Picture… | MISSING (cheap: image as a scalable CAD underlay object) |
 | Import 3D Symbol… | MISSING (cheap: three.js OBJ/GLTF loaders into a library object) |
@@ -267,7 +258,7 @@ object or edit handle opens Help on that topic [M p.33].
 | Import Backdrop… | MISSING (skip) |
 | Import Metafile… · Import Line Styles… · Import Patterns… | MISSING (skip) |
 | Terrain Data… | → `site.importTerrainData` (CSV, TXT, XYZ and P,N,E,Z,D points) |
-| GPS Data… · Import Room Planner File… · Import Chief As-Built File… | MISSING (skip) |
+| GPS Data… · Import Room Planner File… | MISSING (skip) |
 | Import Settings… | → `templates.importDefaults` |
 | Legacy Settings Import ▸ | MISSING (skip) |
 | Hotkeys… | MISSING (cheap, with Customize Hotkeys) |
@@ -281,9 +272,8 @@ object or edit handle opens Help on that topic [M p.33].
 | Export PDF… | → `layout.exportPlanPdf` (plan tab), `layout.exportSheetsPdf` / `layout.exportSheetPdf` (layout tab: one dialog with All Pages / Current Page) |
 | Export Picture… | → `cad.exportPlanImage` (plan tab), `cad.export3dImage` / `rendering.saveImage` (3D tab; merge into one dialog) |
 | Export Metafile… | MISSING (skip) |
-| 3D Model ▸ (3DS / COLLADA / STL / 3D DWG/DXF in Chief) | → `cad.export3d` (one dialog; our extra formats glTF/OBJ/USDZ are OURS) |
+| 3D Model ▸ (3DS / COLLADA / STL / 3D DWG/DXF) | → `cad.export3d` (one dialog; our extra formats glTF/OBJ/USDZ are OURS) |
 | Export 360 Panorama… | → `cameras.panorama` |
-| Export Chief Architect 3D Viewer File… | MISSING (skip) |
 | Export All Wall Framing… · Thermal Envelope Data… | MISSING (skip) |
 | Hotkeys… | MISSING (cheap) |
 
@@ -296,8 +286,8 @@ object or edit handle opens Help on that topic [M p.33].
 | ——— | | |
 | Cut | **Ctrl+X** [M p.198] | → `edit.cut` |
 | Copy | **Ctrl+C** [M p.198] | → `edit.copy` |
-| Paste ▸ Paste | **Ctrl+V** [M p.198] | → `edit.paste`. Chief enters *Paste mode*: you then click where to paste [M p.198]. Match this. |
-| Paste ▸ Paste Hold Position | **Ctrl+Alt+V** [H] (the tutorial shows Alt+Shift+V, which X18's file gives to Paste Special) | → `edit.pasteHold` |
+| Paste ▸ Paste | **Ctrl+V** [M p.198] | → `edit.paste`. Click in the drawing to place the pasted item [M p.198]. |
+| Paste ▸ Paste Hold Position | **Ctrl+Alt+V** [H] | → `edit.pasteHold` |
 | Paste ▸ Paste Special… | **Alt+Shift+V** [H] | MISSING (skip; greyed as `edit.pasteSpecial`) |
 | Paste ▸ Duplicate | (none: Ctrl+D is Make Parallel/Perpendicular [H]) | → `edit.duplicate` (OURS) |
 | Delete | **Delete** [M p.170] | → `edit.delete` |
@@ -310,7 +300,7 @@ object or edit handle opens Help on that topic [M p.33].
 | ——— | | |
 | Edit Behaviors ▸ Default · Alternate · Move · Resize · Concentric · Fillet · ——— · Connect CAD Segments · Rotate/Resize About Current Point | | MISSING (cheap for Default / Alternate / Move; skip the rest). See §6. |
 | Arc Creation Modes ▸ Free Form Arc · Center/Radius/End · Start/End/On Arc · Start/Tangent/End · Arc About Center | | → `cad.arcMode.free\|center\|startEndOn\|tangent\|about` (preference `arcCreationMode`, Free Form by default; CAD > Arcs > Draw Arc follows it) |
-| Snap Settings ▸ Object Snaps · Angle Snaps · Grid Snaps · Bumping/Pushing (each lists its hotkey on the right [M p.190]) | Grid **Ctrl+F9** [M p.194][H] (the tutorial names F10 for Angle Snaps; X18's file has no F10 key) | MISSING (cheap: global toggles fed into `SnapOptions`; also add toolbar toggles) |
+| Snap Settings ▸ Object Snaps · Angle Snaps · Grid Snaps · Bumping/Pushing (each lists its hotkey on the right [M p.190]) | Grid **Ctrl+F9** [M p.194][H] | MISSING (cheap: global toggles fed into `SnapOptions`; also add toolbar toggles) |
 | ——— | | |
 | Find/Replace Text… | | → `edit.findReplace` (text, callouts, markers, notes, schedules, revision clouds and dimension text) |
 | Replace Fonts… · Start Dictation (Mac) | | MISSING (skip) |
@@ -321,8 +311,7 @@ object or edit handle opens Help on that topic [M p.33].
 
 ### 2.3 Build
 
-The order of the submenus is [I]. Plumbing and HVAC is OURS: Chief has no MEP
-drawing tools, so it goes right after Electrical.
+The submenu order is inferred [I]. Plumbing and HVAC follows Electrical.
 
 | Item | Mapping |
 |---|---|
@@ -402,7 +391,7 @@ drawing tools, so it goes right after Electrical.
 | Insert New Floor… | → `levels.addBelow` |
 | Exchange With Floor Above · Exchange With Floor Below | MISSING (cheap: swap levels and restack) |
 | Delete Current Floor | → `levels.delete` |
-| Floor Defaults… (Chief: double-click the Floor parent button, or Default Settings > Floors and Rooms) | → `levels.settings` |
+| Floor Defaults… (double-click the Floor parent button, or Default Settings > Floors and Rooms) | → `levels.settings` |
 | ——— Build Foundation… | → `foundation.build` |
 | Auto Rebuild Foundation | → `foundation.auto` (OURS toggle) |
 | Select Foundation | → `foundation.select` (OURS) |
@@ -463,7 +452,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | **Driveway ▸** Straight · Spline · Polyline Driveway | → `site-driveway`, `site-driveway-spline`, `site-driveway-polyline` |
 | **Sidewalk ▸** Straight · Spline · Polyline Sidewalk | → `site-sidewalk`, `site-sidewalk-spline`, `site-sidewalk-polyline` |
 | **Sidewalk ▸** Garden Path | → `site-path` (OURS) |
-| Property Line | → `site-property-line` (OURS; Chief draws a CAD line on the *Property Lines* layer) |
+| Property Line | → `site-property-line` (OURS) |
 | ——— **Plant ▸** Plant Chooser… · Create Plant Image… | → `plants.chooser`, `plants.createImage` |
 | Grow All Plants… | → `plants.growth` |
 | Plant Library | → `plants.library` (OURS alias) |
@@ -694,7 +683,7 @@ These are the Window and Zoom tools [M p.181–186].
 |---|---|
 | Get Additional Content · Install Core Content · Update Library Catalogs | MISSING (skip: online catalogs) |
 | Import Library… | MISSING (cheap: import a JSON catalog into the User Catalog) |
-| ——— **Quick Place ▸** (OURS; Chief places these only from the Library Browser) | |
+| **Quick Place ▸** (OURS) | |
 | Quick Place ▸ Appliances ▸ Refrigerator · Range · Cooktop · Wall Oven · Microwave · Dishwasher · Range Hood · Washer · Dryer · More in the Library… | → `fixtures.place.fx-fridge-french-36`, `…fx-range-gas-30`, `…fx-cooktop-gas-30`, `…fx-wall-oven-double-30`, `…fx-microwave-otr-30`, `…fx-dishwasher-24`, `…fx-hood-wall-30`, `…fx-washer-front-27`, `…fx-dryer-front-27`, `fixtures.library.appliances` |
 | Quick Place ▸ Bath and Kitchen Fixtures ▸ Toilet · Bathtub · Shower · Bathroom Sink · Kitchen Sink · More… | → `fixtures.place.fx-toilet-elongated`, `…fx-tub-alcove-60x30`, `…fx-shower-48x36`, `…fx-sink-pedestal`, `…fx-sink-kitchen-double-33`, `fixtures.library.plumbing-fixtures` |
 | Quick Place ▸ Fireplaces ▸ Masonry Fireplace · Corner Fireplace · Zero-Clearance Fireplace · Linear Gas Fireplace · Wood Stove · More… | → `fixtures.place.fx-fireplace-masonry`, `…fx-fireplace-corner`, `…fx-fireplace-zero-clearance`, `…fx-fireplace-linear-60`, `…fx-wood-stove`, `fixtures.library.fireplaces` |
@@ -713,7 +702,7 @@ These are the Window and Zoom tools [M p.181–186].
 |---|---|---|
 | Launch Help | **F1** [M p.33][T] | → `help.launch` (F1); the hotkey list (`help.keys`) is Tools > Toolbars and Hotkeys > Create Hotkey List. |
 | View Reference Manual · View Tutorial Guide · View Online Help Videos | | MISSING (cheap: links to our docs; skip the videos) |
-| ——— Technical Support · ChiefTalk · Export Logs | | MISSING (skip; Export Logs is cheap in Electron) |
+| Technical Support · Export Logs | | MISSING (skip) |
 | Download Program Updates | | MISSING (skip) |
 | Visit … Web Site | | MISSING (cheap link) |
 | ——— About HomeCraft | | → `help.about` |
@@ -759,9 +748,9 @@ These are all [M p.158–166].
 ### 3.2 Default configuration, plan view: every button in order
 
 The order and the per-row grouping are [I]. The tools and the parent/child
-families are [M], except where marked OURS. The icon notes describe Chief's
+families are [M], except where marked OURS. The icon notes describe the
 motif for the icon designer. Draw every icon at 20×20 and 16×16, in a light
-and a dark set (X18 ships dark-mode toolbar images [N]).
+and a dark set [N].
 
 **Row 1: Standard · Edit · View · Floor · 3D · Snaps · Saved Plan View · Tool Search**
 
@@ -862,7 +851,7 @@ The behaviour is [M p.19].
 - A text field in the default configuration, **right-aligned on row 1** [I].
 - Typing opens a **drop-down list under the field** that updates as you type. It matches **tool names and tool descriptions**.
 - Clicking a result activates that tool or runs that command.
-- A custom hotkey can focus the field. Chief ships no default for this, and neither do we: Ctrl+F is X18's Build Foundation [H].
+- Tool Search has no default hotkey. Ctrl+F opens Build Foundation [H].
 - In Child Tool Palette mode, results include parent tools. Clicking a parent shows its family in the palette. In Drop Down mode, parents are excluded [M p.20].
 - **Our data:** search `commands` and `tools`, using their label plus a new optional `description` field. Each result row shows the icon, the label, the menu path in grey ("Build › Door") and the hotkey on the right. Keyboard: ↑ ↓ to move, Enter to run, Esc to close.
 
@@ -903,7 +892,7 @@ Do not edit 60 feature files.
   `registerEditTool({ id, label, icon, order, types: string[] | '*', multi?: boolean, views?: ('plan'|'3d')[], enabled?(app, refs), run(app, refs) })`.
   Features register object-specific tools there. The common tools below are registered by core (Agent B).
 
-### 4.2 Common buttons (any selection), in Chief's order
+### 4.2 Common buttons (any selection)
 
 The order is [M p.264], taken from the line-based object list, which is the longest. Support status uses today's `EntityType` hooks (Appendix B).
 
@@ -932,18 +921,18 @@ The order is [M p.264], taken from the line-based object list, which is the long
 | 20 | **Calculate Materials From Selection** | | → `estimating.selection` |
 | 21 | **Fence Select** · Add to Style Palette · Build Framing for Selected | | MISSING (skip) |
 
-**Not in Chief's Edit Toolbar.** Do not add any of these as buttons.
+**Outside the Edit Toolbar.** Do not add any of these as buttons.
 
 - **Rotate.** Use the triangular Rotate *handle* [M p.24] or Transform/Replicate.
-- **Group.** Chief uses Make CAD Block / Make Architectural Block [M p.1057], MISSING (skip).
-- **Lock.** Chief locks *layers*: the Lock column in Layer Display Options [M p.208]. X18 adds wall-end locks [N].
+- **Group.** Make CAD Block / Make Architectural Block [M p.1057], MISSING (skip).
+- **Lock.** Use the Lock column in Layer Display Options [M p.208] or wall-end locks [N].
 - **Layer…** is "Object Layer Properties".
 
 ### 4.3 Object-specific buttons
 
 These appear between rows 11 and 12 above.
 
-| Object (our entity type) | Chief buttons [M] | Mapping / support |
+| Object (our entity type) | Buttons [M] | Mapping / support |
 |---|---|---|
 | **Wall** (`wall`) | **Add Break** (hotkey **3** [T][H]; the legacy Wall Break tool, which needs no selection, is **Ctrl+B** [M p.375][H]) | → `edit.addBreak`; Ctrl+B → tool `edit-break-wall` |
 | | **Reverse Layers** | → `wallTypes.reverseLayers` |
@@ -998,7 +987,7 @@ These appear between rows 11 and 12 above.
 
 ### 4.4 Contextual menus
 
-- **On a selected object:** the same entries as its Edit Toolbar, in the same order, each with its icon. Sub-modes and flyouts become submenus [M p.19]. **Decision [I]:** put **Cut · Copy · Paste** as a group at the top. This matches Windows convention and Chief's plan view menu [M p.19 figure].
+- **On a selected object:** the same entries as its Edit Toolbar, in the same order, each with its icon. Sub-modes and flyouts become submenus [M p.19]. **Decision [I]:** put **Cut · Copy · Paste** as a group at the top. This matches Windows convention.
 - **On empty plan space** [M p.19, p.184; contents I]:
   - Paste, Paste Hold Position
   - ———
@@ -1017,181 +1006,170 @@ These appear between rows 11 and 12 above.
 
 ## 5. Default hotkeys
 
-### 5.1 Chief X18 defaults
+### 5.1 Default shortcuts
 
-**The default keys are X18's own.** They come from the hotkey file X18
-installs, `Hotkeys/UserHotkeys.xml` (129 command numbers on 125 keys),
-joined by key with Chief's public default-hotkey list for the command names
-**[H]**. The number in brackets is the X18 command number. The manual and
-the tutorial confirm many of them ([M], [T]). Chief has **many single-letter
-defaults** (W Draw Line, Q Roof Plane, T Soffit, the 3D camera letters...);
-an earlier version of this section said it had none, which was wrong.
+Single-letter shortcuts include W for Draw Line, Q for Roof Plane and T for Soffit.
 
 Our keymap is `DEFAULT_KEYMAP` in `core/ui/hotkeys.ts`. An id nobody has
 registered yet keeps its key reserved and shows greyed in the menus with
-its hotkey. *Where* is Chief's "Tool Available In": keys of tools and Edit
-Toolbar actions work where the tool or action does; the others work in
+its hotkey. *Where* lists the views where each key works. Tools and Edit
+Toolbar actions follow their view scope. Other commands work in
 every view unless a view is named.
 
 **File**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **Ctrl+N** | New Plan [101, 23958] | | `file.new` |
-| **Ctrl+Shift+N** | New Layout [23959] (name inferred from the number) | | `file.newLayout` |
-| **Ctrl+O** | Open Plan [102] | | `file.open` |
-| **Ctrl+S** | Save [105] [M p.70] | | `file.save` |
-| **Ctrl+W** | Close View [115] [M p.187] | | `window.closeView` (`cameras.exitView`) |
-| **Shift+F3** | Import Drawing (DWG, DXF) [263] | | `cad.import` |
-| **Shift+F4** | Export Current View (DWG, DXF) [106] | | `cad.exportDxf` |
-| **Ctrl+U** | Send to Layout [112] | | `layout.sendToLayout` |
-| **Ctrl+P** | Print [109] | | `layout.print` |
-| **Alt+F2** | Print Preview [20105] | | `file.printPreview` |
+| **Ctrl+N** | New Plan | | `file.new` |
+| **Ctrl+Shift+N** | New Layout [I] | | `file.newLayout` |
+| **Ctrl+O** | Open Plan | | `file.open` |
+| **Ctrl+S** | Save [M p.70] | | `file.save` |
+| **Ctrl+W** | Close View [M p.187] | | `window.closeView` (`cameras.exitView`) |
+| **Shift+F3** | Import Drawing (DWG, DXF) | | `cad.import` |
+| **Shift+F4** | Export Current View (DWG, DXF) | | `cad.exportDxf` |
+| **Ctrl+U** | Send to Layout | | `layout.sendToLayout` |
+| **Ctrl+P** | Print | | `layout.print` |
+| **Alt+F2** | Print Preview | | `file.printPreview` |
 
 **Edit**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **Ctrl+Z / Ctrl+Y** | Undo [655] / Redo [667] [M p.316] | | `edit.undo` / `edit.redo` |
-| **Ctrl+X / Ctrl+C / Ctrl+V** | Cut / Copy / Paste [20194–20196] [M p.198] | | `edit.cut` / `edit.copy` / `edit.paste` |
-| **Ctrl+Alt+V** | Paste Hold Position [20199] (the tutorial shows Alt+Shift+V; the X18 file wins) | | `edit.pasteHold` |
-| **Alt+Shift+V** | Paste Special [20200] | | MISSING (`edit.pasteSpecial`, greyed) |
-| **Ctrl+Alt+C** | Copy/Paste edit tool [652] | selection | edit tool `edit.copyPaste` |
-| **Del** | Delete [654] (cannot be reassigned [M p.170]) | | `edit.delete` |
-| **Ctrl+Space** | Delete Objects [644] | plan, 3D | `edit.deleteObjects` |
-| **Ctrl+A** | Select All [23428] [M p.261] | | `edit.selectAll` |
-| **Space** | Select Objects [359] [M p.258][T] | every view | tool `select` |
-| **Tab** | Select Next Object [650] [M p.258]; while drawing: Enter Coordinates [T][M p.196] | plan | edit tool `edit.selectNext`; the wall tools |
-| **Ctrl+J** | Select Same Type [675] | | MISSING (`edit.selectSameType`) |
-| **Ctrl+E** | Open Object [651] [T] | | `edit.openObject` |
-| **Ctrl+H** | Edit Area [646] | | MISSING (`edit.area`) |
-| **Ctrl+D** | Make Parallel/Perpendicular [237] | plan, a wall selected | edit tool `edit.parallel` |
-| **Ctrl+G** | Center Object [663] | plan, selection | edit tool `edit.center` |
-| **Shift+F8** | Edit Object Parts [499] | | MISSING (`edit.objectParts`) |
-| **Ctrl+F9** | Grid Snaps [880] [M p.194] | | `tools.gridSnaps` |
-| **1** | Clear Snaps [20223] (also the hold key that clears extension anchors) | | MISSING (`snaps.clear`) |
-| **[ / ] / \\** | Tangent / Perpendicular / Orthogonal Extensions [20099–20101] | | MISSING (`snaps.*Extensions`) |
-| **~** | Preferences [439] | | `edit.prefs` |
+| **Ctrl+Z / Ctrl+Y** | Undo / Redo [M p.316] | | `edit.undo` / `edit.redo` |
+| **Ctrl+X / Ctrl+C / Ctrl+V** | Cut / Copy / Paste [M p.198] | | `edit.cut` / `edit.copy` / `edit.paste` |
+| **Ctrl+Alt+V** | Paste Hold Position | | `edit.pasteHold` |
+| **Alt+Shift+V** | Paste Special | | MISSING (`edit.pasteSpecial`, greyed) |
+| **Ctrl+Alt+C** | Copy/Paste edit tool | selection | edit tool `edit.copyPaste` |
+| **Del** | Delete (cannot be reassigned [M p.170]) | | `edit.delete` |
+| **Ctrl+Space** | Delete Objects | plan, 3D | `edit.deleteObjects` |
+| **Ctrl+A** | Select All [M p.261] | | `edit.selectAll` |
+| **Space** | Select Objects [M p.258][T] | every view | tool `select` |
+| **Tab** | Select Next Object [M p.258]; while drawing: Enter Coordinates [T][M p.196] | plan | edit tool `edit.selectNext`; the wall tools |
+| **Ctrl+J** | Select Same Type | | MISSING (`edit.selectSameType`) |
+| **Ctrl+E** | Open Object [T] | | `edit.openObject` |
+| **Ctrl+H** | Edit Area | | MISSING (`edit.area`) |
+| **Ctrl+D** | Make Parallel/Perpendicular | plan, a wall selected | edit tool `edit.parallel` |
+| **Ctrl+G** | Center Object | plan, selection | edit tool `edit.center` |
+| **Shift+F8** | Edit Object Parts | | MISSING (`edit.objectParts`) |
+| **Ctrl+F9** | Grid Snaps [M p.194] | | `tools.gridSnaps` |
+| **1** | Clear Snaps (also the hold key that clears extension anchors) | | MISSING (`snaps.clear`) |
+| **[ / ] / \\** | Tangent / Perpendicular / Orthogonal Extensions | | MISSING (`snaps.*Extensions`) |
+| **~** | Preferences | | `edit.prefs` |
 
 **Default Settings**
 
-| Key | Command (Chief) [n] | Our id |
+| Key | Command | Our id |
 |---|---|---|
-| **Ctrl+Shift+R** | General Plan/Layout Defaults [511] | MISSING (`defaults.generalPlan`) |
-| **Alt+Q** | General Wall Defaults [20168] (no menu item; "press Alt+Q", manual *Wall, Railing and Fencing Defaults*): the Default Settings 'walls' section, with Auto Merge Collinear Walls (`settings.autoMergeCollinearWalls`, on by default) | `defaults.generalWall` (hotkey only) |
-| **Ctrl+Shift+Y** | Floor Defaults [518] | `levels.settings` |
-| **Ctrl+Shift+U** | Foundation Defaults [519] | `defaults.foundation` (hotkey only) |
-| **Ctrl+Shift+I** | Electrical Defaults [520] | `electrical.defaults` |
-| **Ctrl+Shift+T** | All Cabinet Defaults [516] | `cabinets.defaults` |
-| **Ctrl+Shift+P** | Material Defaults [573] | MISSING (`defaults.material`) |
-| **Ctrl+1** | 3D View Defaults [426] | `cameras.viewDefaults` |
+| **Ctrl+Shift+R** | General Plan/Layout Defaults | MISSING (`defaults.generalPlan`) |
+| **Alt+Q** | General Wall Defaults (no menu item; "press Alt+Q", manual *Wall, Railing and Fencing Defaults*): the Default Settings 'walls' section, with Auto Merge Collinear Walls (`settings.autoMergeCollinearWalls`, on by default) | `defaults.generalWall` (hotkey only) |
+| **Ctrl+Shift+Y** | Floor Defaults | `levels.settings` |
+| **Ctrl+Shift+U** | Foundation Defaults | `defaults.foundation` (hotkey only) |
+| **Ctrl+Shift+I** | Electrical Defaults | `electrical.defaults` |
+| **Ctrl+Shift+T** | All Cabinet Defaults | `cabinets.defaults` |
+| **Ctrl+Shift+P** | Material Defaults | MISSING (`defaults.material`) |
+| **Ctrl+1** | 3D View Defaults | `cameras.viewDefaults` |
 
 **Build**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **Shift+Q** | Straight Exterior Wall [23754] | plan | tool `wall` |
-| **Ctrl+B** | Wall Break, the legacy tool: breaks walls without a selection and stays active [367] [M p.375] | plan | tool `edit-break-wall` (hotkey only) |
-| **3** | Break Line = the Add Break edit tool [275] [T] | plan, a wall or CAD object selected | edit tools `edit.addBreak` / `cad.addBreak` |
-| **Ctrl+F3** | CAD to Walls [668] | | `cad.toWalls` |
-| **Shift+E** | Hinged Door [335] | plan, 3D | tool `door` |
-| **Shift+W** | Window [341] | plan, 3D | tool `window` |
-| **Shift+T / Ctrl+T** | Base Cabinet [330] / Wall Cabinet [332] | plan, 3D | tools `cabinet-base` / `cabinet-wall` |
-| **T** | Soffit [20093] | plan | tool `soffit` |
-| **Shift+Y** | Straight Stairs [546] | plan | tool `stair-straight` |
-| **Q** | Roof Plane [230] | plan | tool `roof-plane` |
-| **2** | Join Roof Planes [231] [T] | plan, a roof plane selected | edit tool `roofs.join` |
-| **Ctrl+R** | Build Roof [380] [T] | | `roofs.build` |
-| **Ctrl+Shift+S** | Build Framing [382] | | `framing.settings` |
-| **Ctrl+F** | Build Foundation [21000] | | `foundation.build` |
-| **Shift+X** | Build New Floor [680] | | `levels.addAbove` |
-| **F12** | Rebuild Walls/Floors/Ceilings [479] | | `build.rebuild` |
+| **Shift+Q** | Straight Exterior Wall | plan | tool `wall` |
+| **Ctrl+B** | Wall Break, the legacy tool: breaks walls without a selection and stays active [M p.375] | plan | tool `edit-break-wall` (hotkey only) |
+| **3** | Break Line = the Add Break edit tool [T] | plan, a wall or CAD object selected | edit tools `edit.addBreak` / `cad.addBreak` |
+| **Ctrl+F3** | CAD to Walls | | `cad.toWalls` |
+| **Shift+E** | Hinged Door | plan, 3D | tool `door` |
+| **Shift+W** | Window | plan, 3D | tool `window` |
+| **Shift+T / Ctrl+T** | Base Cabinet / Wall Cabinet | plan, 3D | tools `cabinet-base` / `cabinet-wall` |
+| **T** | Soffit | plan | tool `soffit` |
+| **Shift+Y** | Straight Stairs | plan | tool `stair-straight` |
+| **Q** | Roof Plane | plan | tool `roof-plane` |
+| **2** | Join Roof Planes [T] | plan, a roof plane selected | edit tool `roofs.join` |
+| **Ctrl+R** | Build Roof [T] | | `roofs.build` |
+| **Ctrl+Shift+S** | Build Framing | | `framing.settings` |
+| **Ctrl+F** | Build Foundation | | `foundation.build` |
+| **Shift+X** | Build New Floor | | `levels.addAbove` |
+| **F12** | Rebuild Walls/Floors/Ceilings | | `build.rebuild` |
 
 **CAD**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **W** | Draw Line [360] | plan; layout | tool `cad-line`; `layout.draw.line` |
-| **E** | Draw Arc [203] | plan | tool `cad-arc` |
-| **K** | Circle [207] | plan; layout | tool `cad-circle`; `layout.draw.circle` |
-| **Shift+P** | Rectangular Polyline [218] | plan; layout | tool `cad-rect`; `layout.draw.rect` |
-| **Y** | Text [460] | plan; layout | tool `text`; `layout.draw.text` |
-| **Alt+A** | Text Line with Arrow [20092] | plan | tool `arrow` |
-| **Alt+L** | Leader Line [20229] | plan | tool `leader-line` |
-| **Shift+A** | Auto Exterior Dimensions [648] | plan | `annotate.autoExterior` |
-| **V** | CAD Block Management [471] | | `cad.blockManagement` |
-| **Shift+V** | CAD Detail Management [409] | | MISSING (`cad.detailManagement`) |
+| **W** | Draw Line | plan; layout | tool `cad-line`; `layout.draw.line` |
+| **E** | Draw Arc | plan | tool `cad-arc` |
+| **K** | Circle | plan; layout | tool `cad-circle`; `layout.draw.circle` |
+| **Shift+P** | Rectangular Polyline | plan; layout | tool `cad-rect`; `layout.draw.rect` |
+| **Y** | Text | plan; layout | tool `text`; `layout.draw.text` |
+| **Alt+A** | Text Line with Arrow | plan | tool `arrow` |
+| **Alt+L** | Leader Line | plan | tool `leader-line` |
+| **Shift+A** | Auto Exterior Dimensions | plan | `annotate.autoExterior` |
+| **V** | CAD Block Management | | `cad.blockManagement` |
+| **Shift+V** | CAD Detail Management | | MISSING (`cad.detailManagement`) |
 
 **Tools**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **Ctrl+L** | Library Browser [438] [M p.990][T] | | `window.side.library-browser` (`interior.library`) |
-| **Shift+N / Shift+M** | Up One Floor [241] / Down One Floor [240] | plan, 3D | `levels.up` / `levels.down` |
-| **Shift+N / Shift+M** | Page Up [20057] / Page Down [20056] [M p.1417] | layout | `layout.prevSheet` / `layout.nextSheet` |
-| **F9** | Reference Floor Display [410] [T] | | `levels.reference` |
-| **Ctrl+Shift+G** | Change Floor/Reference [685] | | `levels.change` |
-| **\`** | Display Options [406] | | `window.side.layers` |
-| **Ctrl+M** | Master List [569] | | `estimating.prices` |
+| **Ctrl+L** | Library Browser [M p.990][T] | | `window.side.library-browser` (`interior.library`) |
+| **Shift+N / Shift+M** | Up One Floor / Down One Floor | plan, 3D | `levels.up` / `levels.down` |
+| **Shift+N / Shift+M** | Page Up / Page Down [M p.1417] | layout | `layout.prevSheet` / `layout.nextSheet` |
+| **F9** | Reference Floor Display [T] | | `levels.reference` |
+| **Ctrl+Shift+G** | Change Floor/Reference | | `levels.change` |
+| **\`** | Display Options | | `window.side.layers` |
+| **Ctrl+M** | Master List | | `estimating.prices` |
 
 **3D**
 
-| Key | Command (Chief) [n] | Where | Our id |
+| Key | Command | Where | Our id |
 |---|---|---|---|
-| **Shift+J** | Full Camera [431] | plan | tool `camera` |
-| **Shift+K** | Perspective Full Overview [395] | plan, 3D | `cameras.perspectiveOverview` |
-| **H** | Orthographic Full Overview [713] | plan, 3D | `cameras.orthoOverview` |
-| **Shift+G** | Orthographic Floor Overview [714] | plan, 3D | `cameras.orthoFloorOverview` |
-| **Shift+H** | Cross Section/Elevation [716] | plan | tool `section` |
-| **Shift+F12** | Backclipped Cross Section [717] | plan | tool `section-back-clipped` |
-| **Shift+C** | Plan Materials [570] | | `materials.planMaterials` |
-| **Alt+O / Alt+P / Alt+D / Alt+T** | Mouse-Orbit / Mouse-Pan / Mouse-Dolly / Mouse-Tilt Camera [820–822, 20185] | 3D | `view3d.orbit` / `.pan` / `.dolly` / `.mouseTilt` |
-| **Alt+Shift+O / T / D / P** | Keyboard-Orbit / Tilt / Dolly / Pan Camera [20187–20190] | 3D | `view3d.keyOrbit` / `.keyTilt` / `.keyDolly` / `.keyPan` |
-| **Ctrl+Alt+S** | Start Camera Spin [20150]; Esc stops it [M Repositioning Cameras] | camera views and overviews | `view3d.spin` (hotkey only) |
-| **F, B, L, R, U, D** | Move Camera Forward, Backward, Left, Right, Up, Down [490–497] | 3D | `view3d.moveForward` ... `view3d.moveDown` |
-| **I / O** | Move Camera In / Out [472, 473] | 3D | `view3d.orbitIn` / `view3d.orbitOut` |
-| **Shift+B, L, R, U, D, I, O** | The same moves; Chief redraws only when Shift is released [23466–23472] [M Repositioning Cameras] | 3D | the same ids (we redraw each time) |
+| **Shift+J** | Full Camera | plan | tool `camera` |
+| **Shift+K** | Perspective Full Overview | plan, 3D | `cameras.perspectiveOverview` |
+| **H** | Orthographic Full Overview | plan, 3D | `cameras.orthoOverview` |
+| **Shift+G** | Orthographic Floor Overview | plan, 3D | `cameras.orthoFloorOverview` |
+| **Shift+H** | Cross Section/Elevation | plan | tool `section` |
+| **Shift+F12** | Backclipped Cross Section | plan | tool `section-back-clipped` |
+| **Shift+C** | Plan Materials | | `materials.planMaterials` |
+| **Alt+O / Alt+P / Alt+D / Alt+T** | Mouse-Orbit / Mouse-Pan / Mouse-Dolly / Mouse-Tilt Camera | 3D | `view3d.orbit` / `.pan` / `.dolly` / `.mouseTilt` |
+| **Alt+Shift+O / T / D / P** | Keyboard-Orbit / Tilt / Dolly / Pan Camera | 3D | `view3d.keyOrbit` / `.keyTilt` / `.keyDolly` / `.keyPan` |
+| **Ctrl+Alt+S** | Start Camera Spin; Esc stops it [M Repositioning Cameras] | camera views and overviews | `view3d.spin` (hotkey only) |
+| **F, B, L, R, U, D** | Move Camera Forward, Backward, Left, Right, Up, Down | 3D | `view3d.moveForward` ... `view3d.moveDown` |
+| **I / O** | Move Camera In / Out | 3D | `view3d.orbitIn` / `view3d.orbitOut` |
+| **Shift+B, L, R, U, D, I, O** | The same moves [M Repositioning Cameras] | 3D | the same ids, redraw on each move |
 
 **View, Window, Help**
 
-| Key | Command (Chief) [n] | Our id |
+| Key | Command | Our id |
 |---|---|---|
-| **F5** | Refresh Display [400] [M p.219] | `view.refresh` |
-| **F8** | Color [427] | `view.color` |
-| **Shift+F9** | Reference Grid [20108] | `view.grid` |
-| **Alt+F3** | Drawing Sheet [20064] | `view.drawingSheet` |
-| **Shift+Z** | Zoom [401] | tool `window-zoom` |
-| **Num + / Num -** | Zoom In [590] / Zoom Out [403] (names inferred from the numbers) | `window.zoomIn` / `window.zoomOut` |
-| **F6** | Fill Window [404] [M p.185][T] | `window.fillWindow`; `layout.fitSheet` in a layout (the page) |
-| **Shift+F6** | Tile Vertically [4005] [M p.182][T] | `window.tileV` |
-| **F7** | Swap Views [434] [M p.182] | `window.swap` |
+| **F5** | Refresh Display [M p.219] | `view.refresh` |
+| **F8** | Color | `view.color` |
+| **Shift+F9** | Reference Grid | `view.grid` |
+| **Alt+F3** | Drawing Sheet | `view.drawingSheet` |
+| **Shift+Z** | Zoom | tool `window-zoom` |
+| **Num + / Num -** | Zoom In / Zoom Out (names inferred from the numbers) | `window.zoomIn` / `window.zoomOut` |
+| **F6** | Fill Window [M p.185][T] | `window.fillWindow`; `layout.fitSheet` in a layout (the page) |
+| **Shift+F6** | Tile Vertically [M p.182][T] | `window.tileV` |
+| **F7** | Swap Views [M p.182] | `window.swap` |
 | **Ctrl+Tab / Ctrl+Shift+Tab** | Select Next / Previous Tab [M p.182][T] | `window.nextTab` / `window.prevTab` |
 | **F1** | Launch Help (context-sensitive) [M p.33][T] | `help.launch` |
 
 **Editor keys** (not in the keymap; the plan editor handles them):
 
-| Key | Command (Chief) | Source | Our id |
+| Key | Command | Source | Our id |
 |---|---|---|---|
-| **Esc** | Cancel Selection / Previous Command [20151]: cancels the selection or the action in progress; with nothing to cancel, reactivates the previous tool | [M p.169] | editor |
-| **Shift+Esc** | Next Command [20142] (walks forward through up to 100 recent tools) | [M p.169] | editor |
+| **Esc** | Cancel Selection / Previous Command: cancels the selection or the action in progress; with nothing to cancel, reactivates the previous tool | [M p.169] | editor |
+| **Shift+Esc** | Next Command (walks forward through up to 100 recent tools) | [M p.169] | editor |
 | **Arrow keys** | Nudge the selection by the Snap Unit. With nothing selected: scroll the plan by the Arrow Key Scroll Distance (12", 300 mm), move the camera in 3D | [M p.237, p.1163] | editor |
-| **Shift+Arrow** | Nudge Further (Reference Grid size: 48", 1 m metric). X18: nudges by the grid. With nothing selected in plan: scroll the view | [M p.185, p.237][N] | editor |
+| **Shift+Arrow** | Nudge Further (Reference Grid size: 48", 1 m metric). With nothing selected in plan: scroll the view | [M p.185, p.237][N] | editor |
 | Enter | Closes most dialogs and applies (OK) | [M p.24] | dialogs |
 | Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+F6 / Ctrl+Shift+F6) **inside dialogs** | next / previous panel | [M p.20] | Agent D |
 
-**Reserved keys whose command we cannot name** (in the X18 file, not in the
-public list): L in plan [202], Shift+S [505], Ctrl+K [676], Ctrl+0 [683],
-J [873], P [20043]. Nothing else may bind them.
+**Reserved keys** include L in plan view, plus Shift+S, Ctrl+K, Ctrl+0, J and P.
 
-**Not X18 defaults** (they appear only in public lists, not in the X18 file;
-never bound): 4–9 snap toggles, F10 Angle Snaps (the tutorial names it; F10
-is also Windows' menu-bar key), F11 Bumping/Pushing, Shift+F11 Object Snaps,
+**Unbound keys** include 4–9 for snaps, F10 for Angle Snaps, F11 for Bumping/Pushing, Shift+F11 for Object Snaps,
 N/W field of view, - and / zoom, Alt+F, Alt+I, Ctrl+Shift+Q. Save As,
 Duplicate, Tool Search, Default Settings and Auto Interior Dimensions have
 no default key.
 
-**Extra keys we keep** (bound, never shown in menus, none of them an X18
-key): Ctrl+Shift+Z redo, Backspace delete, PageUp / PageDown floor up /
+**Extra keys** work without appearing in menus. These include Ctrl+Shift+Z for redo, Backspace for delete, PageUp / PageDown for floor up /
 down, Ctrl+F4 close view, the layout's - = + and Home zoom, the Materials
 List's Ctrl+F find, the walk-through's W A S D.
 
@@ -1215,53 +1193,51 @@ Shift, Ctrl, Alt and S take effect when pressed or released, without moving the 
 
 ### 5.2 Conflicts with our earlier keys, and the decision
 
-**Chief wins.** Every key X18 uses means what it means in X18, in the views
-where X18 uses it. Our earlier keys that X18 does not use stay available as
-the opt-in hotkey preset *"Classic HomeCraft keys"* (pref
-`hotkeyPreset: 'classic'`), only in the Floor Plan and only when they are not
-X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
+**Default shortcuts take priority in each view.** The optional *Classic HomeCraft keys*
+preset (`hotkeyPreset: 'classic'`) adds unused shortcuts in the Floor Plan.
+It leaves the hold keys S, F, Z, X and C available for drawing and editing.
 
-| Our key before | Ours | X18 meaning | Decision |
+| Our key before | Ours | Default action | Decision |
 |---|---|---|---|
-| V | Select Objects | CAD Block Management | **X18**; Space is Select Objects |
-| W | Wall | Draw Line | **X18**; Shift+Q is Straight Exterior Wall |
+| V | Select Objects | CAD Block Management | **Default**; Space is Select Objects |
+| W | Wall | Draw Line | **Default**; Shift+Q is Straight Exterior Wall |
 | I | Interior Wall | Move Camera In (3D only) | classic preset, plan only |
 | D | Door | Move Camera Down (3D only) | classic preset, plan only; Shift+E is Hinged Door |
 | N | Window | none (Shift+N is Up One Floor) | classic preset; Shift+W is Window |
 | O | Empty Opening | Move Camera Out (3D only) | classic preset, plan only |
 | S | Straight Stair | hold S = suspend Object Snaps | never bound; Shift+Y is Straight Stairs |
 | B | Base Cabinet | Move Camera Backward (3D only) | classic preset, plan only; Shift+T is Base Cabinet |
-| E | Outlet | Draw Arc | **X18** |
-| P | Material Painter | reserved [20043] | never bound |
+| E | Outlet | Draw Arc | **Default** |
+| P | Material Painter | reserved | never bound |
 | R / Shift+R | Rotate 90° (editor) | Move Camera Right (3D only) | classic preset, plan only; otherwise the Rotate handle or Transform/Replicate |
 | F / Shift+F | Flip hinge / flip swing | hold F = Fillet; F = Move Camera Forward (3D) | removed; Change Opening/Hinge Side and Change Swing Side are on the door Edit Toolbar |
-| 1–3 | Plan / Split / 3D layouts | 1 Clear Snaps, 2 Join Roof Planes, 3 Add Break | **X18**; layouts are tabs and tiling (§1.3) |
+| 1–3 | Plan / Split / 3D layouts | 1 Clear Snaps, 2 Join Roof Planes, 3 Add Break | **Default**; layouts are tabs and tiling (§1.3) |
 | 4 / 5 | Walk / Layout | none | classic preset |
 | Home | Fit plan | none | classic preset; **F6** Fill Window |
-| F1 | Keyboard Shortcuts | Launch Help | **X18**; the list is Tools > Toolbars and Hotkeys > Create Hotkey List |
-| Space (hold + drag) | Pan | Space = Select Objects | **X18**: middle-drag pans (plan and layout) |
-| Right-drag | Pan | right-click = select + contextual menu; right-drag = Alternate behaviour | **Chief** (§6) |
-| Shift (while drawing) | Free angle | Shift = restrict to 90°/45°; Ctrl = unrestricted | **Chief** |
+| F1 | Keyboard Shortcuts | Launch Help | **Default**; the list is Tools > Toolbars and Hotkeys > Create Hotkey List |
+| Space (hold + drag) | Pan | Space = Select Objects | **Default**: middle-drag pans (plan and layout) |
+| Right-drag | Pan | right-click = select + contextual menu; right-drag = Alternate behaviour | **Default** (§6) |
+| Shift (while drawing) | Free angle | Shift = restrict to 90°/45°; Ctrl = unrestricted | **Default** |
 | PageUp / PageDown | Floor up / down | none (Shift+N / Shift+M) | kept silently |
-| Ctrl+D | Duplicate | Make Parallel/Perpendicular | **X18**; Duplicate has no key (plan and layout) |
-| Ctrl+Shift+S | Save As | Build Framing | **X18**; Save As has no key |
-| Alt+Shift+V | Paste Hold Position | Paste Special | **X18**: Paste Hold Position is Ctrl+Alt+V |
-| Ctrl+F | Tool Search | Build Foundation | **X18**; Tool Search has no key (as in Chief) |
-| F10 | Angle Snaps | none in the X18 file | removed |
-| Ctrl+B / 3 | Add Break (one selected wall) | Ctrl+B Wall Break tool; 3 Add Break | **X18** |
+| Ctrl+D | Duplicate | Make Parallel/Perpendicular | **Default**; Duplicate has no key (plan and layout) |
+| Ctrl+Shift+S | Save As | Build Framing | **Default**; Save As has no key |
+| Alt+Shift+V | Paste Hold Position | Paste Special | **Default**: Paste Hold Position is Ctrl+Alt+V |
+| Ctrl+F | Tool Search | Build Foundation | **Default**; Tool Search has no key |
+| F10 | Angle Snaps | none | removed |
+| Ctrl+B / 3 | Add Break (one selected wall) | Ctrl+B Wall Break tool; 3 Add Break | **Default** |
 | Ctrl+F4 | Close View (shown) | none | kept silently |
 | Ctrl+Shift+Z | Redo alias | none | kept silently |
 | Backspace | Delete | none | kept as an alias of Delete |
 
 ### 5.3 Keymap implementation
 
-- **`src/core/ui/hotkeys.ts`** holds the data: `DEFAULT_KEYMAP` (`{ [commandToolOrEditToolId]: string[] }`, the first key is the one shown), `SILENT_KEYS`, `KEY_SCOPES` (`plan`, `3d`, `layout`, or `model` = plan and 3D), `X18_RESERVED_KEYS` (every X18 key plus the six unnamed ones), key parsing (`parseShortcut`, `eventKey`: physical keys, so \` [ ] \\ and Num + / Num - work on any layout; ~ is Shift+\`; an IME or dead key on those keys, such as 半角/全角, runs nothing), display text (Del, Num +, ~) and Electron accelerators. The menus, the Tool Search results, the Edit Toolbar and the tooltips read their hotkey text from here. A command's or tool's own `key` is shown and bound only when it is not an X18 key.
+- **`src/core/ui/hotkeys.ts`** holds the data: `DEFAULT_KEYMAP` (`{ [commandToolOrEditToolId]: string[] }`, the first key is the one shown), `SILENT_KEYS`, `KEY_SCOPES` (`plan`, `3d`, `layout`, or `model` = plan and 3D), the set of reserved keys, key parsing (`parseShortcut`, `eventKey`: physical keys, so \` [ ] \\ and Num + / Num - work on any layout; ~ is Shift+\`; an IME or dead key on those keys, such as 半角/全角, runs nothing), display text (Del, Num +, ~) and Electron accelerators. The menus, the Tool Search results, the Edit Toolbar and the tooltips read their hotkey text from here. A command's or tool's own `key` is shown and bound only when it is not a reserved key.
 - **`src/core/ui/key-router.ts`** is the one key router, `routeKey`, which the shell calls for every keydown that is not typed into a field: the walk-through's keys; the workspace view's `keyDown`; the active plan tool's `keyDown` (only while the Floor Plan is the active view: typed lengths, Tab / Enter = Enter Coordinates); the hold-key gate (`editor.gestureActive`); `resolveKey`; Tab never leaves the plan or 3D view; then the editor's editing keys (Esc, Del, arrows).
 - **`resolveKey`** walks the keymap, the silent keys, commands' own keys, then the classic preset's tool keys (plan) and workspace view keys. A command runs if it is enabled; a tool if it is available in the view (every tool in the plan, tools whose `views` include '3d' in 3D views, only Select Objects elsewhere); an Edit Toolbar id if it applies to the selection and is enabled. A registered id that does not apply falls through to the next id on the same key (Shift+M, W, 3); an id bound in the view that cannot run now still takes the key. A held key runs once, except camera moves, zoom and undo. AltGr never runs a Ctrl+Alt key. Every floor change calls the active tool's `cancel` (`installHotkeys` listens to `App.onLevelChange`), whatever changed the floor: Shift+N / Shift+M, Build New Floor, Change Floor/Reference, the toolbar's floor list or the Project Browser. A wall chain never continues on another floor. Without a `cancel`, a Select drag is dropped, an Edit Toolbar click mode (the CAD edit clicks and Join Roof Planes too) returns to Select Objects (it never reselects, and so never returns to, the floor left) and a tool with a button down gets Esc.
 - The HTML menu bar opens a menu for Alt+letter only when that key is not a hotkey that can run in the active view (Alt+T tilts a 3D camera, Alt+L draws a leader line in plan), and never from a held key's auto-repeat (the router uses the repeats of a held hotkey). Alt pressed or released while a mouse button is held never focuses the bar; every pointer move re-reads the buttons, so a release that another listener stopped, or one let go outside the window, does not leave the bar thinking a drag goes on. Releasing Alt after an Alt or Ctrl+Alt hotkey (Alt+F2, Ctrl+Alt+V) is not a lone Alt tap either: the native menu bar never sees that release.
 - The native menu's accelerators are display only on Windows and Linux; macOS registers them itself, so there an item shows an accelerator only when it has Cmd or Alt.
 - Hold-keys (§5.1) are not commands. The editor handles them (`holdKeys` lists them).
-- Customize Hotkeys dialog [M p.169]: a search field ("Show Commands/Hotkeys Containing"), a list of commands with their hotkeys, *Tool Available In* (view types), a description, an *Edit hotkey for this command* capture field (up to 4-stroke sequences allowed in Chief; we allow 1) and **Reset Hotkeys**. MISSING; user overrides would be saved in prefs.
+- Customize Hotkeys dialog [M p.169]: a search field ("Show Commands/Hotkeys Containing"), a list of commands with their hotkeys, *Tool Available In* (view types), a description, an *Edit hotkey for this command* capture field (one keystroke) and **Reset Hotkeys**. MISSING; user overrides would be saved in prefs.
 
 ---
 
@@ -1293,7 +1269,7 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 | Any two mouse buttons | Cancel, like Esc (a drag, a marquee or a drawing in progress) | [M p.24] |
 | Esc | Cancel the action or selection. Press it again with nothing to cancel to return to the previous tool. | [M p.169] |
 | Space | Select Objects | [M p.258] |
-| Pointer at the view edge while dragging | Auto-scroll (X18); speed set in Preferences > Edit | [M p.146][N] |
+| Pointer at the view edge while dragging | Auto-scroll; speed set in Preferences > Edit | [M p.146][N] |
 | Pinch (trackpad, touch) | Zoom. Two-finger pan works on Windows touch screens only. | [M p.15] |
 
 ### 6.2 3D views (camera views, overviews)
@@ -1316,7 +1292,7 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 **Decisions for our View3D [I]**
 
 - **Overview tabs open with Mouse-Orbit active.** **Full Camera tabs open with Mouse-Dolly active.** The 3D toolbar buttons switch the mode. Space returns to Select Objects. While Select Objects is active, a left-drag on *empty sky or ground* still orbits in overviews, so a new user never gets stuck.
-- Our pointer-lock **walk mode** (W A S D + mouse look) stays as the Full Camera's *Keyboard-Dolly* plus an OURS "Walk" toggle on the 3D toolbar. Chief's arrow keys keep working.
+- Our pointer-lock **walk mode** (W A S D + mouse look) stays as the Full Camera's *Keyboard-Dolly* plus an OURS "Walk" toggle on the 3D toolbar. The arrow keys keep working.
 - In ortho overviews, navigation centres on the focal point. In perspective views, Preferences > Render chooses camera or focal point [M p.1161].
 
 ---
@@ -1325,12 +1301,12 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 
 ### 7.1 Plan view defaults
 
-| Element | Chief behaviour | Our target values (Agent E) |
+| Element | Behaviour | Our target values (Agent E) |
 |---|---|---|
 | Background | *Plan/Detail Background* colour (Preferences > Colors). A 3D view can reuse it [M p.126]. Default white [I]. | `#FFFFFF`, also in dark mode (see §10) |
 | Walls | Drawn from the **Wall Type layers**: each layer is a band with its own line and fill from the layer's material *Fill Style* (Wall Layer Specification: Line Style, Fill Style [M p.412–420]). The Main Layer drives joins. Walls display by the "Walls" layers [M p.414]. [I] Residential look: thin black layer lines; framing layers unfilled (white); siding / masonry / concrete layers with their hatch; solid black outer outline. | Draw each layer of the wall type. Layer boundary lines 0.5 px `#000`. Outer faces 1 px `#000`. Fill = the material's plan pattern (a new optional `planFill` on materials; default none). Today's solid grey fill becomes "Fill Wall Layers: off". |
 | Doors / windows | Plan symbol in the wall gap: leaf line + **90° swing arc** (doors); frame, sash and glass lines + sill (windows). Header lines dashed when the "Opening Header Lines" layer is on; garage door shown dashed when open [M p.575, p.606]. | Keep our symbols. Swing arc 0.5 px; dashed header lines on a new layer `opening-headers` (off by default). |
-| Rooms and labels | A room label shows on the "Rooms, Labels" layer in that layer's Text Style [M p.475]. X18 room labels have their own LABEL panel, text style and fill, and also show in 3D and sections [N]. Content [I]: **name** (line 1) and **interior dimensions** `12' 4" x 10' 0"` (line 2). Area optional. Living area summed per floor [N]. | Line 1 = name, bold, 10 pt at 1/4" scale. Line 2 = interior W × D (off for non-rectangular rooms). Line 3 = area (default off). Room fill none unless the room type sets one. |
+| Rooms and labels | A room label shows on the "Rooms, Labels" layer in that layer's Text Style [M p.475]. Room labels have their own LABEL panel, text style and fill, and also show in 3D and sections [N]. Content [I]: **name** (line 1) and **interior dimensions** `12' 4" x 10' 0"` (line 2). Area optional. Living area summed per floor [N]. | Line 1 = name, bold, 10 pt at 1/4" scale. Line 2 = interior W × D (off for non-rectangular rooms). Line 3 = area (default off). Room fill none unless the room type sets one. |
 | **Selection** | Highlight with *Selection Line* (colour + opacity) and *Selection Fill* (colour + opacity). The bounding box is drawn round the selection. Handles use *Handle Fill*. The selected edge uses *Selected Edge Handle Fill*. Special handles (key frames) use *Secondary Handle Fill* [M p.126]. Default colours [I]. | Tokens: `--sel-line #0A64FF` α 1.0 · `--sel-fill #0A64FF` α 0.12 · `--handle-fill #FFFFFF` with a 1 px `--sel-line` border · `--handle-selected-edge #FF8C00` · `--handle-secondary #00B050` |
 | **Edit handles** | Size from Preferences > Edit > Edit Handle Size (default **4 → 9×9 px**, = 2n+1). They do not scale with zoom and hide when they would stack [M p.24, p.145]. | Change our handle kinds: |
 | · Move | **Square at the centre** of a box or polyline object or a group. Pointer = 4-headed arrow. Moves orthogonal to the edges [M p.24]. | `move`: 9×9 square with a tiny 4-arrow glyph (was a cross) |
@@ -1352,7 +1328,7 @@ X18 keys there. The preset never assigns a hold key (S, F, Z, X, C).
 
 ### 7.2 3D view defaults
 
-| Element | Chief | Our target |
+| Element | Design | Our target |
 |---|---|---|
 | Technique | **Standard** for cameras and overviews; Vector View, Physically Based (GPU path tracing), Clay, Glass House, Technical Illustration, Watercolor and Hand Drawn Lines on demand [M p.1224][I default] | Standard |
 | Background | Per camera BACKDROP panel: generated sky, HDR or image backdrops, or the plan background colour [M p.1192][I default sky] | today's sky (`#bcd8ee` → `#eaf4ff` gradient) is fine |
@@ -1416,19 +1392,19 @@ Everything in this subsection is [M p.20–24] unless tagged.
   - Tools > Active View > Edit Active View (view spec),
   - a schedule row (Open Row Objects) [M p.21–22].
 - **Our implementation (Agent D)** builds the dialog from the existing `registerProps` sections.
-  - Each `PropSection.title` maps to a Chief panel name through `src/core/ui/spec-panels.ts`, a table per entity type.
+  - Each `PropSection.title` maps to a panel name through `src/core/ui/spec-panels.ts`, a table per entity type.
   - Unmapped sections become their own panels after the mapped ones, so nothing is lost.
-  - Sections with the same Chief panel are concatenated.
+  - Sections with the same panel are concatenated.
   - The preview uses a small `View3D`-like renderer that builds only the selected refs (builders filtered by `MeshMeta.ref`), or `buildDisplayList` clipped to the refs for the Plan View preview.
 
-### 8.2 Panel lists (Chief, in order)
+### 8.2 Panel lists in display order
 
 | Dialog | Panels | Source |
 |---|---|---|
-| **Wall Specification** | General · Structure · Roof · Foundation · Wall Types · Wall Cap (X18) · Wall Covering · Rail Style* · Newels/Balusters* · Rails* · Layer · Materials · Label · Components · Object Information · Schedule (*railings/fencing only) | [M p.422–440] |
+| **Wall Specification** | General · Structure · Roof · Foundation · Wall Types · Wall Cap · Wall Covering · Rail Style* · Newels/Balusters* · Rails* · Layer · Materials · Label · Components · Object Information · Schedule (*railings/fencing only) | [M p.422–440] |
 | **Door Specification** (Interior/Exterior) | General · Options · Casing · Lintel · Sill/Threshold · Lites · Jamb · Arch · Hardware · Shutters · Opening Indicators · Rough Opening · Framing · Energy Values · Layer · Materials · Label · Manufacturer · Components · Object Information · Schedule | [M p.585] |
 | **Window Specification** | General · Options · Casing · Lintel · Sill/Threshold · Sash · Frame · Lites · Shape · Arch · Treatments · Shutters · Opening Indicators · Rough Opening · Framing · Energy Values · Layer · Materials · Label · Manufacturer · Components · Object Information · Schedule | [M p.618] |
-| **Room Specification** | General · Structure · Deck* · Deck Support* · Moldings · Wall Covering · Layer · Fill Style · Materials · Label (X18) · Components · Object Information · Schedule (*deck rooms) | [M p.464–475][N] |
+| **Room Specification** | General · Structure · Deck* · Deck Support* · Moldings · Wall Covering · Layer · Fill Style · Materials · Label · Components · Object Information · Schedule (*deck rooms) | [M p.464–475][N] |
 | **Cabinet Specification** (Base/Wall/Full Height) | General · Box Construction · Front/Sides/Back · Door/Drawer · Accessories · Opening Indicators · Moldings · Layer · Fill Style · Materials · Label · Components · Object Information · Schedule · Manufacturer | [M p.668] |
 | **Fixture / Furniture / Appliance** (Symbol Object Specification) | General · Light Data (lights) · Options · Advanced Sizing · Opening (door/window symbols) · Plan View · Layer · Fill Style · Materials · Label · Components · Object Information · Schedule · Manufacturer | [M p.1029] |
 | **Roof Plane Specification** | General · Options · Structure · Rafter Tails · Ridge Caps · Gutter · Frieze · Shadow Boards · Polyline · Selected Line · Line Style · Fill Style · Arrow · Materials · Label · Components · Object Information · Schedule | [M p.845] |
@@ -1439,7 +1415,7 @@ Everything in this subsection is [M p.20–24] unless tagged.
 | **Camera Specification** | Camera · Positioning · Below Grade · Selected Defaults · Plan Display · Backdrop · Layer · Label | [M p.1186] |
 | **Dimension Defaults** | General · Setup Automatic · Setup Temporary · Locate Manual · Locate End to End · Locate Centerline · Locate Interior · Locate Auto Exterior · Locate Auto Room · Locate Auto Elevation · Locate Elevations · Primary Format · Secondary Format · Extensions · Layer · Arrow · Text Style | [M p.478–492] |
 
-**Mapping our sections → Chief panels** (starter table for `spec-panels.ts`; Agent D completes it by reading each feature's `registerProps`):
+**Mapping our sections → panels** (starter table for `spec-panels.ts`; Agent D completes it by reading each feature's `registerProps`):
 
 - Wall
   - "Wall" → General
@@ -1486,12 +1462,12 @@ Everything in this subsection is [M p.20–24] unless tagged.
   - Schedule fields → Schedule
   - Estimator fields → Components
 
-### 8.3 Default Settings dialog (X18, searchable)
+### 8.3 Default Settings dialog (searchable)
 
 The behaviour is [M p.101–102].
 
 - A modeless-looking dialog titled **Default Settings** with:
-  - a **Search** field at the top (new in X18 [N]): typing filters the tree;
+  - a **Search** field at the top [N]: typing filters the tree;
   - a **tree list** of categories with ▸ arrows;
   - **Edit** and **Close** buttons.
 - Double-click an item, or select it and press Edit, to open its own defaults dialog. That dialog is itself paneled, like §8.1.
@@ -1499,7 +1475,7 @@ The behaviour is [M p.101–102].
 - Items with Multiple Saved Defaults (Dimensions, Text, Callouts, Markers) open a Saved Defaults manager.
 - Double-click a toolbar parent button to open this dialog filtered to that family.
 
-**Tree** (categories [M]; order [I], alphabetical as in X18). Our `registerDefaultsSection` ids are in brackets. `← id` names an existing command that opens that node directly.
+**Tree** (categories [M]; order [I], alphabetical). Our `registerDefaultsSection` ids are in brackets. `← id` names an existing command that opens that node directly.
 
 ```
 Cabinets ▸ Base Cabinet · Wall Cabinet · Full Height Cabinet · General Cabinet    [cabinets-base|wall|tall|general] ← cabinets.defaults opens all four (the active cabinet tool's first)
@@ -1643,12 +1619,12 @@ Ours: Paint With / Place · Add to Favorites · Show in Folder · Copy Item Name
 
 - Our `registerCatalogItem` categories become **Core Catalogs ▸ Architectural** (Cabinets, Doors, Windows, Doorways, Electrical, Fireplaces, Stairs), **Interiors** (Appliances, Bath, Kitchen, Furniture, Lighting, Plumbing Fixtures), **Exteriors** (Plants, Outdoor), and **Materials** (by material category).
 - The side panels `library`, `openings-library` and `materials` merge into this one window.
-- Placement runs through our existing internal tool `place-object` (the Chief pointer-shows-item behaviour above).
-- Door and window **style presets** that are not Chief tools become library items under Core Catalogs ▸ Architectural, not Build-menu entries:
+- Placement runs through our existing internal tool `place-object` (preview the item at the pointer).
+- Door and window **style presets** without dedicated tools become library items under Core Catalogs ▸ Architectural, not Build-menu entries:
   - Doors: `dwl.place.door-slab`, `dwl.place.door-shaker`, `dwl.place.door-double`, `dwl.place.door-entry`.
   - Windows: `dwl.place.window-single-hung`, `dwl.place.window-fixed`, `dwl.place.window-casement`, `dwl.place.window-awning`, `dwl.place.window-hopper`, `dwl.place.window-sliding-2`, `dwl.place.window-garden`, `dwl.place.window-round-top`, `dwl.place.window-transom`, `dwl.place.window-octagon`, `dwl.place.window-round`.
   - Doorways: `dwl.place.opening-arched`, `dwl.place.opening-wrapped`.
-  - The presets that match a Chief tool run from the Build menu instead (§2.3).
+  - The presets that match a dedicated tool run from the Build menu instead (§2.3).
 - Favorites, User Catalog and Trash are cheap, stored in prefs. Web content is skipped.
 
 ### 9.2 Project Browser
@@ -1691,7 +1667,7 @@ The behaviour is [M p.54–61].
   - **Floor Levels**: Floor Defaults… · Delete Floor.
   - **Pages**: Show Page · Insert Before/After · Delete.
 - Folders can be added to view categories. Views are dragged into them [M p.60].
-- Chief does **not** list materials here. Plan materials are in 3D > Materials > Plan Materials. The task's "materials…" therefore maps to that dialog, not to the Project Browser.
+- Open plan materials from 3D > Materials > Plan Materials.
 
 ### 9.3 Active Layer Display Options
 
@@ -1711,7 +1687,7 @@ The behaviour is [M p.208–212].
 
 ## 10. Dark mode and visual style
 
-### 10.1 Chief's look
+### 10.1 Visual style
 
 The character of the program:
 
@@ -1753,9 +1729,9 @@ The character of the program:
 | dialog field rows | 22–24 px, 6 px gaps |
 | side-window title bars | 20 px |
 
-### 10.2 Dark mode (X18)
+### 10.2 Dark mode
 
-What X18 offers:
+**Theme options**
 
 - Preferences > Colors > **Interface Colors** has four options [M p.127][N]:
   - **System** follows the OS light/dark setting.
@@ -1772,7 +1748,7 @@ What X18 offers:
 - CSS has `:root` light tokens, `:root[data-theme="dark"]` dark tokens, and `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {…} }` for System.
 - Icons switch to their dark variants through `currentColor` and accent tokens (§3.5).
 - The plan canvas and 3D view use the *View Colors* tokens, not the chrome tokens.
-- The Colors panel offers a one-click **"Dark plan background"** preset (OURS convenience; Chief would do it by editing Plan/Detail Background).
+- The Colors panel offers a one-click **"Dark plan background"** preset.
 
 ---
 
@@ -1788,7 +1764,7 @@ against them.
 - **`src/core/registry.ts`**: additive, optional fields only. Each agent adds its own block under a `// --- Agent X: …` comment.
   - **B** adds `description?: string` on `Command` and `Tool`, and the optional EntityType hooks `bounds?`, `reflect?`, `layerOf?` and `setAsDefault?`.
   - **C** adds `dock?: 'left'|'right'|'bottom'`, `defaultVisible?: boolean` and `title?: string` on `SidePanel`, and `kind?: ViewKind` on `WorkspaceView`.
-  - **D** adds `path?: string[]` and `keywords?: string[]` on `DefaultsSection` and `PrefsSection`, plus `panel?: string` (the Chief panel name) on `PropSection`.
+  - **D** adds `path?: string[]` and `keywords?: string[]` on `DefaultsSection` and `PrefsSection`, plus `panel?: string` (the panel name) on `PropSection`.
   - Nobody changes existing signatures.
 - **`src/style.css`**:
   - **E** owns the `:root` tokens and the global base styles.
@@ -1823,7 +1799,7 @@ against them.
   - new `src/core/ui/css/menus.css`
   - `electron/main.cjs`, `electron/preload.cjs` (native menu, IPC: `menu:set`, `menu:invoke`, `theme:set`)
 - **Delivers:**
-  - the twelve menus in Chief order, with every id from Appendix A at its place;
+  - the twelve menus in the order in §2, with every id from Appendix A at its place;
   - hotkeys from §5;
   - the classic-keys preset;
   - the native menu on Windows/macOS and the HTML menu in the browser;
@@ -1874,7 +1850,7 @@ against them.
   - `src/core/commands.ts` (the Preferences and Default Settings code; core File/Edit commands untouched apart from that)
   - `src/core/prefs.ts`
   - new `src/core/ui/specdialog.ts` (§8.1 frame, panel tree, splitters, preview pane, Number Style, OK/Cancel/Help, draft/commit)
-  - new `src/core/ui/spec-panels.ts` (section → Chief panel table, §8.2)
+  - new `src/core/ui/spec-panels.ts` (section → panel table, §8.2)
   - new `src/core/ui/defaults-dialog.ts` (§8.3 searchable tree)
   - new `src/core/ui/prefs-dialog.ts` (§8.4 panels; hosts the colour and theme settings that call E's `setInterfaceTheme`)
   - new `src/core/ui/css/dialogs.css`
@@ -1882,7 +1858,7 @@ against them.
   - Open Object for every entity type;
   - double-click integration (E calls `openSpecDialog`);
   - parent and child button double-click to defaults (B calls `openDefaults`);
-  - the Preferences dialog with Chief's 25 panels (live or greyed).
+  - the Preferences dialog with 25 panels (live or greyed).
 
 ### 11.7 Agent E: plan and 3D appearance, selection and handles, mouse, dark mode
 
@@ -1941,46 +1917,46 @@ This table was generated from a dump of the live registries: core modules plus
 every feature loaded through `src/features/index.ts`. A script checked that
 **all 351 entries have a placement**: 246 commands, 79 tools, 17 tool groups,
 7 side panels and 2 workspace views. "Today" is our current menu path and key
-(`[…]`). "Chief X18 placement" is where the item lives in the new UI. When an
+(`[…]`). "New placement" is where the item lives in the new UI. When an
 item appears in two places (e.g. a Build menu item and its toolbar child),
 the menu location is given. For toolbar positions see §3, for Edit Toolbar
 positions see §4.
 
-| Kind | Id | Our label | Today (menu path, key) | Chief X18 placement | Note |
+| Kind | Id | Our label | Today (menu path, key) | New placement | Note |
 |---|---|---|---|---|---|
 | command | `file.new` | New Plan | File [Ctrl+N] | File > New Plan |  |
 | command | `file.open` | Open… | File [Ctrl+O] | File > Open Plan… |  |
 | command | `file.save` | Save | File [Ctrl+S] | File > Save |  |
-| command | `file.saveAs` | Save As… | File [Ctrl+Shift+S] | File > Save As… | key dropped (X18: Build Framing) |
+| command | `file.saveAs` | Save As… | File [Ctrl+Shift+S] | File > Save As… | key reassigned to Build Framing |
 | command | `file.sample` | Load Sample House | File | File > Download Sample Plans (relabel "Open Sample Plan") |  |
 | command | `edit.undo` | Undo | Edit [Ctrl+Z] | Edit > Undo |  |
 | command | `edit.redo` | Redo | Edit [Ctrl+Y / Ctrl+Shift+Z] | Edit > Redo | menu shows Ctrl+Y only; Ctrl+Shift+Z stays a silent alias |
 | command | `edit.cut` | Cut | Edit [Ctrl+X] | Edit > Cut |  |
 | command | `edit.copy` | Copy | Edit [Ctrl+C] | Edit > Copy |  |
 | command | `edit.paste` | Paste | Edit [Ctrl+V] | Edit > Paste > Paste |  |
-| command | `edit.duplicate` | Duplicate | Edit [Ctrl+D] | Edit > Paste > Duplicate | OURS; key dropped (X18: Make Parallel/Perpendicular) |
+| command | `edit.duplicate` | Duplicate | Edit [Ctrl+D] | Edit > Paste > Duplicate | OURS; key reassigned to Make Parallel/Perpendicular |
 | command | `edit.delete` | Delete | Edit [Delete] | Edit > Delete |  |
 | command | `edit.selectAll` | Select All | Edit [Ctrl+A] | Edit > Select All |  |
 | command | `edit.prefs` | Preferences… | Edit | Edit > Preferences… |  |
 | command | `edit.defaults` | Default Settings… | Edit | Edit > Default Settings… |  |
-| command | `view.plan` | Plan | View [1] | Window > open-view list (Floor Plan tab); Project Browser > Floor Levels | key 1 dropped (Chief 1 = clear extension anchors) |
-| command | `view.split` | Split (Plan + 3D) | View [2] | Window > Tile Vertically | key 2 dropped (Chief 2 = Join Roof Planes) |
-| command | `view.3d` | 3D | View [3] | 3D > Create Perspective View > Perspective Full Overview | key 3 dropped (Chief 3 = Add Break) |
+| command | `view.plan` | Plan | View [1] | Window > open-view list (Floor Plan tab); Project Browser > Floor Levels | key 1 dropped (1 = clear extension anchors) |
+| command | `view.split` | Split (Plan + 3D) | View [2] | Window > Tile Vertically | key 2 dropped (2 = Join Roof Planes) |
+| command | `view.3d` | 3D | View [3] | 3D > Create Perspective View > Perspective Full Overview | key 3 dropped (3 = Add Break) |
 | command | `view.walk` | Walk Through | View [4] | 3D > Create Perspective View > Full Camera (walk = Mouse-Dolly / Keyboard-Dolly) | key 4 dropped |
 | command | `view.fit` | Fit Plan to Window | View [Home] | Window > Fill Window | Home dropped; F6 |
 | command | `view.grid` | Show Grid | View | View > Reference Grid |  |
-| command | `view.levelsAbove` | Show Levels Above Current (3D) | View | 3D > Camera View Options > Show Floors Above | OURS (Chief: Floor Overview vs Full Overview) |
+| command | `view.levelsAbove` | Show Levels Above Current (3D) | View | 3D > Camera View Options > Show Floors Above | OURS |
 | command | `view.frame3d` | Frame House in 3D | View | Window > Fill Window Building Only (3D tab active) |  |
 | command | `help.keys` | Keyboard Shortcuts | Help [F1] | Tools > Toolbars and Hotkeys > Create Hotkey List | F1 moves to Help > Launch Help |
 | command | `help.about` | About HomeCraft | Help | Help > About HomeCraft |  |
-| command | `openings.flipHinge` | Flip Door Hinge Side | Openings [F] | Door Edit Toolbar: Change Opening/Hinge Side | key F dropped (Chief F = Fillet edit behavior) |
+| command | `openings.flipHinge` | Flip Door Hinge Side | Openings [F] | Door Edit Toolbar: Change Opening/Hinge Side | key F dropped (F = Fillet edit behavior) |
 | command | `openings.flipSwing` | Flip Door Swing | Openings [Shift+F] | Door Edit Toolbar: Change Swing Side | Shift+F dropped |
 | command | `levels.addAbove` | Add Floor Above… | Build/Floors | Build > Floor > Build New Floor… |  |
 | command | `levels.addBelow` | Add Floor Below (Basement)… | Build/Floors | Build > Floor > Insert New Floor… (below current) |  |
 | command | `levels.delete` | Delete Current Floor… | Build/Floors | Build > Floor > Delete Current Floor |  |
 | command | `levels.settings` | Floor Settings… | Build/Floors | Edit > Default Settings > Floors and Rooms > Floor N Defaults; Project Browser > Floor Levels contextual |  |
-| command | `levels.up` | Floor Up | Build/Floors [PageUp] | Tools > Floor/Reference Display > Up One Floor | Shift+N (X18); PageUp kept as a silent extra |
-| command | `levels.down` | Floor Down | Build/Floors [PageDown] | Tools > Floor/Reference Display > Down One Floor | Shift+M (X18); PageDown kept as a silent extra |
+| command | `levels.up` | Floor Up | Build/Floors [PageUp] | Tools > Floor/Reference Display > Up One Floor | Shift+N; PageUp kept as a silent extra |
+| command | `levels.down` | Floor Down | Build/Floors [PageDown] | Tools > Floor/Reference Display > Down One Floor | Shift+M; PageDown kept as a silent extra |
 | command | `annotate.autoExterior` | Auto Exterior Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Auto Exterior Dimensions |  |
 | command | `annotate.autoInterior` | Auto Interior Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Auto Interior Dimensions |  |
 | command | `annotate.deleteAutoDims` | Delete Auto Dimensions | Annotate/Dimensions | CAD > Automatic Dimensions > Delete Auto Dimensions | OURS variant |
@@ -1992,7 +1968,7 @@ positions see §4.
 | command | `cabinets.library` | Cabinet Library | Interior/Cabinets | Library Browser on Core Catalogs > Architectural > Cabinets |  |
 | command | `cad.import` | DXF or DWG Drawing… | File/Import | File > Import > Import Drawing (DWG/DXF)… |  |
 | command | `cad.exportDxf` | DXF/DWG (AutoCAD)… | File/Export | File > Export > Export Drawing (DWG/DXF)… |  |
-| command | `cad.export3d` | 3D Model (glTF, OBJ, STL, DAE, USDZ)… | File/Export | File > Export > 3D Model… | OURS formats (glTF, USDZ) beyond Chief (3DS, DAE, STL, 3D DWG/DXF) |
+| command | `cad.export3d` | 3D Model (glTF, OBJ, STL, DAE, USDZ)… | File/Export | File > Export > 3D Model… | Includes glTF and USDZ |
 | command | `cad.exportPlanImage` | Plan Image… | File/Export | File > Export > Export Picture… (plan tab active) |  |
 | command | `cad.export3dImage` | 3D Image… | File/Export | File > Export > Export Picture… (3D tab active) |  |
 | command | `cad.toWalls` | Convert CAD to Walls… | Build/Walls | Build > Wall > CAD to Walls; CAD Edit Toolbar: CAD to Walls |  |
@@ -2015,9 +1991,9 @@ positions see §4.
 | command | `cameras.stopPlayback` | Stop Playback | 3D/Record | 3D > Walkthroughs > Stop Playback |  |
 | command | `cameras.panorama` | Export 360° Panorama… | 3D | File > Export > Export 360 Panorama… |  |
 | command | `cameras.vr` | Enter VR | 3D | 3D > Virtual Reality |  |
-| command | `ceilings.flat` | Flat Ceiling | Build/Ceilings | Room contextual menu > Ceiling > Flat | OURS (Chief: Room Specification STRUCTURE panel) |
+| command | `ceilings.flat` | Flat Ceiling | Build/Ceilings | Room contextual menu > Ceiling > Flat | OURS |
 | command | `ceilings.vaulted` | Vaulted Ceiling | Build/Ceilings | Room contextual menu > Ceiling > Vaulted (manual: Build > Roof > Ceiling Plane) |  |
-| command | `ceilings.cathedral` | Cathedral Ceiling | Build/Ceilings | Room contextual menu > Ceiling > Cathedral | Chief: clear "Flat Ceiling Over This Room" |
+| command | `ceilings.cathedral` | Cathedral Ceiling | Build/Ceilings | Room contextual menu > Ceiling > Cathedral | Clear "Flat Ceiling Over This Room" |
 | command | `ceilings.tray` | Tray Ceiling | Build/Ceilings | Room Edit Toolbar: Make Tray Ceiling in Room |  |
 | command | `ceilings.coffered` | Coffered Ceiling | Build/Ceilings | Room Edit Toolbar: Make Nested Tray Ceiling |  |
 | command | `ceilings.none` | No Ceiling | Build/Ceilings | Room contextual menu > Ceiling > None | OURS |
@@ -2057,7 +2033,7 @@ positions see §4.
 | command | `dwl.place.opening-pass-through` | Pass-Through | Openings/Doorways & Niches | Build > Window > Pass-Through | the Build menu item runs this preset |
 | command | `dwl.place.window-niche` | Wall Niche | Openings/Doorways & Niches | Build > Window > Wall Niche | the Build menu item runs this preset |
 | command | `dwl.library` | Doors & Windows Library… | Openings | View > Library Browser (Doors / Windows folders) |  |
-| command | `electrical.interiorLights` | Interior Lights | 3D | 3D > Lighting > Interior Lights (toggle) | OURS (Chief: light sets) |
+| command | `electrical.interiorLights` | Interior Lights | 3D | 3D > Lighting > Interior Lights (toggle) | OURS |
 | command | `electrical.autoOutlets` | Auto Place Outlets | Electrical | Build > Electrical > Auto Place Outlets |  |
 | command | `electrical.autoLights` | Auto Place Lights | Electrical | Build > Electrical > Auto Place Lights | OURS |
 | command | `electrical.lightsOn` | Turn On All Lights on This Floor | Electrical | 3D > Lighting > Turn On All Lights on This Floor | OURS |
@@ -2071,25 +2047,25 @@ positions see §4.
 | command | `estimating.prices` | Price List… | Tools/Materials List | Tools > Materials List > Master List… |  |
 | command | `estimating.export` | Export Materials List… | Tools/Materials List | File > Export Materials List… |  |
 | command | `estimating.settings` | Estimate Settings… | Tools/Materials List | Tools > Materials List > Materials List Management… |  |
-| command | `fixtures.place.fx-fridge-french-36` | Refrigerator | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-range-gas-30` | Range | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-cooktop-gas-30` | Cooktop | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-wall-oven-double-30` | Wall Oven | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-microwave-otr-30` | Microwave | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-dishwasher-24` | Dishwasher | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-hood-wall-30` | Range Hood | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-washer-front-27` | Washer | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-dryer-front-27` | Dryer | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-toilet-elongated` | Toilet | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-tub-alcove-60x30` | Bathtub | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-shower-48x36` | Shower | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-sink-pedestal` | Bathroom Sink | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-sink-kitchen-double-33` | Kitchen Sink | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-fireplace-masonry` | Masonry Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-fireplace-corner` | Corner Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-fireplace-zero-clearance` | Zero-Clearance Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-fireplace-linear-60` | Linear Gas Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Chief: Library Browser only) |
-| command | `fixtures.place.fx-wood-stove` | Wood Stove | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Chief: Library Browser only) |
+| command | `fixtures.place.fx-fridge-french-36` | Refrigerator | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-range-gas-30` | Range | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-cooktop-gas-30` | Cooktop | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-wall-oven-double-30` | Wall Oven | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-microwave-otr-30` | Microwave | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-dishwasher-24` | Dishwasher | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-hood-wall-30` | Range Hood | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-washer-front-27` | Washer | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-dryer-front-27` | Dryer | Interior/Appliances | Library Browser item (Core Catalogs > Interiors > Appliances); Library > Quick Place > Appliances | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-toilet-elongated` | Toilet | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-tub-alcove-60x30` | Bathtub | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-shower-48x36` | Shower | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-sink-pedestal` | Bathroom Sink | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-sink-kitchen-double-33` | Kitchen Sink | Interior/Plumbing Fixtures | Library Browser item (Core Catalogs > Interiors > Bath and Kitchen Fixtures); Library > Quick Place > Bath and Kitchen Fixtures | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-fireplace-masonry` | Masonry Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-fireplace-corner` | Corner Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-fireplace-zero-clearance` | Zero-Clearance Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-fireplace-linear-60` | Linear Gas Fireplace | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Library Browser only) |
+| command | `fixtures.place.fx-wood-stove` | Wood Stove | Interior/Fireplaces | Library Browser item (Core Catalogs > Interiors > Fireplaces); Library > Quick Place > Fireplaces | OURS menu (Library Browser only) |
 | command | `fixtures.library.appliances` | More in the Library… | Interior/Appliances | Library > Quick Place > More in the Library… | opens the Library Browser on that folder |
 | command | `fixtures.library.plumbing-fixtures` | More in the Library… | Interior/Plumbing Fixtures | Library > Quick Place > More in the Library… | opens the Library Browser on that folder |
 | command | `fixtures.library.fireplaces` | More in the Library… | Interior/Fireplaces | Library > Quick Place > More in the Library… | opens the Library Browser on that folder |
@@ -2098,13 +2074,13 @@ positions see §4.
 | command | `foundation.select` | Select Foundation | Build/Foundation | Build > Floor > Select Foundation | OURS |
 | command | `foundation.delete` | Delete Foundation… | Build/Foundation | Build > Floor > Delete Foundation |  |
 | command | `framing.overview` | Framing Overview | 3D | 3D > Create Perspective View > Perspective Framing Overview |  |
-| command | `framing.show3d` | Show Framing | 3D | 3D > Camera View Options > Show Framing | OURS toggle (Chief: framing layers) |
+| command | `framing.show3d` | Show Framing | 3D | 3D > Camera View Options > Show Framing | OURS toggle |
 | command | `framing.settings` | Framing Settings… | Build/Framing | Build > Framing > Build Framing… |  |
-| command | `framing.plan` | Framing Plan (2D) | Build/Framing | Build > Framing > Framing Plan View | OURS shortcut (Chief: a Saved Plan View with the Framing layer set) |
+| command | `framing.plan` | Framing Plan (2D) | Build/Framing | Build > Framing > Framing Plan View | OURS shortcut |
 | command | `framing.overview2` | Framing Overview (3D) | Build/Framing | 3D > Create Orthographic View > Orthographic Framing Overview |  |
 | command | `interior.library` | Library… | Interior | View > Library Browser |  |
 | command | `ifc.import` | IFC (BIM)… | File/Import | File > Import > Import IFC (BIM)… | OURS |
-| command | `ifc.export` | IFC (BIM)… | File/Export | File > Export > Export IFC (BIM)… | OURS: Chief has no IFC |
+| command | `ifc.export` | IFC (BIM)… | File/Export | File > Export > Export IFC (BIM)… | OURS |
 | command | `view.layout` | Layout Sheets | View [5] | File > Open Layout (opens the Layout tab) | key 5 dropped |
 | command | `layout.exportPlanPdf` | Plan as PDF… | File/Export | File > Export > Export PDF… (plan tab active) |  |
 | command | `layout.exportSheetsPdf` | Layout Sheets as PDF… | File/Export | File > Export > Export PDF… (layout tab active, all pages) |  |
@@ -2127,7 +2103,7 @@ positions see §4.
 | command | `materials.planMaterials` | Plan Materials… | 3D/Materials | 3D > Materials > Plan Materials… |  |
 | command | `materials.new` | Define New Material… | 3D/Materials | 3D > Materials > Define New Material… | also Library Browser > User Catalog > New > Material |
 | command | `materials.edit` | Adjust Material Definition… | 3D/Materials | 3D > Materials > Adjust Material Definition… | starts tool `paint-adjust` |
-| command | `materials.import` | Import Texture as Material… | 3D/Materials | File > Import > Import Texture as Material… | OURS (Chief imports textures inside Define Material) |
+| command | `materials.import` | Import Texture as Material… | 3D/Materials | File > Import > Import Texture as Material… | OURS |
 | command | `materials.scope.component` | Component | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Component scoping mode |  |
 | command | `materials.scope.object` | Object | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Object scoping mode |  |
 | command | `materials.scope.room` | Room | 3D/Materials/Painter Scope | Material Painter Edit Toolbar: Room scoping mode |  |
@@ -2150,29 +2126,29 @@ positions see §4.
 | command | `plumbing.draw.drain` | Drain Pipe | Build/Plumbing | Build > Plumbing and HVAC > Drain Pipe | OURS |
 | command | `plumbing.draw.vent` | Vent Pipe | Build/Plumbing | Build > Plumbing and HVAC > Vent Pipe | OURS |
 | command | `plumbing.draw.gas` | Gas Pipe | Build/Plumbing | Build > Plumbing and HVAC > Gas Pipe | OURS |
-| command | `hvac.draw.supply-duct` | Supply Duct | Build/HVAC | Build > Plumbing and HVAC > Supply Duct | OURS (Chief has no MEP drawing tools) |
+| command | `hvac.draw.supply-duct` | Supply Duct | Build/HVAC | Build > Plumbing and HVAC > Supply Duct | OURS |
 | command | `hvac.draw.return-duct` | Return Duct | Build/HVAC | Build > Plumbing and HVAC > Return Duct | OURS |
 | command | `hvac.draw.flex-duct` | Flex Duct | Build/HVAC | Build > Plumbing and HVAC > Flex Duct | OURS |
 | command | `plumbing.connect` | Connect Fixtures… | Build/Plumbing | Build > Plumbing and HVAC > Connect Fixtures… | OURS |
 | command | `hvac.connect` | Connect Registers… | Build/HVAC | Build > Plumbing and HVAC > Connect Registers… | OURS |
 | command | `plumbing.removeAuto` | Remove Auto-Routed Pipes | Build/Plumbing | Build > Plumbing and HVAC > Remove Auto-Routed Pipes | OURS |
 | command | `plumbing.defaults` | Plumbing and HVAC Defaults… | Build/Plumbing | Build > Plumbing and HVAC > Plumbing and HVAC Defaults…; double-click the Plumbing and HVAC toolbar family | OURS (Default Settings > Plumbing and HVAC) |
-| command | `plumbing.schedule` | Plumbing Fixture Schedule… | Build/Plumbing | Tools > Schedules > Plumbing Fixture Schedule | Chief: Fixture Schedule |
+| command | `plumbing.schedule` | Plumbing Fixture Schedule… | Build/Plumbing | Tools > Schedules > Plumbing Fixture Schedule | Fixture Schedule |
 | command | `hvac.schedule` | HVAC Schedule… | Build/HVAC | Tools > Schedules > HVAC Schedule | OURS |
 | command | `plumbing.show3d` | Show Plumbing | 3D | 3D > Camera View Options > Show Plumbing | OURS |
 | command | `hvac.show3d` | Show HVAC | 3D | 3D > Camera View Options > Show HVAC | OURS |
 | command | `mep.xray` | Plumbing & HVAC X-Ray | 3D | 3D > Camera View Options > Plumbing and HVAC X-Ray | OURS |
 | command | `rendering.sun.settings` | Sun Settings… | 3D/Sun | 3D > Lighting > Adjust Sunlight… |  |
-| command | `rendering.sun.study` | Sun Study… | 3D/Sun | 3D > Walkthroughs > Create Stationary Walkthrough | Chief X17 sun study |
+| command | `rendering.sun.study` | Sun Study… | 3D/Sun | 3D > Walkthroughs > Create Stationary Walkthrough | Sun study |
 | command | `rendering.sun.images` | Save Shadow Study Images… | 3D/Sun | 3D > Walkthroughs > Save Shadow Study Images… | OURS |
 | command | `rendering.sun.now` | Set Sun to Current Date and Time | 3D/Sun | 3D > Lighting > Set Sun to Current Date and Time | OURS |
-| command | `rendering.sun.sky` | Generated Sky | 3D/Sun | 3D > Camera View Options > Generated Sky | Chief: camera BACKDROP panel |
+| command | `rendering.sun.sky` | Generated Sky | 3D/Sun | 3D > Camera View Options > Generated Sky | Camera BACKDROP panel |
 | command | `rendering.sun.nightLights` | Interior Lights On After Sunset | 3D/Sun | 3D > Lighting > Interior Lights On After Sunset | OURS |
 | command | `rendering.technique.standard` | Standard | 3D/Rendering/Technique | 3D > Rendering Techniques > Standard |  |
 | command | `rendering.technique.clay` | Clay | 3D/Rendering/Technique | 3D > Rendering Techniques > Clay |  |
 | command | `rendering.technique.glass` | Glass House | 3D/Rendering/Technique | 3D > Rendering Techniques > Glass House |  |
 | command | `rendering.technique.technical` | Technical Illustration | 3D/Rendering/Technique | 3D > Rendering Techniques > Technical Illustration |  |
-| command | `rendering.technique.lines` | Line Drawing | 3D/Rendering/Technique | 3D > Rendering Techniques > Vector View | ours "Line Drawing"; Hand Drawn Lines is a separate Chief toggle |
+| command | `rendering.technique.lines` | Line Drawing | 3D/Rendering/Technique | 3D > Rendering Techniques > Vector View | ours "Line Drawing"; Hand Drawn Lines is a separate toggle |
 | command | `rendering.technique.watercolor` | Watercolor | 3D/Rendering/Technique | 3D > Rendering Techniques > Watercolor |  |
 | command | `rendering.technique.pbr` | Physically Based (Ray Trace) | 3D/Rendering/Technique | 3D > Rendering Techniques > Physically Based |  |
 | command | `rendering.raytrace` | Ray Trace View | 3D/Rendering | 3D > Rendering Techniques > Physically Based | merge with rendering.technique.pbr |
@@ -2191,12 +2167,12 @@ positions see §4.
 | command | `site.terrainSpec` | Terrain Specification… | Site/Terrain | Terrain > Terrain Specification… |  |
 | command | `site.showContours` | Show Contours | Site/Terrain | Terrain > Show Contours (toggle; also Terrain Specification > CONTOURS) | OURS alias |
 | command | `site.deleteTerrain` | Delete Terrain… | Site/Terrain | Terrain > Clear Terrain… |  |
-| command | `site.propertyBearings` | Property Line by Bearings… | Site/Property | CAD > Lines > Input Line… (bearings, Property Lines layer) | Chief draws property lines as CAD lines |
+| command | `site.propertyBearings` | Property Line by Bearings… | Site/Property | CAD > Lines > Input Line… (bearings, Property Lines layer) | Uses CAD lines |
 | command | `templates.new` | New Plan From Template… | File | File > Templates > New Plan From Template… |  |
 | command | `templates.save` | Save as Template… | File | File > Templates > Save as Template… |  |
 | command | `templates.saveDefaults` | Save Defaults as My Defaults | File | File > Templates > Save Defaults as My Defaults | OURS (one set per unit system) |
 | command | `templates.importDefaults` | Import Settings… | File/Import | File > Import > Import Settings… |  |
-| command | `templates.resetDefaults` | Reset to Defaults… | Edit | Edit > Reset to Defaults… | Chief's object reset [M p.118]; factory settings reset is Default Settings > Plan > Restore Defaults |
+| command | `templates.resetDefaults` | Reset to Defaults… | Edit | Edit > Reset to Defaults… | Object reset [M p.118]; factory settings reset is Default Settings > Plan > Restore Defaults |
 | command | `wallTypes.edit` | Wall Types… | Build/Walls | Build > Wall > Define Wall Types… |  |
 | command | `wallTypes.reverseLayers` | Reverse Wall Layers | Build/Walls | Wall Edit Toolbar: Reverse Layers |  |
 | tool | `place-object` | Place Library Object | no group | Library Browser placement mode (internal tool behind Place Library Object) |  |
@@ -2230,9 +2206,9 @@ positions see §4.
 | tool | `partition` | Partition | group cabinets; Interior/Cabinets | Build > Cabinet > Partition |  |
 | tool | `custom-countertop` | Custom Countertop | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Countertop |  |
 | tool | `counter-hole` | Custom Counter Hole | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Counter Hole |  |
-| tool | `custom-backsplash` | Custom Backsplash | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Backsplash | drawn in plan along a wall (Chief: elevation/camera views) |
+| tool | `custom-backsplash` | Custom Backsplash | group cabinets; Interior/Cabinets | Build > Cabinet > Custom Backsplash | drawn in plan along a wall |
 | tool | `cad-line` | Line | group cad; Annotate/CAD | CAD > Lines > Draw Line |  |
-| tool | `cad-polyline` | Polyline | group cad; Annotate/CAD | CAD > Lines > Polyline | OURS (Chief: continuous Draw Line) |
+| tool | `cad-polyline` | Polyline | group cad; Annotate/CAD | CAD > Lines > Polyline | OURS |
 | tool | `cad-rect` | Rectangle | group cad; Annotate/CAD | CAD > Boxes > Rectangular Polyline |  |
 | tool | `cad-circle` | Circle | group cad; Annotate/CAD | CAD > Circles > Circle |  |
 | tool | `cad-arc` | Arc (3 points) | group cad; Annotate/CAD | CAD > Arcs > Draw Arc |  |
@@ -2241,8 +2217,8 @@ positions see §4.
 | tool | `wall-elevation` | Wall Elevation | group cameras; 3D/Views | 3D > Create Orthographic View > Wall Elevation |  |
 | tool | `walk-path` | Walkthrough Path | group cameras; 3D/Record | 3D > Walkthroughs > Create Walkthrough Path |  |
 | tool | `deck` | Deck | group foundation; Build/Decks | Build > Railing and Deck > Deck (Polygon Shaped Deck family) |  |
-| tool | `porch` | Porch | group foundation; Build/Decks | Build > Railing and Deck > Porch | OURS (Chief: room type Porch) |
-| tool | `patio` | Patio | group foundation; Build/Decks | Build > Slab > Patio Slab | OURS (Chief: Slab tool) |
+| tool | `porch` | Porch | group foundation; Build/Decks | Build > Railing and Deck > Porch | OURS |
+| tool | `patio` | Patio | group foundation; Build/Decks | Build > Slab > Patio Slab | OURS |
 | tool | `opening` | Empty Opening | group doors; Openings [O] | Build > Door > Doorway | key O dropped |
 | tool | `sliding-door` | Sliding Door | group doors; Openings | Build > Door > Sliding Door |  |
 | tool | `garage-door` | Garage Door | group doors; Openings | Build > Door > Garage Door |  |
@@ -2269,18 +2245,18 @@ positions see §4.
 | tool | `site-flat` | Flat Region | group site; Site/Terrain | Terrain > Modifier > Flat Region |  |
 | tool | `site-raised` | Raised Region | group site; Site/Terrain | Terrain > Modifier > Raised Region |  |
 | tool | `site-lowered` | Lowered Region | group site; Site/Terrain | Terrain > Modifier > Lowered Region |  |
-| tool | `site-property-line` | Property Line | group site; Site/Property | Terrain > Property Line | OURS tool (Chief: CAD line on Property Lines layer) |
+| tool | `site-property-line` | Property Line | group site; Site/Property | Terrain > Property Line | OURS tool |
 | tool | `site-driveway` | Driveway | group site; Site/Paths | Terrain > Driveway > Straight Driveway |  |
 | tool | `site-sidewalk` | Sidewalk | group site; Site/Paths | Terrain > Sidewalk > Straight Sidewalk |  |
-| tool | `site-path` | Garden Path | group site; Site/Paths | Terrain > Sidewalk > Garden Path | OURS (Chief: Stepping Stone tools) |
+| tool | `site-path` | Garden Path | group site; Site/Paths | Terrain > Sidewalk > Garden Path | OURS |
 | tool | `site-patio` | Paved Area | group site; Site/Paths | Terrain > Terrain Feature > Polyline Feature |  |
 | tool | `site-fence` | Fence | group site; Site/Fences | Build > Fencing > Fencing |  |
-| tool | `stair` | Draw Stairs | group stairs; Build/Stairs [S] | Build > Stairs > Draw Stairs | key S dropped (Chief: hold S = suspend Object Snaps) |
+| tool | `stair` | Draw Stairs | group stairs; Build/Stairs [S] | Build > Stairs > Draw Stairs | hold S to suspend Object Snaps |
 | tool | `stair-straight` | Straight Stairs | group stairs; Build/Stairs | Build > Stairs > Straight Stairs |  |
 | tool | `stair-l` | L-Shaped Stair | group stairs; Build/Stairs | Build > Stairs > L-Shaped Stairs |  |
-| tool | `stair-winder` | Winder Stair | group stairs; Build/Stairs | Build > Stairs > Winder Stairs | OURS (Chief: winders are a stair option) |
+| tool | `stair-winder` | Winder Stair | group stairs; Build/Stairs | Build > Stairs > Winder Stairs | OURS |
 | tool | `stair-u` | U-Shaped Stair | group stairs; Build/Stairs | Build > Stairs > U-Shaped Stairs |  |
-| tool | `stair-spiral` | Spiral Stair | group stairs; Build/Stairs | Build > Stairs > Spiral Stairs | OURS (Chief: spiral stairs are library symbols) |
+| tool | `stair-spiral` | Spiral Stair | group stairs; Build/Stairs | Build > Stairs > Spiral Stairs | OURS |
 | tool | `stair-curved` | Curved Stair | group stairs; Build/Stairs | Build > Stairs > Curve to Left / Curve to Right |  |
 | tool | `ramp` | Ramp | group stairs; Build/Stairs | Build > Stairs > Ramp |  |
 | tool | `landing` | Landing | group stairs; Build/Stairs | Build > Stairs > Landing |  |

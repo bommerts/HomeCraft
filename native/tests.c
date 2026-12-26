@@ -30,7 +30,7 @@ static int triangles(bool framing);
     } while (0)
 #define CLOSE_TO(x, y) CHECK(fabs((double)(x) - (double)(y)) < 1e-5)
 #include "test_ui.h"
-#include "test_chief.h"
+#include "test_binary_plan.h"
 static Json *json(const char *s) {
     return parse(s, strlen(s));
 }
@@ -400,15 +400,15 @@ int main(int argc, char **argv) {
     }
     test_floors(lib);
     desktop_tests(lib);
-    if (argc > 2 && SAME(argv[1], "--chief")) {
+    if (argc > 2 && SAME(argv[1], "--binary-plan")) {
         for (int i = 2; i < argc; i++) {
             wchar_t path[1024];
             wide(path, COUNT(path), argv[i]);
-            ChiefReport report;
-            Json *p = read_chief(path, &report);
+            PlanImportReport report;
+            Json *p = read_binary_plan(path, &report);
             if (!p) {
                 CHECK(report.error);
-                printf("Chief null\n");
+                printf("Plan null\n");
                 continue;
             }
             CHECK(load_doc(&app.doc, p));
@@ -417,7 +417,7 @@ int main(int argc, char **argv) {
             triangles(true);
             char *out = encode(plan());
             CHECK(out);
-            printf("Chief %s\n", out);
+            printf("Plan %s\n", out);
             free(out);
             release_doc(&app.doc);
         }
@@ -1879,58 +1879,59 @@ static void test_media(void) {
     drop(walk);
     drop(opt);
 }
-static void test_chief_details(void) {
+static void test_binary_plan_details(void) {
     BYTE data[4096] = {1, 0xca};
     put32(data + 2, 2994);
     put32(data + 10, 4);
     int end = 14;
-    end += chief_text(data + end, "First Save Product:");
-    end += chief_text(data + end, "Old edition");
-    end += chief_text(data + end, "Last Save Product: ");
-    end += chief_text(data + end, " Chief Architect Premier X12 ");
-    end += chief_text(data + end, "First Save Build:");
-    end += chief_text(data + end, "22.3.0.55x64");
-    end += chief_text(data + end, "First Save File Path:");
-    end += chief_text(data + end, "C:\\Project\\house.layout");
-    ChiefReport report;
-    CHECK(!parse_chief(data, (size_t)end, &report));
+    end += binary_plan_text(data + end, "First Save Product:");
+    end += binary_plan_text(data + end, "Old edition");
+    end += binary_plan_text(data + end, "Last Save Product: ");
+    end += binary_plan_text(data + end, " Sample Designer 12 ");
+    end += binary_plan_text(data + end, "First Save Build:");
+    end += binary_plan_text(data + end, "22.3.0.55x64");
+    end += binary_plan_text(data + end, "First Save File Path:");
+    end += binary_plan_text(data + end, "C:\\Project\\house.layout");
+    PlanImportReport report;
+    CHECK(!parse_binary_plan(data, (size_t)end, &report));
     CHECK(report.error && wcsstr(report.error, L".layout"));
     const double layers[] = {.5, .51, .9475, 8.4475, 8.9475}, inside[] = {.5, 4, 4.5};
-    end += chief_type_data(data + end, 37, "Siding-8", layers, COUNT(layers));
-    end += chief_type_data(data + end, 55, "Siding-8", layers, COUNT(layers));
-    end += chief_type_data(data + end, 66, "Interior-4", inside, COUNT(inside));
+    end += binary_plan_type_data(data + end, 37, "Siding-8", layers, COUNT(layers));
+    end += binary_plan_type_data(data + end, 55, "Siding-8", layers, COUNT(layers));
+    end += binary_plan_type_data(data + end, 66, "Interior-4", inside, COUNT(inside));
     int floor_start = end;
     end += 8;
     V a = v(40000, 30000), b = add(a, v(240, 0)), d = add(a, v(0, 144)), e = add(d, v(240, 0));
-    end += chief_typed_wall(data + end, a, b, 37);
-    end += chief_typed_wall(data + end, b, e, 55);
-    end += chief_typed_wall(data + end, e, d, 37);
-    end += chief_typed_wall(data + end, d, a, 55);
-    end += chief_wall(data + end, b, a, true);
-    end += chief_typed_wall(data + end, add(a, v(120, 0)), add(d, v(120, 0)), 66);
-    int n = chief_label(data + end, "Primary Bath", add(a, v(30, 30)));
+    end += binary_plan_typed_wall(data + end, a, b, 37);
+    end += binary_plan_typed_wall(data + end, b, e, 55);
+    end += binary_plan_typed_wall(data + end, e, d, 37);
+    end += binary_plan_typed_wall(data + end, d, a, 55);
+    end += binary_plan_wall(data + end, b, a, true);
+    end += binary_plan_typed_wall(data + end, add(a, v(120, 0)), add(d, v(120, 0)), 66);
+    int n = binary_plan_label(data + end, "Primary Bath", add(a, v(30, 30)));
     put32(data + end + 42, 0);
     end += n;
-    chief_record(data + end, 75, 16);
+    binary_plan_record(data + end, 75, 16);
     end += 16;
-    chief_record(data + end, 970, 16);
+    binary_plan_record(data + end, 970, 16);
     end += 16;
-    chief_record(data + floor_start, 30, (unsigned)(end - floor_start));
-    Json *p = parse_chief(data, (size_t)end, &report);
+    binary_plan_record(data + floor_start, 30, (unsigned)(end - floor_start));
+    Json *p = parse_binary_plan(data, (size_t)end, &report);
     CHECK(p && report.walls == 5 && report.custom_types == 1 && report.unknown_types == 1);
     CHECK(report.shifted && report.skipped == 3 && report.rooms == 1 && count(get(p, "walls")) == 5);
-    CHECK(!wcscmp(report.product, L"Chief Architect Premier X12") && !wcscmp(report.build, L"22.3.0.55x64"));
+    CHECK(!wcscmp(report.product, L"Sample Designer 12") && !wcscmp(report.build, L"22.3.0.55x64"));
     wchar_t summary[2048];
-    chief_summary(&report, p, summary);
+    binary_plan_summary(&report, p, summary);
     CHECK(wcsstr(summary, L"pictures (1)") && wcsstr(summary, L"other records (1)") &&
           wcsstr(summary, L"walls (1)"));
+    CHECK(wcsstr(summary, L"Binary plan") && !wcsstr(summary, L"Sample Designer"));
     CHECK(wcsstr(summary, L"build 22.3.0.55x64") && !wcsstr(summary, L"Old edition") &&
           !wcsstr(summary, L"Project"));
     CHECK(load_doc(&app.doc, p));
     p = plan();
     Json *s = settings(p), *types = get(p, "wallTypes"),
          *wall_type = find_id(types, text(s, "exteriorWallType"));
-    CHECK(is(s, "exteriorWallType", "chief-wt-1") && is(s, "interiorWallType", "interior-4"));
+    CHECK(is(s, "exteriorWallType", "imported-wt-1") && is(s, "interiorWallType", "interior-4"));
     CHECK(is(wall_type, "name", "Siding-8") && num(wall_type, "main") == 3);
     CLOSE_TO(num(s, "exteriorWallThickness"), 8.9475);
     Json *ls = get(wall_type, "layers");
@@ -1942,15 +1943,15 @@ static void test_chief_details(void) {
     CHECK(host(p, op) == at(get(p, "walls"), 0));
     CLOSE_TO(num(op, "offset"), 90);
     CHECK(travel(&app.doc, 0));
-    CHECK(is(at(get(plan(), "walls"), 1), "typeId", "chief-wt-1"));
+    CHECK(is(at(get(plan(), "walls"), 1), "typeId", "imported-wt-1"));
     release_doc(&app.doc);
 }
-static void test_chief_stairs(void) {
+static void test_binary_plan_stairs(void) {
     BYTE data[2600] = {1, 0xca};
     put32(data + 2, 2994);
     // A default pitch record, with no manually placed plane.
     BYTE *roof = data + 14;
-    chief_record(roof, 50, 148);
+    binary_plan_record(roof, 50, 148);
     roof[12] = 254;
     put32(roof + 13, UINT32_MAX);
     put64f(roof + 57, 1);
@@ -1964,27 +1965,27 @@ static void test_chief_stairs(void) {
         put64f(fl + 304, 108);
         int k = 312;
         if (!i) {
-            k += chief_wall(fl + k, v(0, 0), v(48, 0), false);
-            k += chief_wall(fl + k, v(48, 0), v(48, 150), false);
-            k += chief_wall(fl + k, v(48, 150), v(0, 150), false);
-            k += chief_wall(fl + k, v(0, 150), v(0, 0), false);
-            k += chief_label(fl + k, "UP", v(24, 20));
+            k += binary_plan_wall(fl + k, v(0, 0), v(48, 0), false);
+            k += binary_plan_wall(fl + k, v(48, 0), v(48, 150), false);
+            k += binary_plan_wall(fl + k, v(48, 150), v(0, 150), false);
+            k += binary_plan_wall(fl + k, v(0, 150), v(0, 0), false);
+            k += binary_plan_label(fl + k, "UP", v(24, 20));
             down = end + k + 76;
-            k += chief_label(fl + k, "DN", v(24, 130));
+            k += binary_plan_label(fl + k, "DN", v(24, 130));
         } else {
-            k += chief_wall(fl + k, v(.5, 145), v(50.5, 145), false);
-            k += chief_wall(fl + k, v(.5, 145), v(.5, 219), false);
-            k += chief_wall(fl + k, v(50.5, 145), v(50.5, 219), false);
-            k += chief_wall(fl + k, v(96, 219), v(-48, 219), false);
-            k += chief_wall(fl + k, v(-48, 219), v(-48, 339), false);
-            k += chief_wall(fl + k, v(-48, 339), v(96, 339), false);
-            k += chief_wall(fl + k, v(96, 339), v(96, 219), false);
+            k += binary_plan_wall(fl + k, v(.5, 145), v(50.5, 145), false);
+            k += binary_plan_wall(fl + k, v(.5, 145), v(.5, 219), false);
+            k += binary_plan_wall(fl + k, v(50.5, 145), v(50.5, 219), false);
+            k += binary_plan_wall(fl + k, v(96, 219), v(-48, 219), false);
+            k += binary_plan_wall(fl + k, v(-48, 219), v(-48, 339), false);
+            k += binary_plan_wall(fl + k, v(-48, 339), v(96, 339), false);
+            k += binary_plan_wall(fl + k, v(96, 339), v(96, 219), false);
         }
-        chief_record(fl, 30, (unsigned)k);
+        binary_plan_record(fl, 30, (unsigned)k);
         end += k;
     }
-    ChiefReport report;
-    Json *p = parse_chief(data, (size_t)end, &report);
+    PlanImportReport report;
+    Json *p = parse_binary_plan(data, (size_t)end, &report);
     CHECK(p && report.rebuilt_stairs == 1 && report.passages == 2 && report.rebuilt_roofs == 10);
     CHECK(load_doc(&app.doc, p) && travel(&app.doc, 0));
     Json *o = at(get(plan(), "stairs"), 0);
@@ -2009,52 +2010,52 @@ static void test_chief_stairs(void) {
     release_doc(&app.doc);
     data[down] = 'U';
     data[down + 1] = 'P';
-    p = parse_chief(data, (size_t)end, &report);
+    p = parse_binary_plan(data, (size_t)end, &report);
     CHECK(p && !report.rebuilt_stairs && !report.passages && count(get(p, "annotations")) == 2);
     drop(p);
 }
-static void chief_segment_bytes(BYTE *dst, V a, V b) {
+static void binary_plan_segment_bytes(BYTE *dst, V a, V b) {
     V dir = unit(sub(b, a));
     const double coords[] = {a.x, a.y, dir.x, dir.y, dist(a, b)};
     for (int k = 0; k < COUNT(coords); k++)
         put64f(dst + k * 8, coords[k]);
 }
-static int chief_outline(BYTE *dst, double x, double y, double w, double h) {
+static int binary_plan_outline(BYTE *dst, double x, double y, double w, double h) {
     const V corners[] = {v(x, y), v(x, y + h), v(x + w, y + h), v(x + w, y)};
     put32(dst, 4);
     for (int i = 0; i < 4; i++) {
         BYTE *e = dst + 4 + i * 114;
         put32(e, 31);
         e[23] = 254;
-        chief_segment_bytes(e + 44, corners[i], corners[(i + 1) % 4]);
+        binary_plan_segment_bytes(e + 44, corners[i], corners[(i + 1) % 4]);
     }
     return 4 + 114 * 4;
 }
-static int chief_roof_data(BYTE *dst, bool placed) {
+static int binary_plan_roof_data(BYTE *dst, bool placed) {
     int n = 8;
     if (placed) {
-        n += chief_outline(dst + n, 0, 0, 120, 180);
-        n += chief_outline(dst + n, 40, 50, 10, 20);
+        n += binary_plan_outline(dst + n, 0, 0, 120, 180);
+        n += binary_plan_outline(dst + n, 40, 50, 10, 20);
     }
     BYTE *b = dst + n;
     memset(b + 4, 255, 5);
     b[4] = 254;
-    chief_segment_bytes(b + 25, v(8, 0), v(8, 180));
+    binary_plan_segment_bytes(b + 25, v(8, 0), v(8, 180));
     put64f(b + 81, 115);
     put32(b + 89, 1);
     put64f(b + 93, atan((placed ? 8. : 6.) / 12));
-    chief_record(b + 140, 93, 24);
-    chief_record(dst, 50, (unsigned)n + 164);
+    binary_plan_record(b + 140, 93, 24);
+    binary_plan_record(dst, 50, (unsigned)n + 164);
     return n + 164;
 }
-static int chief_flight_data(BYTE *dst, int steps) {
-    chief_record(dst, 46, 348);
+static int binary_plan_flight_data(BYTE *dst, int steps) {
+    binary_plan_record(dst, 46, 348);
     dst[12] = 254;
-    chief_segment_bytes(dst + 33, v(35, 90), v(115, 90));
+    binary_plan_segment_bytes(dst + 33, v(35, 90), v(115, 90));
     dst[73] = 1;
     put32(dst + 74, 4);
     dst[78] = 8;
-    chief_record(dst + 108, 93, 16);
+    binary_plan_record(dst + 108, 93, 16);
     put64f(dst + 141, 42);
     put64f(dst + 149, 58);
     put64f(dst + 157, 2);
@@ -2063,29 +2064,29 @@ static int chief_flight_data(BYTE *dst, int steps) {
     put64f(dst + 292, 7);
     return 348;
 }
-static void test_chief_roof_stair_data(void) {
+static void test_binary_plan_roof_stair_data(void) {
     for (int valid = 0; valid < 2; valid++) {
         BYTE data[4096] = {1, 0xca};
         put32(data + 2, 2994);
         int n = 14;
-        n += chief_roof_data(data + n, false);
-        n += chief_flight_data(data + n, 8);
+        n += binary_plan_roof_data(data + n, false);
+        n += binary_plan_flight_data(data + n, 8);
         int floor0 = n;
         n += 8;
         int roof = n;
-        n += chief_roof_data(data + n, true);
+        n += binary_plan_roof_data(data + n, true);
         if (!valid)
             put64f(data + roof + 56, 5);
-        n += chief_flight_data(data + n, valid ? 8 : 7);
+        n += binary_plan_flight_data(data + n, valid ? 8 : 7);
         if (valid) {
-            int len = 8 + chief_outline(data + n + 8, 115, 69, 42, 42) + 27;
+            int len = 8 + binary_plan_outline(data + n + 8, 115, 69, 42, 42) + 27;
             put64f(data + n + len - 26, 65);
-            chief_record(data + n, 47, (unsigned)len);
+            binary_plan_record(data + n, 47, (unsigned)len);
             n += len;
         }
-        chief_record(data + floor0, 30, (unsigned)(n - floor0));
-        ChiefReport r;
-        Json *p = parse_chief(data, (size_t)n, &r);
+        binary_plan_record(data + floor0, 30, (unsigned)(n - floor0));
+        PlanImportReport r;
+        Json *p = parse_binary_plan(data, (size_t)n, &r);
         if (!valid) {
             CHECK(!p && r.skipped == 2 && r.error && !r.flights && !r.landings);
             continue;
@@ -2115,15 +2116,15 @@ static void test_chief_roof_stair_data(void) {
         release_doc(&app.doc);
     }
 }
-static void test_chief_room_data(void) {
+static void test_binary_plan_room_data(void) {
     BYTE data[8192];
-    int n = chief_room_bytes(data);
-    ChiefReport r;
+    int n = binary_plan_room_bytes(data);
+    PlanImportReport r;
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     CHECK(GetTempPathW(COUNT(dir), dir) && GetTempFileNameW(dir, L"oac", 0, path));
     FILE *file = _wfopen(path, L"wb");
     CHECK(file && fwrite(data, 1, (size_t)n, file) == (size_t)n && !fclose(file));
-    Json *p = read_chief(path, &r);
+    Json *p = read_binary_plan(path, &r);
     CHECK(DeleteFileW(path));
     CHECK(p && !r.error && r.version == 3810 && r.walls == 5 && r.cabinets == 2 && r.fixtures == 1 &&
           r.rooms == 2);
@@ -2146,8 +2147,8 @@ static void test_chief_room_data(void) {
     free_faces(&rooms);
     release_doc(&app.doc);
 }
-static int chief_legacy_dim(BYTE *dst, int last_adjust) {
-    chief_record(dst, 24, 824);
+static int binary_plan_legacy_dim(BYTE *dst, int last_adjust) {
+    binary_plan_record(dst, 24, 824);
     put64f(dst + 359, 100);
     put64f(dst + 383, 17);
     put64f(dst + 391, 42);
@@ -2159,19 +2160,19 @@ static int chief_legacy_dim(BYTE *dst, int last_adjust) {
     }
     return 824;
 }
-static void test_chief_legacy_data(void) {
+static void test_binary_plan_legacy_data(void) {
     BYTE data[12288] = {1, 0xca};
     put32(data + 2, 2994);
     int n = 14;
-    n += chief_type_data(data + n, 105, "Interior-6", NULL, 0);
+    n += binary_plan_type_data(data + n, 105, "Interior-6", NULL, 0);
     int floor0 = n;
     put64f(data + n + 295, 0);
     put64f(data + n + 304, 111);
     n += 312;
     int host_index = n;
-    n += chief_typed_wall(data + n, v(0, 0), v(120, 0), 105);
+    n += binary_plan_typed_wall(data + n, v(0, 0), v(120, 0), 105);
     BYTE *door = data + n;
-    chief_record(door, 9, 705);
+    binary_plan_record(door, 9, 705);
     put64f(door + 237, 30);
     put64f(door + 245, 30);
     put64f(door + 257, 80);
@@ -2181,35 +2182,35 @@ static void test_chief_legacy_data(void) {
     put64f(door + 644, 45);
     put64f(door + 652, 50);
     n += 705;
-    chief_record(data + host_index, 6, (unsigned)(n - host_index));
-    n += chief_box_data(data + n, "Base Cabinet", v(60, 20), 1, 21, 24, 36, 36, true, true);
+    binary_plan_record(data + host_index, 6, (unsigned)(n - host_index));
+    n += binary_plan_box_data(data + n, "Base Cabinet", v(60, 20), 1, 21, 24, 36, 36, true, true);
     BYTE *fan = data + n;
     put64f(fan + 223, 12.345);
     put64f(fan + 231, 45.625);
-    int length0 = 239 + chief_text(fan + 239, "Classic Ceiling Fan");
-    chief_record(fan, 21, (unsigned)length0);
+    int length0 = 239 + binary_plan_text(fan + 239, "Classic Ceiling Fan");
+    binary_plan_record(fan, 21, (unsigned)length0);
     n += length0;
     for (int j = 0; j < 2; j++) {
         put64f(data + n + 40, .625);
         put64f(data + n + 48, 3.5 + j);
-        int len = 12 + chief_text(data + n + 68, "Default Base Molding");
-        chief_record(data + n + 56, 122, (unsigned)len);
-        chief_record(data + n, 93, (unsigned)len + 56);
+        int len = 12 + binary_plan_text(data + n + 68, "Default Base Molding");
+        binary_plan_record(data + n + 56, 122, (unsigned)len);
+        binary_plan_record(data + n, 93, (unsigned)len + 56);
         n += 56 + len;
     }
-    chief_record(data + n, 67, 111);
+    binary_plan_record(data + n, 67, 111);
     put64f(data + n + 95, 22);
     put64f(data + n + 103, 9);
     n += 111;
-    chief_record(data + floor0, 30, (unsigned)(n - floor0));
+    binary_plan_record(data + floor0, 30, (unsigned)(n - floor0));
     floor0 = n;
     put64f(data + n + 295, 117.25);
     put64f(data + n + 304, 96);
     n += 312;
-    n += chief_legacy_dim(data + n, 0);
-    n += chief_legacy_dim(data + n, 2);
-    n += chief_legacy_dim(data + n, 6);
-    chief_record(data + n, 24, 600);
+    n += binary_plan_legacy_dim(data + n, 0);
+    n += binary_plan_legacy_dim(data + n, 2);
+    n += binary_plan_legacy_dim(data + n, 6);
+    binary_plan_record(data + n, 24, 600);
     put32(data + n + 442, 3);
     n += 600;
     BYTE *rich = data + n;
@@ -2220,18 +2221,18 @@ static void test_chief_legacy_data(void) {
     int len = 100;
     const unsigned glyphs[][4] = {{'S', 'i', 't', 'e'}, {0x65e5, 0x672c, 0x8a9e, 0x1f3e0}};
     for (int i = 0; i < 2; i++) {
-        chief_record(rich + len, 329 + i, 32);
+        binary_plan_record(rich + len, 329 + i, 32);
         put32(rich + len + 8, 1);
         put32(rich + len + 12, 4);
         for (int k = 0; k < 4; k++)
             put32(rich + len + 16 + 4 * k, glyphs[i][k]);
         len += 32;
     }
-    chief_record(rich, 320, (unsigned)len);
+    binary_plan_record(rich, 320, (unsigned)len);
     n += len;
-    chief_record(data + floor0, 30, (unsigned)(n - floor0));
-    ChiefReport r;
-    Json *p = parse_chief(data, (size_t)n, &r);
+    binary_plan_record(data + floor0, 30, (unsigned)(n - floor0));
+    PlanImportReport r;
+    Json *p = parse_binary_plan(data, (size_t)n, &r);
     CHECK(p && !r.error && r.skipped == 1 && r.molding_varies && r.cabinets == 1 && r.electrical == 1);
     CHECK(count(get(p, "walls")) == 1 && count(get(p, "levels")) == 2);
     CLOSE_TO(num(at(get(p, "walls"), 0), "thickness"), 6.5);
@@ -2266,29 +2267,29 @@ static void test_chief_legacy_data(void) {
           is(at(get(plan(), "annotations"), 0), "text", "Site\n日本語🏠"));
     release_doc(&app.doc);
 }
-static void test_chief(void) {
-    test_chief_legacy_data();
-    test_chief_room_data();
-    test_chief_roof_stair_data();
-    ChiefReport report;
+static void test_binary_plan(void) {
+    test_binary_plan_legacy_data();
+    test_binary_plan_room_data();
+    test_binary_plan_roof_stair_data();
+    PlanImportReport report;
     BYTE data[1024] = {1, 0xca};
     put32(data + 2, 3810);
-    CHECK(!parse_chief(data, 10, &report) && report.error);
+    CHECK(!parse_binary_plan(data, 10, &report) && report.error);
     put32(data + 6, UINT32_MAX);
-    CHECK(!parse_chief(data, sizeof data, &report) && report.error);
+    CHECK(!parse_binary_plan(data, sizeof data, &report) && report.error);
     put32(data + 6, 0);
-    CHECK(!parse_chief(data, sizeof data, &report) && report.error);
+    CHECK(!parse_binary_plan(data, sizeof data, &report) && report.error);
     for (int first = 0; first <= 1; first++) {
         memset(data + 14, 0, sizeof data - 14);
         int end = 22;
         if (first)
-            end += chief_wall(data + end, v(0, 0), v(200, 0), true);
-        end += chief_wall(data + end, v(100, -60), v(100, 60), false);
+            end += binary_plan_wall(data + end, v(0, 0), v(200, 0), true);
+        end += binary_plan_wall(data + end, v(100, -60), v(100, 60), false);
         if (!first)
-            end += chief_wall(data + end, v(0, 0), v(200, 0), true);
-        chief_record(data + 14, 30, (unsigned)end - 14);
-        CHECK(!parse_chief(data, (size_t)end - 1, &report) && report.error);
-        Json *p = parse_chief(data, (size_t)end, &report);
+            end += binary_plan_wall(data + end, v(0, 0), v(200, 0), true);
+        binary_plan_record(data + 14, 30, (unsigned)end - 14);
+        CHECK(!parse_binary_plan(data, (size_t)end - 1, &report) && report.error);
+        Json *p = parse_binary_plan(data, (size_t)end, &report);
         CHECK(p && report.version == 3810 && !report.error && report.fitted == 0 && !report.skipped);
         CHECK(count(get(p, "walls")) == 4 && count(get(p, "openings")) == 1);
         CHECK(load_doc(&app.doc, p));
@@ -2302,8 +2303,8 @@ static void test_chief(void) {
         CHECK(triangles(false) > 0);
         release_doc(&app.doc);
     }
-    test_chief_details();
-    test_chief_stairs();
+    test_binary_plan_details();
+    test_binary_plan_stairs();
 }
 static void test_preferences(void) {
     app.view = PLAN_VIEW;
@@ -19902,11 +19903,11 @@ static void test_cad_pictures(void) {
     put64f(r + 74, -1);
     put64f(r + 82, 64);
     put64f(r + 90, 128);
-    chief_record(r, 75, 230 + bytes);
-    chief_record(data + 14, 30, 8 + 230 + bytes);
-    ChiefReport report;
+    binary_plan_record(r, 75, 230 + bytes);
+    binary_plan_record(data + 14, 30, 8 + 230 + bytes);
+    PlanImportReport report;
     size_t len = 22 + 230 + (size_t)bytes;
-    Json *p = parse_chief(data, len, &report);
+    Json *p = parse_binary_plan(data, len, &report);
     CHECK(p && !report.skipped && count(get(p, "textures")) == 1 && count(get(p, "cadShapes")) == 1);
     Json *o = at(get(p, "cadShapes"), 0), *picture = at(get(p, "textures"), 0);
     CHECK(flag(o, "box") && flag(o, "closed") && is(o, "imageId", id(picture)));
@@ -19964,13 +19965,13 @@ static void test_cad_pictures(void) {
     select_one(NULL);
     release_doc(&app.doc);
     put32(r + 226, UINT32_MAX);
-    CHECK(!parse_chief(data, len, &report) && report.error);
+    CHECK(!parse_binary_plan(data, len, &report) && report.error);
     put32(r + 226, bytes);
     r[230] = 0;
-    CHECK(!parse_chief(data, len, &report) && report.error);
+    CHECK(!parse_binary_plan(data, len, &report) && report.error);
     r[230] = 0xff;
     r[230 + bytes - 1] = 0;
-    CHECK(!parse_chief(data, len, &report) && report.error);
+    CHECK(!parse_binary_plan(data, len, &report) && report.error);
 }
 static void test_cad_edit_gestures(void) {
 
@@ -27803,7 +27804,7 @@ static void desktop_tests(Json *lib) {
     test_selection();
     test_tools();
     test_ifc_input();
-    test_chief();
+    test_binary_plan();
     Json *templates = get(lib, "templates");
     EACH (templates, i)
         if (i >= 3) {

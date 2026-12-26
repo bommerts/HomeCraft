@@ -16,7 +16,7 @@ static int checks;
     } while (0)
 
 #include "test_ui.h"
-#include "test_chief.h"
+#include "test_binary_plan.h"
 
 /* Queue nested dialogs so the tests exercise the real command handlers
    without letting any top-level window or file picker appear. */
@@ -317,12 +317,12 @@ static void edit_during_file_selection(void) {
 }
 
 static void save_commands(const wchar_t *dir) {
-    wchar_t file[1024], bad[1024], chief[1024];
+    wchar_t file[1024], bad[1024], binary_plan[1024];
     swprintf(file, COUNT(file), L"%ls\\Saved.house", dir);
     swprintf(bad, COUNT(bad), L"%ls\\Damaged.house", dir);
-    swprintf(chief, COUNT(chief), L"%ls\\Import.plan", dir);
+    swprintf(binary_plan, COUNT(binary_plan), L"%ls\\Import.plan", dir);
     CHECK(save_bytes(bad, "{\"version\":17,\"walls\":[]}"));
-    CHECK(save_bytes(chief, "do not replace"));
+    CHECK(save_bytes(binary_plan, "do not replace"));
     command(NEW_PLAN);
     setstr(plan(), "edits", "first");
     changed(true);
@@ -357,12 +357,12 @@ static void save_commands(const wchar_t *dir) {
     expect_file(true, L"house", NULL);
     SendMessageW(app.main, WM_CLOSE, 0, 0);
     CHECK(IsWindow(app.main) && dirty(&app.doc));
-    expect_file(true, L"house", chief);
+    expect_file(true, L"house", binary_plan);
     expect_prompt(L"HomeCraft", L"import-only", IDOK);
     command(SAVE_AS);
     CHECK(!*app.path && dirty(&app.doc));
     WIN32_FILE_ATTRIBUTE_DATA data;
-    CHECK(GetFileAttributesExW(chief, GetFileExInfoStandard, &data) && data.nFileSizeLow == 14);
+    CHECK(GetFileAttributesExW(binary_plan, GetFileExInfoStandard, &data) && data.nFileSizeLow == 14);
     expect_file(true, L"house", file);
     command(SAVE_AS);
     CHECK(!dirty(&app.doc) && !wcscmp(app.path, file));
@@ -413,7 +413,7 @@ static void save_commands(const wchar_t *dir) {
     CHECK(is(plan(), "edits", "newer") && !wcscmp(app.path, file));
     check_ui_idle();
     command(NEW_PLAN);
-    CHECK(DeleteFileW(file) && DeleteFileW(chief) && DeleteFileW(bad));
+    CHECK(DeleteFileW(file) && DeleteFileW(binary_plan) && DeleteFileW(bad));
 }
 static int select_recovery(HWND h) {
     cancel_recovery(h);
@@ -2356,12 +2356,16 @@ static void palette_commands(void) {
 }
 static int turn_off_undo(HWND h) {
     inspector_page(h, L"General");
+    CHECK(IsDlgButtonChecked(h, 304) == BST_CHECKED);
+    CHECK(CheckDlgButton(h, 304, BST_UNCHECKED));
     CHECK(IsDlgButtonChecked(h, 301) == BST_CHECKED);
     CHECK(CheckDlgButton(h, 301, BST_UNCHECKED));
     return IDOK;
 }
 static int turn_on_undo(HWND h) {
     inspector_page(h, L"General");
+    CHECK(IsDlgButtonChecked(h, 304) == BST_UNCHECKED);
+    CHECK(CheckDlgButton(h, 304, BST_CHECKED));
     CHECK(IsDlgButtonChecked(h, 301) == BST_UNCHECKED);
     CHECK(CheckDlgButton(h, 301, BST_CHECKED));
     inspector_change(h, 2, L"2");
@@ -2463,7 +2467,7 @@ static void history_commands(void) {
     command(UNDO);
     CHECK(units(plan()) == MM && strstr(app.doc.history[0].json, "\"mm\""));
     Json *saved = read_plan(app.preferences_path);
-    CHECK(saved && !option(saved, "undoEnabled", true));
+    CHECK(saved && !option(saved, "undoEnabled", true) && !option(saved, "checkForUpdates", true));
     drop(saved);
     V center = app.center;
     key_event(app.canvas, VK_RIGHT, false, false, false);
@@ -2472,6 +2476,7 @@ static void history_commands(void) {
     expect_inspector(L"Preferences", turn_on_undo);
     command(PREFERENCES);
     CHECK(!step_count && app.doc.max_undos == 2 && !app.doc.last && dirty(&app.doc));
+    CHECK(flag(app.prefs, "checkForUpdates"));
     CHECK(stamp == json_stamp(0, plan()));
     for (int n = 0; n < 4; n++) {
         setnum(plan(), "step", n);
@@ -11066,30 +11071,30 @@ static void exchange_commands(const wchar_t *dir) {
     swprintf(house, COUNT(house), L"%ls\\Converted house.house", dir);
     swprintf(ifc, COUNT(ifc), L"%ls\\Exported.ifc", dir);
     BYTE data[8192], readback[8192];
-    size_t n = (size_t)chief_room_bytes(data);
+    size_t n = (size_t)binary_plan_room_bytes(data);
     FILE *f = _wfopen(input, L"wbx");
     CHECK(f && fwrite(data, 1, n, f) == n && !fclose(f));
     CHECK(save_bytes(bad, "damaged"));
     setstr(plan(), "test", "unsaved");
     changed(true);
     expect_file(false, L"plan", bad);
-    expect_prompt(L"HomeCraft", L"valid Chief Architect", IDOK);
-    command(CHIEF_OPEN);
+    expect_prompt(L"HomeCraft", L"valid binary .plan", IDOK);
+    command(BINARY_PLAN_OPEN);
     CHECK(is(plan(), "test", "unsaved") && dirty(&app.doc));
     unsigned prior_instance = app.doc.instance;
     before_prompt_answer = edit_during_save_prompt;
     expect_file(false, L"plan", input);
-    expect_prompt(L"Import Chief Architect Plan", L"2 cabinets, 1 fixtures", IDOK);
-    command(CHIEF_OPEN);
+    expect_prompt(L"Import Binary Plan", L"2 cabinets, 1 fixtures", IDOK);
+    command(BINARY_PLAN_OPEN);
     CHECK(!before_prompt_answer && app.doc.instance == prior_instance);
     CHECK(is(plan(), "promptDraft", "pending") && is(plan(), "test", "unsaved"));
     unset(plan(), "promptDraft");
     for (int i = 0; i < 3; i++) {
         expect_file(false, L"plan", input);
-        expect_prompt(L"Import Chief Architect Plan", L"2 cabinets, 1 fixtures", i ? IDOK : IDCANCEL);
+        expect_prompt(L"Import Binary Plan", L"2 cabinets, 1 fixtures", i ? IDOK : IDCANCEL);
         if (i)
             expect_prompt(L"HomeCraft", L"Save changes", i == 1 ? IDCANCEL : IDNO);
-        command(CHIEF_OPEN);
+        command(BINARY_PLAN_OPEN);
         check_ui_idle();
         if (i < 2)
             CHECK(is(plan(), "test", "unsaved") && dirty(&app.doc));

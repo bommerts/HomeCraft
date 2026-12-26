@@ -146,6 +146,7 @@ const TIMER_SUN: u64 = 6;
 const TIMER_PREVIEW: u64 = 7;
 const TIMER_PREFERENCES: u64 = 8;
 const TIMER_WALKER: u64 = 10;
+const TIMER_UPDATES: u64 = 11;
 
 /// The zoom range shared by the plan view and its history.
 const MIN_ZOOM: f64 = 0.002;
@@ -1603,6 +1604,7 @@ fn run_command(command: i32) {
             return;
         }
     }
+    let updates_were_off = command == PREFERENCES && !ed.pref_option(c"checkForUpdates", true);
     let editors: [unsafe extern "C" fn(i32) -> bool; 3] =
         [settings_action, selection_command, extra_command];
     for handler in editors {
@@ -1612,6 +1614,9 @@ fn run_command(command: i32) {
             return;
         }
         if handled {
+            if updates_were_off && ed.pref_option(c"checkForUpdates", true) {
+                schedule_update(main, 3000);
+            }
             if changes_tool_options(command) {
                 // SAFETY: as for finish_cost_edit.
                 unsafe { browser_refresh(P_PROPERTIES, true) };
@@ -1728,7 +1733,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             return true;
         }
         NEW_PLAN => start_from(DrawingSource::Default),
-        OPEN_PLAN | CHIEF_OPEN | IFC_OPEN | DXF_OPEN => {
+        OPEN_PLAN | BINARY_PLAN_OPEN | IFC_OPEN | DXF_OPEN => {
             // SAFETY: an open command on the running desktop's thread. The
             // file dialog pumps messages and no editor borrow is held.
             unsafe { choose_and_open_drawing(command) };
@@ -3498,7 +3503,7 @@ fn main_message(ed: Editor, window: Hwnd, message: MainMessage<'_>) -> Option<i6
             Some(0)
         }
         MainMessage::Close => {
-            close_desktop(ed, window);
+            close_desktop(ed, window, None);
             Some(0)
         }
         MainMessage::Destroy => {
@@ -3568,10 +3573,109 @@ fn timer_owner(id: u64) -> Option<TimerOwner> {
     })
 }
 
+// Workers never hold editor state or window handles. Poll only while a request
+// is active and stop the timer before opening a dialog, which pumps messages.
+enum UpdateResult {
+    Checked(Option<updates::Update>),
+    Downloaded(Option<updates::Installer>),
+}
+
+thread_local! {
+    static UPDATE_JOB: Cell<Option<std::thread::JoinHandle<UpdateResult>>> = const { Cell::new(None) };
+}
+
+const UPDATE_DAY: u32 = 24 * 60 * 60 * 1000;
+
+fn schedule_update(window: Hwnd, delay: u32) {
+    if input_ready() {
+        // SAFETY: the main window owns the timer. No pointers or callbacks.
+        unsafe { SetTimer(window, TIMER_UPDATES, delay, None) };
+    }
+}
+
+fn start_update_job(window: Hwnd, job: impl FnOnce() -> UpdateResult + Send + 'static) {
+    match std::thread::Builder::new()
+        .name("HomeCraft update".into())
+        .spawn(job)
+    {
+        Ok(worker) => {
+            UPDATE_JOB.set(Some(worker));
+            schedule_update(window, 500);
+        }
+        Err(_) => {
+            schedule_update(window, UPDATE_DAY);
+            show_status();
+            show_notice(wide_str!(
+                "Windows could not start the HomeCraft update check or download."
+            ));
+        }
+    }
+}
+
+fn update_timer(ed: Editor, window: Hwnd) {
+    if !input_ready() || !captured_window().is_null() {
+        return;
+    }
+    // SAFETY: wait for the main window rather than interrupting a modal edit.
+    if unsafe {
+        IsWindowEnabled(window) == 0 || GetActiveWindow() != window || IsIconic(window) != 0
+    } {
+        return;
+    }
+    stop_timer(window, TIMER_UPDATES);
+    let enabled = ed.pref_option(c"checkForUpdates", true);
+    let Some(job) = UPDATE_JOB.take() else {
+        if enabled {
+            start_update_job(window, || UpdateResult::Checked(updates::check()));
+        }
+        return;
+    };
+    if !job.is_finished() {
+        UPDATE_JOB.set(Some(job));
+        schedule_update(window, 500);
+        return;
+    }
+    let result = job.join().ok();
+    match result {
+        Some(UpdateResult::Checked(Some(update))) if enabled => {
+            let mut prompt = update.offer();
+            // SAFETY: both strings outlive the modal Yes/No prompt. Default to No.
+            let yes = unsafe {
+                native_prompt(
+                    window,
+                    prompt.as_mut_ptr(),
+                    wide_ptr!("HomeCraft Update"),
+                    4 | 64 | 256,
+                )
+            } == 6;
+            if yes && input_ready() && ed.pref_option(c"checkForUpdates", true) {
+                status_text(ed, wide_str!("Downloading the HomeCraft update..."));
+                start_update_job(window, move || UpdateResult::Downloaded(update.download()));
+                return;
+            }
+        }
+        Some(UpdateResult::Downloaded(setup)) => {
+            show_status();
+            if input_ready() && enabled {
+                if let Some(setup) = setup {
+                    schedule_update(window, UPDATE_DAY);
+                    close_desktop(ed, window, Some(setup));
+                    return;
+                } else {
+                    show_notice(wide_str!("HomeCraft could not download or verify the update. No changes were made. Try again by reopening HomeCraft."));
+                }
+            }
+        }
+        _ => {}
+    }
+    schedule_update(window, UPDATE_DAY);
+}
+
 /// Run the owner of a main window timer.
 fn timer_elapsed(ed: Editor, window: Hwnd, id: u64) {
     let now = GetTickCount64();
     match id {
+        TIMER_UPDATES => update_timer(ed, window),
         TIMER_PREFERENCES => {
             // The timer only delays a save, so it runs once.
             stop_timer(window, TIMER_PREFERENCES);
@@ -3628,7 +3732,7 @@ fn app_deactivated(ed: Editor) {
 /// Close the desktop if the drawing can be closed. Save prompts dispatch
 /// nested messages. A second WM_CLOSE cannot dispose the windows while the
 /// first is still using them.
-fn close_desktop(ed: Editor, window: Hwnd) {
+fn close_desktop(ed: Editor, window: Hwnd, setup: Option<updates::Installer>) {
     if DESKTOP_PHASE.get() != Phase::Running {
         return;
     }
@@ -3642,6 +3746,15 @@ fn close_desktop(ed: Editor, window: Hwnd) {
         if !on_editor_thread() || phase.get() != Phase::Closing {
             return;
         }
+        // Do not launch Setup until the normal save and cancel checks pass.
+        if let Some(setup) = setup {
+            if !setup.launch() {
+                show_notice(wide_str!(
+                    "Windows could not start the HomeCraft installer. HomeCraft will stay open."
+                ));
+                return;
+            }
+        }
         save_position(ed, window);
         // SAFETY: the desktop is closing on its own thread and nothing
         // borrowed from the editor is held. Recovery data is discarded and
@@ -3651,6 +3764,7 @@ fn close_desktop(ed: Editor, window: Hwnd) {
         unsafe {
             recovery_close(true);
             KillTimer(window, TIMER_RECOVERY);
+            KillTimer(window, TIMER_UPDATES);
             stop_navigation_input();
             recording_finish();
             tools_dispose();
@@ -3840,6 +3954,12 @@ fn start_desktop(path: &DrawingPath) {
     // SAFETY: a modal dialog on the running desktop's thread, with no
     // editor borrow held across it.
     unsafe { recovery_dialog(true) };
+    if input_ready() {
+        updates::clear_installer();
+        if ed.pref_option(c"checkForUpdates", true) {
+            schedule_update(ed.main(), 3000);
+        }
+    }
 }
 
 /// # Safety

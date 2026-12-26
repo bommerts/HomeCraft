@@ -1901,9 +1901,9 @@ fn import_extensions_ignore_case_and_folder_names() {
     let house = path(r"C:\Folder.PLAN\example.house");
     assert!(house.allowed_target());
     assert!(!house.has_extension(".plan"));
-    let chief = path(r"C:\Folder\MODEL.Plan");
-    assert!(chief.has_extension(".plan"));
-    assert!(!chief.allowed_target());
-    assert!(chief.matches(&path(r"c:\folder\Model.plan")));
+    let binary_plan = path(r"C:\Folder\MODEL.Plan");
+    assert!(binary_plan.has_extension(".plan"));
+    assert!(!binary_plan.allowed_target());
+    assert!(binary_plan.matches(&path(r"c:\folder\Model.plan")));
     assert!(!path("model.plan. ").allowed_target());
 }

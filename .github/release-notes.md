@@ -1,4 +1,4 @@
-**Open and import Chief Architect `.plan` files** in HomeCraft for Windows. Review the import summary and save your work as a new `.house` file. The original plan stays unchanged.
+**Open and import `.plan` files** in HomeCraft for Windows. Review the import summary and save your work as a new `.house` file. The original plan stays unchanged.
 
 Import support is partial and has been tested with synthetic drawings. Check the imported walls, rooms, openings and other details before using the design.
 
@@ -13,5 +13,3 @@ Import support is partial and has been tested with synthetic drawings. Check the
 Windows N editions require the Media Feature Pack for video export.
 
 The app and installer are unsigned. Windows SmartScreen may show a warning.
-
-Chief Architect is a trademark of Chief Architect, Inc. HomeCraft is an independent project, not affiliated with or endorsed by Chief Architect, Inc.

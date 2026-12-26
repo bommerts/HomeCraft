@@ -1180,7 +1180,7 @@
     <path d="M13.4 3.4l3.2 3.2M16.6 3.4l-3.2 3.2" fill="none" stroke="#fff" stroke-width="1.2"/>
   </g>
   <g id="i157" transform="translate(530 250)" fill="none" stroke-linejoin="round" stroke-linecap="round">
-    <!-- chiefPlan.import -->
+    <!-- binaryPlan.import -->
     <rect x="2" y="2" width="13" height="16" fill="#ffffff" stroke="#3a3f46" stroke-width="1"/>
     <text x="8.5" y="12" font-family="Segoe UI" font-size="5.2" font-weight="800" text-anchor="middle" fill="#2a78d6" stroke="none">CA</text>
     <path d="M15.5 16.4l2.1 -2.1h-1.2v-2.4h-1.7999v2.4h-1.2z" fill="#3a9a3c" stroke="#3a3f46" stroke-width="0.7"/>

@@ -1,4 +1,4 @@
-//! Import of Chief Architect `.plan` drawings.
+//! Import of binary `.plan` drawings.
 //!
 //! The file is one borrowed byte slice. Every read from it is checked, and a
 //! read past the end of a record yields zero, NaN or nothing. Records form a
@@ -20,9 +20,9 @@ const MAX_ITEMS: i32 = 16000;
 const MAX_VERTICES: usize = 100_000;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const SUMMARY_CHARS: usize = 2048;
-const X12: u32 = 2994;
+const FORMAT_2994: u32 = 2994;
 
-/// A static message for `ChiefReport::error`.
+/// A static message for `PlanImportReport::error`.
 type Failure = &'static [u16];
 
 fn too_large() -> Failure {
@@ -270,7 +270,7 @@ fn index_records(file: &[u8], start: usize, version: u32) -> Result<Vec<Item<'_>
         }
         items[parent].last = index as u32;
         // A picture can contain record markers by chance.
-        if kind == 75 && items[parent].kind == 30 && version == X12 {
+        if kind == 75 && items[parent].kind == 30 && version == FORMAT_2994 {
             i = end;
         } else {
             parent = index;
@@ -341,18 +341,16 @@ fn classify(s: &[u8], rules: &[Rule]) -> Option<&'static CStr> {
         .map(|&(_, name)| name)
 }
 
-const BOILERPLATE: [&str; 15] = [
+const BOILERPLATE: [&str; 13] = [
     "description",
     "%automatic_description%",
     "Default",
     "Default Base Molding",
     "Arial",
-    "Chief Blueprint",
     "Tahoma",
     "Calibri",
     "Times New Roman",
     "Copyright",
-    "Chief Architect, Inc.",
     "Windows-1252",
     "--N/A--",
     "PADDLE",
@@ -360,9 +358,10 @@ const BOILERPLATE: [&str; 15] = [
 ];
 
 fn boilerplate(s: &CStr) -> bool {
-    BOILERPLATE
-        .iter()
-        .any(|skip| skip.as_bytes() == s.to_bytes())
+    let text = s.to_bytes();
+    text.ends_with(b" Blueprint")
+        || text.ends_with(b", Inc.")
+        || BOILERPLATE.iter().any(|skip| skip.as_bytes() == text)
 }
 
 /// All useful text in a record, and the single best name for it.
@@ -537,7 +536,7 @@ const ROOM_TYPES: &[Rule] = &[
     ("storage|mech", c"storage"),
 ];
 
-/// Positions match `ChiefReport::omitted`. The last entry collects the rest.
+/// Positions match `PlanImportReport::omitted`. The last entry collects the rest.
 const CATEGORIES: [(i32, &str); 23] = [
     (6, "walls"),
     (9, "doors"),
@@ -695,8 +694,8 @@ impl Storey<'_> {
     }
 }
 
-struct Chief<'a> {
-    report: &'a mut ChiefReport,
+struct BinaryPlanReader<'a> {
+    report: &'a mut PlanImportReport,
     library: PlanRef<'a>,
     plan: json::Owned,
     definitions: Vec<WallType<'a>>,
@@ -712,7 +711,7 @@ struct Chief<'a> {
     pitch: f64,
 }
 
-fn skip(report: &mut ChiefReport, kind: i32) {
+fn skip(report: &mut PlanImportReport, kind: i32) {
     let other = CATEGORIES.len() - 1;
     let i = CATEGORIES[..other]
         .iter()
@@ -964,7 +963,7 @@ fn plain_layers(layers: &mut PlanEdit<'_>, widths: &[f64]) -> i32 {
     main
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     /// Match a definition to a library type, an earlier one or a new type.
     fn define_type(&mut self, index: usize) {
         let t = &mut self.definitions[index];
@@ -1020,7 +1019,7 @@ impl Chief<'_> {
         self.custom.push(index);
         self.report.custom_types += 1;
 
-        let id = c_string(format!("chief-wt-{}", self.report.custom_types));
+        let id = c_string(format!("imported-wt-{}", self.report.custom_types));
         let wrap = if widths.len() == n + 1 {
             source
                 .children()
@@ -1285,7 +1284,7 @@ fn opening_size(r: Record, wall_len: f64, version: u32) -> Option<OpeningSize> {
     None
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     /// The clear stretch of a wall around a position along it.
     fn clear_span(&self, wall: i32, offset: f64) -> (f64, f64) {
         let drawing = self.plan.view();
@@ -1365,7 +1364,7 @@ impl Chief<'_> {
         o.set_number(c"offset", placed);
         o.set_number(c"sill", placed_sill);
         if kind == c"door"
-            && version == X12
+            && version == FORMAT_2994
             && size.at == 237
             && size.hi >= 660
             && r.byte(632) <= 1
@@ -1494,7 +1493,7 @@ fn find_device(r: Record, version: u32) -> Option<V> {
     let mut best = None;
     for (lo, hi) in r.spans() {
         let known = r.pair(223);
-        if version == X12 && lo <= 223 && hi >= 239 && device_position(known) {
+        if version == FORMAT_2994 && lo <= 223 && hi >= 239 && device_position(known) {
             return Some(known);
         }
         for i in lo + 140..=(lo + 320).min(hi - 16) {
@@ -1519,7 +1518,7 @@ fn find_device(r: Record, version: u32) -> Option<V> {
     best
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     fn box_item(&mut self, floor: usize, r: Record) -> bool {
         let Some(b) = placement(r) else {
             return false;
@@ -1607,7 +1606,7 @@ fn room_name(r: Record<'_>) -> Option<(&CStr, i32)> {
     })
 }
 
-fn room_info(r: Record<'_>, x12: bool) -> RoomInfo<'_> {
+fn room_info(r: Record<'_>, is_2994: bool) -> RoomInfo<'_> {
     let found = room_name(r);
     let start = found.map_or(48, |(_, end)| end);
     let mut info = RoomInfo {
@@ -1617,7 +1616,7 @@ fn room_info(r: Record<'_>, x12: bool) -> RoomInfo<'_> {
         center: v(f64::NAN, f64::NAN),
         height: 0.0,
     };
-    if x12 && found.is_some() && start + 19 <= r.len() && r.byte(start + 18) <= 1 {
+    if is_2994 && found.is_some() && start + 19 <= r.len() && r.byte(start + 18) <= 1 {
         let at = start + 19 + i32::from(r.byte(start + 18)) * 16;
         if at + 192 <= r.len() {
             // The outside of a floor is a room with no area.
@@ -1726,7 +1725,7 @@ fn stair_mark(mut s: &[u8]) -> i32 {
     }
 }
 
-impl<'a> Chief<'a> {
+impl<'a> BinaryPlanReader<'a> {
     fn note(&mut self, floor: usize, pos: V, text: &CStr, height: f64) {
         let lines = 1 + text.to_bytes().iter().filter(|&&b| b == b'\n').count();
         let lines = lines as f64;
@@ -1776,12 +1775,12 @@ impl<'a> Chief<'a> {
     /// Name rooms from their own records first, then from labels that match a
     /// room type, then from short labels. Anything left becomes a note.
     fn room_labels(&mut self, floor: usize, faces: &mut DetectedFaces) {
-        let x12 = self.report.version == X12;
+        let is_2994 = self.report.version == FORMAT_2994;
         for priority in [2, 1, 0] {
             for r in self.floors[floor].record.children() {
                 let mut plain = false;
                 let (name, pos) = if priority == 2 && r.kind() == 23 {
-                    let info = room_info(r, x12);
+                    let info = room_info(r, is_2994);
                     (info.name, info.center)
                 } else if priority < 2 && r.kind() == 25 {
                     let layer = r.long(42) as i32;
@@ -1962,7 +1961,7 @@ fn cad_points(r: Record, closed: bool, shift: V) -> Option<Vec<V>> {
     Some(points)
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     fn dimension(&mut self, floor: usize, r: Record) -> bool {
         let Some((points, dir)) = dimension_points(r, self.shift) else {
             return false;
@@ -2001,7 +2000,7 @@ impl Chief<'_> {
         if !embed_jpeg_bytes(picture.edit(), jpeg) {
             return None;
         }
-        let id = c_string(format!("chief-image-{}", n + 1));
+        let id = c_string(format!("imported-image-{}", n + 1));
         let mut edit = picture.edit();
         edit.set_text(c"id", &id);
         edit.set_text(c"name", &c_string(format!("Imported picture {}", n + 1)));
@@ -2318,7 +2317,7 @@ struct StairShape {
     landing: bool,
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     fn roof(&mut self, floor: usize, r: Record) -> bool {
         let version = self.report.version;
         let Some(plane) = roof_plane(r, version, self.shift, &mut self.vertices) else {
@@ -2441,11 +2440,11 @@ impl Heights {
     }
 }
 
-impl<'a> Chief<'a> {
+impl<'a> BinaryPlanReader<'a> {
     /// Read the elevation and ceiling height where their position is known.
     fn floor_header(&self, r: Record) -> (f64, f64) {
         let header = match self.report.version {
-            X12 => 295,
+            FORMAT_2994 => 295,
             3589 => 477,
             _ => return (f64::NAN, 0.0),
         };
@@ -2476,7 +2475,7 @@ impl<'a> Chief<'a> {
     }
 
     fn collect_floor(&mut self, fl: Record<'a>, limits: &mut Bounds) -> Result<(), Failure> {
-        let x12 = self.report.version == X12;
+        let is_2994 = self.report.version == FORMAT_2994;
         let first_wall = self.walls.len();
         let (z, header_height) = self.floor_header(fl);
         let mut populated = false;
@@ -2512,7 +2511,7 @@ impl<'a> Chief<'a> {
                     });
                     populated = true;
                 }
-                23 => heights.add(room_info(r, x12).height),
+                23 => heights.add(room_info(r, is_2994).height),
                 46 | 47 | 50 => {
                     let found = self.measure(r, limits);
                     if self.vertices > MAX_VERTICES {
@@ -2526,7 +2525,7 @@ impl<'a> Chief<'a> {
                     }
                 }
                 15 | 21 | 25 | 123 => populated = true,
-                24 | 31 | 33 | 48 | 52 | 67 | 75 | 320 if x12 => populated = true,
+                24 | 31 | 33 | 48 | 52 | 67 | 75 | 320 if is_2994 => populated = true,
                 _ => {}
             }
         }
@@ -2572,7 +2571,7 @@ impl<'a> Chief<'a> {
             return Err(if self.report.skipped != 0 {
                 nothing_found()
             } else {
-                wide_str!("No readable floors found. Choose a Chief Architect .plan file.")
+                wide_str!("No readable floors found. Choose a binary .plan file.")
             });
         }
         if limits.valid && !within(mul(add(limits.lo, limits.hi), 0.5), 12_000.0) {
@@ -2677,7 +2676,7 @@ impl<'a> Chief<'a> {
                 }
             }
         }
-        let x12 = self.report.version == X12;
+        let is_2994 = self.report.version == FORMAT_2994;
         for r in self.floors[floor].record.children() {
             if self.floors[floor].rejected.binary_search(&r.index).is_ok() {
                 continue;
@@ -2689,10 +2688,10 @@ impl<'a> Chief<'a> {
                 46 => self.flight(floor, r),
                 47 => self.landing(floor, r),
                 50 => self.roof(floor, r),
-                24 => x12 && self.dimension(floor, r),
-                31 | 33 | 48 | 52 | 67 | 75 => x12 && self.cad(floor, r),
-                93 => x12 && self.base_molding(r),
-                320 => x12 && self.rich_text(floor, r),
+                24 => is_2994 && self.dimension(floor, r),
+                31 | 33 | 48 | 52 | 67 | 75 => is_2994 && self.cad(floor, r),
+                93 => is_2994 && self.base_molding(r),
+                320 => is_2994 && self.rich_text(floor, r),
                 _ => false,
             };
             if !ok {
@@ -2736,7 +2735,7 @@ struct Marks {
     down: V,
 }
 
-impl Chief<'_> {
+impl BinaryPlanReader<'_> {
     /// Check the walls on both sides of a landing, and how wide a passage
     /// through them can be. Nothing has changed if either does not fit.
     fn exit_walls(
@@ -3143,8 +3142,8 @@ fn is_layout(path: &CStr) -> bool {
         .is_some_and(|s| starts(s, b".layout") && s[7..].iter().all(|b| b" \r\t\n".contains(b)))
 }
 
-fn blank_report() -> ChiefReport {
-    ChiefReport {
+fn blank_report() -> PlanImportReport {
+    PlanImportReport {
         version: 0,
         skipped: 0,
         fitted: 0,
@@ -3178,12 +3177,12 @@ struct ImportedDrawing {
 
 fn import(
     bytes: &[u8],
-    report: &mut ChiefReport,
+    report: &mut PlanImportReport,
     library: PlanRef<'_>,
 ) -> Result<ImportedDrawing, Failure> {
     let file = Bytes(bytes);
     if bytes.len() < 16 || !bytes.starts_with(&[1, 0xca]) {
-        return Err(wide_str!("Choose a valid Chief Architect .plan file."));
+        return Err(wide_str!("Choose a valid binary .plan file."));
     }
     if bytes.len() > MAX_BYTES {
         return Err(too_large());
@@ -3206,7 +3205,7 @@ fn import(
         }
     }
     let items = index_records(bytes, start as usize, report.version)?;
-    let mut chief = Chief {
+    let mut reader = BinaryPlanReader {
         report,
         library,
         plan: json::Owned::empty_object(),
@@ -3221,11 +3220,11 @@ fn import(
         shift: V::default(),
         pitch: f64::NAN,
     };
-    let found = chief.collect_floors(Record {
+    let found = reader.collect_floors(Record {
         items: &items,
         index: 0,
     });
-    if sheet && chief.floors.len() <= 1 && chief.walls.is_empty() {
+    if sheet && reader.floors.len() <= 1 && reader.walls.is_empty() {
         return Err(wide_str!(
             "Choose a .plan drawing instead of a .layout sheet."
         ));
@@ -3237,19 +3236,19 @@ fn import(
         .field(c"plan")
         .duplicate()
         .ok_or::<Failure>(wide_str!("The blank drawing template is missing."))?;
-    let needs_roof = chief.convert(template)?;
+    let needs_roof = reader.convert(template)?;
     Ok(ImportedDrawing {
-        drawing: chief.plan,
+        drawing: reader.plan,
         needs_roof,
     })
 }
 
-struct ChiefImport {
-    report: ChiefReport,
+struct PlanImport {
+    report: PlanImportReport,
     result: Result<json::Owned, Failure>,
 }
 
-impl ChiefImport {
+impl PlanImport {
     /// # Safety
     /// The editor thread must own the active catalog and roof services.
     unsafe fn decode(bytes: Result<&[u8], Failure>) -> Self {
@@ -3286,7 +3285,7 @@ impl ChiefImport {
         summary_text(&self.report, drawing, error, out)
     }
 
-    fn into_parts(mut self) -> (Option<json::Owned>, ChiefReport) {
+    fn into_parts(mut self) -> (Option<json::Owned>, PlanImportReport) {
         let drawing = match self.result {
             Ok(drawing) => Some(drawing),
             Err(reason) => {
@@ -3302,11 +3301,11 @@ impl ChiefImport {
 
 /// # Safety
 /// Run on the editor thread with the catalog and roof services initialized.
-pub(crate) unsafe fn import_chief(
+pub(crate) unsafe fn import_binary_plan(
     path: &[u16],
     out: &mut [u16; SUMMARY_CHARS],
 ) -> Option<json::Owned> {
-    let loaded = unsafe { ChiefImport::from_file(path) };
+    let loaded = unsafe { PlanImport::from_file(path) };
     loaded.describe(out);
     loaded.result.ok()
 }
@@ -3315,10 +3314,10 @@ pub(crate) unsafe fn import_chief(
 /// On the editor thread, supply a writable report and either null or a span
 /// of size readable bytes. Ownership of the returned root passes to the caller.
 #[no_mangle]
-pub unsafe extern "C" fn parse_chief(
+pub unsafe extern "C" fn parse_binary_plan(
     bytes: *mut u8,
     size: usize,
-    report: *mut ChiefReport,
+    report: *mut PlanImportReport,
 ) -> *mut Json {
     if report.is_null() || !editor_available() {
         return null_mut();
@@ -3332,7 +3331,7 @@ pub unsafe extern "C" fn parse_chief(
         Ok(unsafe { std::slice::from_raw_parts(bytes, size) })
     };
     // SAFETY: decode finishes reading before the caller's report is written.
-    let (drawing, details) = unsafe { ChiefImport::decode(input) }.into_parts();
+    let (drawing, details) = unsafe { PlanImport::decode(input) }.into_parts();
     unsafe { report.write(details) };
     drawing.map_or(null_mut(), json::Owned::into_raw)
 }
@@ -3363,12 +3362,15 @@ fn read_file(path: OsString) -> Result<Vec<u8>, Failure> {
 /// On the editor thread, supply a null or terminated path and a writable
 /// report. Ownership of the returned root passes to the caller.
 #[no_mangle]
-pub unsafe extern "C" fn read_chief(path: *mut u16, report: *mut ChiefReport) -> *mut Json {
+pub unsafe extern "C" fn read_binary_plan(
+    path: *mut u16,
+    report: *mut PlanImportReport,
+) -> *mut Json {
     if report.is_null() || !editor_available() {
         return null_mut();
     }
     // SAFETY: the path is read before the output report is initialized.
-    let (drawing, details) = unsafe { ChiefImport::from_file(wide_units(path)) }.into_parts();
+    let (drawing, details) = unsafe { PlanImport::from_file(wide_units(path)) }.into_parts();
     unsafe { report.write(details) };
     drawing.map_or(null_mut(), json::Owned::into_raw)
 }
@@ -3387,7 +3389,7 @@ fn short_number(x: f64) -> String {
 }
 
 /// The message to show for a finished or failed import.
-fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: Option<&[u16]>) -> String {
+fn summary(r: &PlanImportReport, plan: PlanRef<'_>, error: Option<&[u16]>) -> String {
     let mut out = String::new();
     if plan.is_null() {
         if let Some(error) = error {
@@ -3402,14 +3404,10 @@ fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: Option<&[u16]>) -> String 
             openings.filter(|o| o.is(c"kind", kind)).count() as i32
         };
         let (doors, windows) = (kinds(c"door"), kinds(c"window"));
-        let mut product = field_text(&r.product);
-        if product.is_empty() {
-            product += "Chief Architect";
-        }
         let build = field_text(&r.build);
         let comma = if build.is_empty() { "" } else { ", build " };
         out += &format!(
-            "Import as a new plan?\n\n{product}{comma}{build} (format {})\n\
+            "Import as a new plan?\n\nBinary plan{comma}{build} (format {})\n\
              {} floors, {} walls, {} custom wall types, {} named rooms\n\
              {doors} doors, {windows} windows, {} other openings\n\
              {} cabinets, {} fixtures and furnishings, {} electrical items\n\
@@ -3483,7 +3481,7 @@ fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: Option<&[u16]>) -> String 
 }
 
 fn summary_text(
-    report: &ChiefReport,
+    report: &PlanImportReport,
     drawing: PlanRef<'_>,
     error: Option<&[u16]>,
     out: &mut [u16; SUMMARY_CHARS],
@@ -3499,12 +3497,16 @@ fn summary_text(
 /// The report and optional plan must remain readable until the output is
 /// prepared. The output must have room for 2048 UTF-16 units.
 #[no_mangle]
-pub unsafe extern "C" fn chief_summary(r: *mut ChiefReport, p: *mut Json, out: *mut u16) {
+pub unsafe extern "C" fn binary_plan_summary(
+    r: *mut PlanImportReport,
+    p: *mut Json,
+    out: *mut u16,
+) {
     if r.is_null() || out.is_null() {
         return;
     }
     let mut text = [0; SUMMARY_CHARS];
-    // SAFETY: Chief reports use either null or a static terminated error.
+    // SAFETY: Import reports use either null or a static terminated error.
     let report = unsafe { &*r };
     let error = (!report.error.is_null()).then(|| unsafe { wide_units(report.error) });
     summary_text(report, unsafe { PlanRef::from_raw(p) }, error, &mut text);
@@ -3624,13 +3626,13 @@ mod tests {
     }
 
     #[test]
-    fn pictures_hide_record_markers_only_on_an_x12_floor() {
+    fn pictures_hide_record_markers_only_on_a_format_2994_floor() {
         let mut picture = record(75, 24);
         picture[10..18].copy_from_slice(&record(6, 8));
         let mut file = record(30, 8);
         file.extend(&picture);
         seal(&mut file);
-        assert_eq!(index_records(&file, 0, X12).unwrap().len(), 3);
+        assert_eq!(index_records(&file, 0, FORMAT_2994).unwrap().len(), 3);
         assert_eq!(index_records(&file, 0, 3589).unwrap().len(), 4);
     }
 
@@ -3651,7 +3653,15 @@ mod tests {
     #[test]
     fn labels_join_text_and_choose_a_name() {
         let mut r = record(123, 8);
-        for s in ["Default", "36x24", "=A1", "Oak Vanity", "Chrome"] {
+        for s in [
+            "Default",
+            "Draft Blueprint",
+            "Sample, Inc.",
+            "36x24",
+            "=A1",
+            "Oak Vanity",
+            "Chrome",
+        ] {
             r.extend(counted(s));
         }
         seal(&mut r);
@@ -3772,7 +3782,7 @@ mod tests {
         let mut file = vec![0; 4];
         let pairs = [
             ("First Save Product:", "Old"),
-            ("Last Save Product :", "  Chief\tX12  "),
+            ("Last Save Product :", "  Draft\t12  "),
             ("First Save Build:", "22.1"),
             ("Last Save File Path:", "C:\\Plans\\House.LAYOUT \n"),
         ];
@@ -3787,7 +3797,7 @@ mod tests {
         assert!(!is_layout(c"House.layout.plan"));
         let mut product = [7; 10];
         header_value(found.product.unwrap(), &mut product);
-        assert_eq!(field_text(&product), "Chief X12");
+        assert_eq!(field_text(&product), "Draft 12");
         let mut build = [7; 4];
         header_value(found.build.unwrap(), &mut build);
         assert_eq!(field_text(&build), "22.");
@@ -3796,7 +3806,7 @@ mod tests {
 
     #[test]
     fn a_native_report_outlives_its_input_and_keeps_static_error_text() {
-        let input = ChiefImport {
+        let input = PlanImport {
             report: blank_report(),
             result: Err(too_large()),
         };
@@ -3817,7 +3827,7 @@ mod tests {
             let error = import(bytes, &mut report, library).err();
             message(error.expect("failure"))
         };
-        assert!(fail(&[]).contains("valid Chief"));
+        assert!(fail(&[]).contains("valid binary .plan"));
         let mut file = vec![0; 20];
         file[..2].copy_from_slice(&[1, 0xca]);
         assert!(fail(&file).contains("No readable floors"));

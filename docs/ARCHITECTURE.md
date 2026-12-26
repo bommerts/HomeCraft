@@ -59,7 +59,7 @@ before replacing the destination.
 
 Geometry and terrain calculations work on slices and owned buffers.
 `DetectedFaces` owns room outlines and edges for wall edits, foundations
-and Chief imports. Its wall and tag pointers identify objects in the
+and binary plan imports. Its wall and tag pointers identify objects in the
 source plan. Check that they still belong to the plan after edits.
 The geometry is released when the owner goes out of scope.
 
@@ -193,13 +193,13 @@ src/
     materials.ts       material + texture-generator resolution and a starter library
     catalog.ts         library objects: entity type, place tool, Library panel, ModelKit
     commands.ts        core File/Edit/View/Help commands, Preferences and Default Settings
-    edit-tools*.ts     the Edit Toolbar / contextual-menu registry and Chief's built-in edit tools
-    ui/                the Chief Architect X18 interface (docs/UI-REFERENCE.md):
+    edit-tools*.ts     the Edit Toolbar / contextual-menu registry and built-in edit tools
+    ui/                the user interface (docs/UI-REFERENCE.md):
       shell.ts           Ui object + key listener; builds menus, toolbars, side windows
-      menu-bar.ts     the 12 Chief menus as data; menu-model.ts resolves them
+      menu-bar.ts     the 12 menus as data; menu-model.ts resolves them
                          (labels, access keys, hotkeys, icons, states) for menus.ts
                          (HTML menu bar) and native-menu.ts (Electron menu bar)
-      hotkeys.ts         X18 keymap by id and view scope, key parsing and display;
+      hotkeys.ts         default keymap by id and view scope, key parsing and display;
                          key-router.ts is the key router (routeKey) and the
                          classic preset (pref hotkeyPreset 'classic')
       toolbar-layout.ts  toolbar rows per view type and configuration (data);
@@ -412,11 +412,10 @@ Notes on some of these:
   wall near its end, and that wall turns about its far end at Allowed
   Angles; a press on empty space or a room near a corner is a marquee, a
   press never takes the corner of a wall on a locked or hidden layer, though
-  such walls move with a corner they share (Chief: locking does not prevent
-  modification), and the joints between a curved wall's facets are no
-  corners); the drag starts only once the mouse moves, a plain click still
+  such walls move with a corner they share, and the joints between a
+  curved wall's facets are not corners); the drag starts only once the mouse moves, a plain click still
   selects.
-- **Select tool behaviour** (Chief [M p.258-261]): a click selects within
+- **Select tool behaviour**: a click selects within
   the Snap Distance (Preferences > Snap Properties, default 12 screen px):
   objects with `pick > 0` within 4 px (the Snap Distance when smaller) by
   highest `pick`, then the nearest,
@@ -428,7 +427,7 @@ Notes on some of these:
   the drag found it, so the way the pointer went does not matter
   (`translateDrag` in core/plan-handles.ts, also Copy/Paste drags); Ctrl
   moves off the grid); handles of a single selection win over hits (a single straight
-  wall also shows Chief's Rotate handle); dragging from empty space or a
+  wall also shows the Rotate handle); dragging from empty space or a
   `pick <= 0` background (rooms) is a marquee whose mode is the Edit
   preference Marquee Select (Contained by default, Intersected, Center);
   Shift+drag and Ctrl+drag are marquees even when they start on an object:
@@ -467,9 +466,9 @@ Notes on some of these:
   continuous drawing and during a drag. Shift, Ctrl, Alt and S apply at
   once, without moving the mouse (the editor repeats the last move).
   Snapping maps a caller's `free: e.shift` onto this, so every tool follows
-  Chief; new tools may pass `angleStep` in `SnapOptions`. Manual Dimension
+  the same rules. New tools may pass `angleStep` in `SnapOptions`. Manual Dimension
   and Draw Line accept click-and-drag (release sets the end) as well as a
-  click per point. The straight wall tools draw like Chief's
+  click per point. For straight walls
   (walls/chain.ts): a drag draws one wall; a plain click selects a wall
   (Shift adds, Ctrl toggles; the curved wall tools do the same) and a
   double-click on a wall opens its Specification dialog; right-drag,
@@ -477,9 +476,8 @@ Notes on some of these:
   click on the last corner, two mouse buttons, another tool or floor, or a
   wall that closes a room (Stop When Connected: pref
   `stopWhenConnected`, default true). With a wall tool, a press away from
-  walls while something is selected only clears the selection (Chief,
-  Selecting Objects > Right-Clicking); the straight and curved wall tools do
-  this through `deselectOnly` in walls/chain.ts. With any other drawing
+  walls while something is selected only clears the selection. The
+  straight and curved wall tools do this through `deselectOnly` in walls/chain.ts. With any other drawing
   tool (no `rightDrag`), the editor does it for an object selected by a
   right-click, on the first left press only: a press away from every object
   (rooms are background) only clears it, and a double-click that press is
@@ -543,7 +541,7 @@ Notes on some of these:
   feet (step up), otherwise falls to the next lower one (or the ground at
   `gradeOf(settings)` from core/shared.ts, default 0); `Blocker`s block when
   their [y0, y1] overlaps [feet + 14, feet + eye height]; the eye height is
-  the plan's Camera Defaults (`eyeHeightOf`, Chief 60"); player radius 10". The
+  the plan's Camera Defaults (`eyeHeightOf`, default 60"); player radius 10". The
   plan follows the walker's level and shows a camera marker. If the browser
   refuses pointer lock, walking still works: keys move, left-drag looks.
 - **Build helpers (core/build3d.ts)**: `prismSides(poly, y0, y1,
@@ -567,8 +565,8 @@ Notes on some of these:
   `roomFaceKey`, `paintedFace`), kept by the room's tag and drawn over the
   face by the materials feature; the Material Painter's Component, Object
   and Room modes and a room's Walls material paint only the clicked room's
-  part of such a side, as Chief does.
-- **Walls (features/walls)**: as in Chief, a wall stays whole where another
+  part of such a side.
+- **Walls (features/walls)**: a wall stays whole where another
   wall's end meets its middle (a T-junction): `addWall` / `addWallPieces`
   (model.ts) leave a wall whole where a new wall starts or ends on its
   middle, and the new wall whole where other walls end on its middle, and
@@ -584,7 +582,7 @@ Notes on some of these:
   their doors and windows stay put, and
   `registerWallEndSlideHook((d, wallId, shift))` tells features how far
   a stem's end a slid along its line (wall material regions and `wpt`
-  dimension points add `shift`). Auto Merge Collinear Walls (Chief, General
+  dimension points add `shift`). Auto Merge Collinear Walls (General
   Wall Defaults; `settings.autoMergeCollinearWalls`, on unless false,
   `autoMergeOn`): collinear walls of identical specifications that an edit
   joins end to end become one wall. An edit asks for it at the joints it
@@ -594,8 +592,8 @@ Notes on some of these:
   walls (`addWallPieces` at the new pieces' ends, never where the new wall
   crosses another; `{ merge: false }` for imported, generated and pasted
   walls), the joint a wall end is dragged to (`jointDrag`, also back where
-  it started: Chief removes a break by dragging the end at it away and
-  back), `moveWallEnd`, Fix Wall Connections, the walls feature's moved,
+  it started: dragging the end away and back removes a break),
+  `moveWallEnd`, Fix Wall Connections, the walls feature's moved,
   turned and pasted walls (at their ends where a collinear wall that stayed
   ends: walls moved together keep the breaks between them) and a floor
   derived from the one below (levels). At the end of each normalization
@@ -679,7 +677,7 @@ Notes on some of these:
   (a click needs half the thickness and 4 screen px), and a wall drawn
   where walls already run changes nothing (`coveredAlong`; continuous
   drawing still goes on from its end).
-  Editing (Chief's open-polyline editing; anchors.ts `segmentMoves`,
+  Editing (anchors.ts `segmentMoves`,
   `followTurnedWalls`, `TurnedCorners`): walls joined end to end to a moved,
   nudged or turned wall extend or contract along their own lines. A joined
   wall within 5° of the moved wall's line follows it like a collinear one,
@@ -687,7 +685,7 @@ Notes on some of these:
   that wall follows the moved wall instead of stopping the move. A wall
   moved on its own while joined at an angle to walls that stay moves only
   across itself. The selected pieces of a wall split where others tee into
-  it (older plans) move as the one wall Chief keeps (`wallRun`): the walls
+  it (older plans) move as a single wall (`wallRun`): the walls
   teeing in where they meet slide along their own lines, as they follow a
   whole wall. The doors, windows and wall material regions of a moved wall
   move with its line (a wall held at both ends by the walls it meets cannot
@@ -747,14 +745,14 @@ Notes on some of these:
   point (sloped ceilings, ceiling planes and the roof's underside included).
   A ceiling never rises into the floor structure of rooms above it
   (`ceilingLimit`): edits stop there with a toast, and an older higher
-  ceiling is held under it (stepped where the floor above ends). Chief
-  raises the room above instead; floors above here don't step up for it.
+  ceiling is held under it (stepped where the floor above ends).
+  Floors above stay at their original height.
   A vaulted or cathedral room raises its walls only along its own span of
   each (`room.edges`); a new ceiling height moves the room's walls, a wall
   running past several rooms to the highest ceiling along it. A raked wall
   is never lowered: its low end comes up until it reaches the ceiling along
   the room.
-  `PlanData.ceilingPlanes` holds Chief's Ceiling Planes. Structure/Columns
+  `PlanData.ceilingPlanes` holds ceiling planes. Structure/Columns
   and Structure/Soffits objects with `props.fitCeiling` (Floor to Ceiling /
   Place Under Ceiling) are kept fitted to that ceiling by a structure
   normalizer; `props.fitted` is the size last fitted, and editing the height
@@ -762,7 +760,7 @@ Notes on some of these:
 - **Plan geometry (`app.store`)**: `rooms(levelId)`, `outlines(levelId)`,
   `footprints(levelId)` (outer outlines of the building's walls, for roofs,
   foundations, exterior dimensions), `exteriorWalls(levelId)` (walls with
-  an exterior stretch). Chief keeps a wall whole where another wall's end
+  an exterior stretch). A wall stays whole where another wall's end
   meets its middle (a T), so one wall can face several rooms and be
   exterior along part of its length only; work per stretch, not per wall
   midpoint (wall types do: wall-types/logic.ts `wallPosition` with the
@@ -790,10 +788,10 @@ Notes on some of these:
   `window-frame-white`, `door-wood`, `metal-brushed`, `glass-clear`,
   `floor-oak`, `concrete`, `ground-grass`, `floor-structure`; texture
   generators `wood-planks` and `noise`. `MaterialDef.offset` / `angle`
-  place a texture (Chief's Offset and Angle: the texture origin sits at
+  place a texture (Offset and Angle: the texture origin sits at
   the X/Y Position in inches, Y up on the surface, and the texture turns
   counterclockwise). The Materials feature adds an optional
-  `MaterialDef.pattern` by module augmentation (Chief's material pattern
+  `MaterialDef.pattern` by module augmentation (material pattern
   for Vector Views; `materialPattern(def)` in
   features/materials/material-pattern.ts derives one from the texture when
   a material has none, and `patternTile()` draws it as a repeating
@@ -813,20 +811,20 @@ Notes on some of these:
   `refreshPanels`, `showPanel`, `setHint`, `rebuildChrome` (automatic when
   commands, tools, tool groups or workspace views are registered after
   start-up).
-- **Menus** (core/ui/menu-bar.ts): Chief's File, Edit, Build, Terrain,
+- **Menus** (core/ui/menu-bar.ts): File, Edit, Build, Terrain,
   CAD, Tools, 3D, View, Window, Library, Help, laid out as data by
   id. A command or tool the table does not name is still shown: its old
-  `menu` path is mapped onto Chief's menus (`fallbackPath`), so features
+  `menu` path is mapped onto the current menus (`fallbackPath`), so features
   keep using paths like `"Build/Roof"`. Items show their toolbar icon
-  (Preferences > Appearance > Show icons in menus), the Chief hotkey from
-  hotkeys.ts, and greyed placeholders for Chief items we lack. The same
+  (Preferences > Appearance > Show icons in menus), the default hotkey from
+  hotkeys.ts, and greyed placeholders for unavailable items. The same
   resolved tree drives the HTML menu bar and, on the desktop, the native
   Electron menu (greyed while a modal dialog is open; File > Open Recent
   Documents lists recent plans). On macOS the native menu shows only
   accelerators with Cmd or Alt (macOS would take plain keys from the
   page). Command `key` strings like `"Ctrl+Shift+E"`, `"F5"`, `"PageUp"`,
-  and alternatives separated by `/` are bound globally after the Chief
-  keymap, unless the key is an X18 default of another command (see
+  and alternatives separated by `/` are bound globally after the default
+  keymap, unless the key is already assigned to another command (see
   Hotkeys below).
 - **Toolbars** (core/ui/toolbar-layout.ts): two rows per view type (plan;
   3D for every camera, overview, elevation, walk-through and ray-trace tab;
@@ -838,12 +836,12 @@ Notes on some of these:
   Toolbars). Double-click a parent or child for the family's defaults.
   Toolbars move by their grab bar; Button Size is a preference. Tools whose
   group is in no family appear in the Extended configuration. Tool Search
-  shows Chief labels and menu paths. Select Current Tab lists the open
+  shows command labels and menu paths. Select Current Tab lists the open
   views.
 - **Edit Toolbar and contextual menus** (core/edit-tools.ts):
   `registerEditTool` / `registerEditAction` add buttons for a selection;
   the right-click menu on an object lists the same entries under Cut /
-  Copy / Paste. Tab, side-window and browser menus use the same Chief
+  Copy / Paste. Tab, side-window and browser menus use the same
   contextual menu (`popMenu`).
 - **Status bar** (core/ui/statusbar.ts): Active Status (hover help, else the
   tool's hint; the Select tool's hint is the selection's type or "N objects
@@ -853,7 +851,7 @@ Notes on some of these:
 - **Plan overlays**: the Floating Axes Indicator (lower left, X red, Y
   green) and optional fixed axes / origin crosshair (View > Coordinate
   System Indicator) are drawn on screen only, never printed.
-- **View tabs and side windows (Chief layout, core/ui/views.ts,
+- **View tabs and side windows (core/ui/views.ts,
   sidewindows.ts)**: `app.views` opens views as tabs — `open(kind, {camId?,
   workspace?})` with kind `plan | camera | overview | elevation | walk |
   raytrace | layout | materials-list`, `activate`, `close`, `list()`,
@@ -878,7 +876,7 @@ Notes on some of these:
   `file:open` IPC, binary-safe) and download links / file inputs in the
   browser.
 - **Documents (`app`)**: `loadPlan(data, {path?, name?, confirm?})` replaces
-  the plan as a new document (asks Chief's "Save changes to <plan>?" with
+  the plan as a new document (asks "Save changes to <plan>?" with
   Save / Don't Save / Cancel, resets the file path, selection and history,
   fits the views); templates and importers use it instead of `store.load`.
   `dirty`, `filePath`. Start-up opens a new plan from the default template
@@ -902,18 +900,18 @@ Notes on some of these:
   refs)` is Open Object (`edit.openObject`, Ctrl+E, double-click in plan or
   3D, Enter on a selection). A type's own `open()` still runs; one that only
   shows the Properties panel gets the generated "<Object> Specification"
-  dialog: `registerProps` sections grouped into Chief's panels
+  dialog: `registerProps` sections grouped into panels
   (core/ui/spec-panels.ts; a section may name its `panel`), a live 3D
   preview, OK = one undo step, Cancel = rolled back. `openDefaults(filter?)`
   and `openDefaultsSection(id)` (core/ui/defaults-dialog.ts) and
-  `openPreferences(panel?)` (core/ui/prefs-dialog.ts) open the X18 Default
+  `openPreferences(panel?)` (core/ui/prefs-dialog.ts) open the Default
   Settings tree and the Preferences panels.
 - Core command ids (registered when core/commands.ts loads, before any
   feature): `file.new|open|save|saveAs|sample`,
   `edit.undo|redo|cut|copy|paste|duplicate|delete|selectAll|prefs|defaults`,
   `view.plan|split|3d|walk|fit|grid|levelsAbove|frame3d`, `help.keys|about`;
   `levels.addAbove|addBelow|delete|settings|up|down`;
-  `openings.flipHinge|flipSwing`. The Chief UI adds (core/ui/shell-commands.ts
+  `openings.flipHinge|flipSwing`. The UI adds (core/ui/shell-commands.ts
   and friends) `edit.pasteHold|copyPasteInPlace|openObject`, `help.launch`
   (F1), `view.toolPalette`, `view.axesFloating|axesFixed|axesOrigin`,
   `window.*` (tabs, tiling, side windows) and the zoom/pan window tools.
@@ -927,16 +925,16 @@ Notes on some of these:
 
 ## Conventions shared by all features
 
-- **Menus**: Chief's top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
+- **Menus**: top level (File, Edit, Build, Terrain, CAD, Tools, 3D,
   View, Window, Library, Help). Place new items in
   core/ui/menu-bar.ts by id; a `menu` path on the command is the
   fallback (old names such as Openings, Interior, Site and Annotate are
-  mapped onto Chief's menus).
+  mapped onto the current menus).
 - **Toolbar groups** (order): select 0, walls 10, doors 20, windows 25,
   stairs 30, roof 35, foundation 40, structure 45, cabinets 50,
   electrical 60, plumbing 65, materials 70, dimensions 80, text 85, cad 87,
   site 90, cameras 95.
-- **Hotkeys**: X18's default keymap (`DEFAULT_KEYMAP` in core/ui/hotkeys.ts,
+- **Hotkeys**: the default keymap (`DEFAULT_KEYMAP` in core/ui/hotkeys.ts,
   docs/UI-REFERENCE.md §5) owns the keys, by command, tool or Edit Toolbar id:
   Space Select Objects, Shift+Q Straight Exterior Wall, W Draw Line, Ctrl+D
   Make Parallel/Perpendicular, 3 Add Break, F6 Fill Window, the camera
@@ -949,10 +947,10 @@ Notes on some of these:
   `keyDown`, the plan tool's `keyDown` (Floor Plan active only), the hold-key
   gate (no letter, digit, Delete, Tab, Enter, Ctrl or Alt hotkey runs while
   `editor.gestureActive`), the keymap, then the plan editing keys. A
-  command's own `key` and a feature's key never take an X18 key
-  (`X18_RESERVED_KEYS`); tools' own single-letter `key`s apply only with
+  command's own `key` and a feature's key never take a reserved key.
+  Tools' own single-letter `key`s apply only with
   the classic preset (pref `hotkeyPreset`), in the plan, and only when
-  they are not X18 keys there. Every floor change, from a key or not, calls
+  they are not reserved there. Every floor change, from a key or not, calls
   the active tool's `cancel` (`installHotkeys` listens to
   `App.onLevelChange`), so no drawing goes on across floors.
 - **Library categories** (top level of `CatalogItem.category`): Furniture,
@@ -991,8 +989,8 @@ Core: `walls`, `walls-ghost`, `doors`, `windows`, `rooms`, `room-labels`,
   `core/editor-test-env.ts` (`createTestEditor`), and
   `core/tee-fixtures.ts`: plans split at their T-junctions as older plans
   have them (`addSplitWall` adds walls the way `addWall` did before walls
-  stayed whole at T's) and the same plans with those walls whole (Chief's
-  form: merged, `wholeForm`, or drawn fresh with today's `addWall`,
+  stayed whole at T's) and the same plans with those walls whole (merged,
+  `wholeForm`, or drawn fresh with today's `addWall`,
   `drawnForm`; `bothForms(builder, { drawn })`, `fixtureApp`; `bothForms`
   checks the split form has no T left and the whole form has some, and
   draws the whole form of `crossEnds`, whose walls end on a whole wall

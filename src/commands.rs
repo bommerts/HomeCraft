@@ -636,7 +636,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cameras.turntable", CAM_PATH),
     (c"cameras.panorama", PANORAMA_FILE),
     (c"cameras.recordPath", WALK_FILE),
-    (c"chiefPlan.import", CHIEF_OPEN),
+    (c"binaryPlan.import", BINARY_PLAN_OPEN),
     (c"dwl.library", STYLE_LIBRARY),
     (c"electrical.defaults", ELECTRICAL_DEFAULTS),
     (c"estimating.all", ESTIMATE),

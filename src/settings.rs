@@ -1086,6 +1086,14 @@ fn preference_fields(choices: &[InspectorChoices; 2], metric: bool) -> Inspector
         .options(c"Turning Undo off clears all saved steps.");
     fields
         .add(
+            wide_str!("General"),
+            c"checkForUpdates",
+            wide_str!("Automatically check for updates"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
             wide_str!("File Management"),
             c"autosave",
             wide_str!("Save recovery copy"),

@@ -1099,11 +1099,19 @@ fn profile_preferences(data: PlanRef<'_>) -> json::Owned {
             if metric { c"metric" } else { c"imperial" },
         );
     }
-    for (old, current) in [
-        (c"chiefShowToolbars", c"showToolbars"),
-        (c"chiefShowStatusBar", c"showStatusBar"),
+    // Older profiles prefixed these two display options with the UI name.
+    for (suffix, current) in [
+        (c"ShowToolbars", c"showToolbars"),
+        (c"ShowStatusBar", c"showStatusBar"),
     ] {
-        if !edit.view().has(current) && earlier.has(old) {
+        if edit.view().has(current) {
+            continue;
+        }
+        if let Some(old) = earlier
+            .children()
+            .filter_map(|item| item.key())
+            .find(|key| key.to_bytes().ends_with(suffix.to_bytes()))
+        {
             edit.set_flag(current, earlier.option(old, true));
         }
     }
@@ -1699,7 +1707,7 @@ mod tests {
 
     #[test]
     fn migrate_earlier_options_without_copying_private_settings() {
-        let data=json::Owned::from_bytes(br#"{"prefs":{"units":"cm","chiefShowToolbars":false,"chiefShowStatusBar":false,"showStatusBar":true,"autosave":false,"undoEnabled":false,"showGrid":null,"recentFiles":["old"],"newPlanUnits":null},"toolbar-last-used":{"walls":"wallExterior"}}"#).unwrap();
+        let data=json::Owned::from_bytes(br#"{"prefs":{"units":"cm","legacyShowToolbars":false,"legacyShowStatusBar":false,"showStatusBar":true,"autosave":false,"undoEnabled":false,"showGrid":null,"recentFiles":["old"],"newPlanUnits":null},"toolbar-last-used":{"walls":"wallExterior"}}"#).unwrap();
         let prefs = profile_preferences(data.view());
         let p = prefs.view();
         assert!(p.is(c"newPlanUnits", c"metric"));
@@ -1711,7 +1719,7 @@ mod tests {
             c"undoEnabled",
             c"recentFiles",
             c"showGrid",
-            c"chiefShowToolbars",
+            c"legacyShowToolbars",
         ] {
             assert!(!p.has(key));
         }

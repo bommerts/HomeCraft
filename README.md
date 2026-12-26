@@ -1,6 +1,6 @@
 # HomeCraft
 
-**Open and import Chief Architect `.plan` files.** Choose **File > Open**
+**Open and import `.plan` files.** Choose **File > Open**
 or drop a plan onto the window. Review the import summary, then save a
 new `.house` file. HomeCraft leaves the original untouched. Import support
 is [partial](#limits-and-operational-caps).
@@ -10,9 +10,8 @@ Choose the **Setup.exe** installer for a Start menu shortcut, or extract the
 portable ZIP and run **HomeCraft.exe**.
 
 Draw a house in 2D and walk through it in 3D. HomeCraft is a native
-Windows desktop application written in Rust, modelled on professional
-home-design software such as Chief Architect (see [ROADMAP.md](ROADMAP.md)
-and [docs/UI-REFERENCE.md](docs/UI-REFERENCE.md)).
+Windows desktop application written in Rust. See the [roadmap](ROADMAP.md)
+and [interface reference](docs/UI-REFERENCE.md).
 
 The build produces a single self-contained executable, **HomeCraft.exe**,
 with the plan templates, object library, door and window styles, material
@@ -21,6 +20,20 @@ uses standard Windows system libraries (Win32 controls, GDI, Direct2D, OpenGL,
 Windows Imaging Component and Media Foundation) with no Node, Electron or
 third-party runtime dependencies. Windows N editions require the Media Feature
 Pack for MP4 video export.
+
+## Updates
+
+HomeCraft checks GitHub for a newer stable release at startup and once a day
+while open. To turn checks off, clear **Automatically check for updates** in
+**Edit > Preferences > General**. Turning checks back on starts a new check.
+
+Choose **Yes** to download the Windows installer. HomeCraft checks its size
+and SHA-256 checksum, then asks about unsaved changes before starting Setup.
+Canceling the save prompt cancels the update. Setup installs HomeCraft for
+your Windows account. Portable copies stay unchanged.
+
+HomeCraft keeps at most one installer (128 MiB maximum) and removes it on
+the next startup.
 
 ## Build and test
 
@@ -101,14 +114,13 @@ are freestanding objects. Use the dedicated building tools for wall openings,
 stairwells and configurable cabinets.
 
 HomeCraft uses simplified geometry and its own paintable finishes.
-Source texture maps and fine details can look different. No Chief Architect
-catalogs, login or network connection are used.
+Source texture maps and fine details can look different. The library works
+offline without a login.
 
 ### Common hotkeys
 
-The default hotkeys follow Chief Architect X18 conventions (see
-[docs/UI-REFERENCE.md](docs/UI-REFERENCE.md#5-default-hotkeys)); a classic
-preset is also available in Preferences.
+See the [default hotkeys](docs/UI-REFERENCE.md#5-default-hotkeys).
+A classic preset is also available in Preferences.
 
 | Key | Action |
 |---|---|
@@ -157,7 +169,7 @@ preset is also available in Preferences.
     ellipses, text) and convert selected lines to walls; export 2D/3D DXF in
     inches. DWG import uses a separately installed ODA File Converter in
     Program Files.
-  - **Chief Architect (`.plan`)**: Import binary `.plan` drawings as unsaved
+  - **Binary plans (`.plan`)**: Import binary `.plan` drawings as unsaved
     projects with an import summary.
   - **IFC**: Import uncompressed IFC models and export IFC4 in meters while
     preserving project and element IDs.
@@ -171,7 +183,7 @@ preset is also available in Preferences.
   replaces a single recovery file every minute while unsaved changes exist at
   `%LOCALAPPDATA%\OpenArchitect-recovery.house` (**File > Recover Autosave**).
 - **Importers**:
-  - Chief `.plan` import is partial (focused on straight walls, layers,
+  - `.plan` import is partial (focused on straight walls, layers,
     openings, floors, rooms, cabinets, fixtures, devices, roofs and common
     stairs) and capped at 32 MiB, 250,000 binary records, 5,000 source walls
     and 16,000 floor items. Only synthetic drawings have been tested.
@@ -224,7 +236,7 @@ and the C edition with the same catalog.
 | `src/cabinets.rs`, `counters.rs`, `fixtures.rs`, `moldings.rs`, `electrical.rs`, `lighting.rs`, `mep.rs`, `site.rs`, `terrain.rs`, `plants.rs` | Interiors, MEP, site, terrain and landscaping |
 | `src/scene.rs`, `view3d.rs`, `render.rs`, `shadows.rs`, `solar.rs`, `effects.rs`, `textures.rs`, `walkthrough.rs`, `movie.rs`, `vr.rs` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
 | `src/layout.rs`, `layout_editor.rs`, `sheets.rs`, `pdf.rs`, `schedules.rs`, `materials_list.rs`, `estimate.rs` | Layout sheets, PDF/print output, schedules and cost estimating |
-| `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `chief.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `legacy.rs` | CAD, BIM, Chief Architect, 3D mesh, image and legacy Electron data exchange |
+| `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `binary_plan.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `legacy.rs` | CAD, BIM, binary plan, 3D mesh, image and legacy Electron data exchange |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
 | `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
 | `native/tests.c`, `shell_tests.c`, `*.h` | C regression tests and their interface to the Rust code |
@@ -266,10 +278,3 @@ Each `mesh.stockOffset` is a byte offset into [`native/stock.bin`](native/stock.
 Read `count` signed 16-bit XYZ triples, multiply by `scale`, then read
 `triangles` unsigned 16-bit quadruples (three zero-based vertex indices and
 a material slot index). All values are little-endian, with Y up.
-
-## Trademarks
-
-Chief Architect is a trademark of Chief Architect, Inc. HomeCraft
-is an independent project. It is not affiliated with, sponsored by or endorsed
-by Chief Architect, Inc. The name describes the supported file format and
-interface conventions.
