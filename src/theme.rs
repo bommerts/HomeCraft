@@ -3693,15 +3693,20 @@ impl<'a> ReportList<'a> {
 pub(crate) struct ReportImages(std::ptr::NonNull<c_void>);
 
 impl ReportImages {
-    pub(crate) fn icons(side: i32, capacity: i32) -> Option<Self> {
-        if !(1..=1024).contains(&side)
-            || !(1..=4096).contains(&capacity)
-            || i64::from(side) * i64::from(side) * i64::from(capacity) > 16_777_216
-        {
+    // Scale the previews down for large catalogs at high DPI. Keep the
+    // same total pixel budget instead of losing the entire image list.
+    fn icon_side(side: i32, capacity: i32) -> Option<i32> {
+        if !(1..=1024).contains(&side) || !(1..=4096).contains(&capacity) {
             return None;
         }
+        Some(side.min((16_777_216 / capacity).isqrt()))
+    }
+
+    pub(crate) fn icons(side: i32, capacity: i32) -> Option<(Self, i32)> {
+        let side = Self::icon_side(side, capacity)?;
         // SAFETY: allocate an independent 24-bit image list with no mask.
-        std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 24, capacity, 1) }).map(Self)
+        let ptr = std::ptr::NonNull::new(unsafe { ImageList_Create(side, side, 24, capacity, 1) })?;
+        Some((Self(ptr), side))
     }
 
     pub(crate) fn push_icon(&mut self, bitmap: OwnedBitmap) -> i32 {
@@ -5330,6 +5335,15 @@ fn invalid_anchor_counts_do_not_dereference_the_table() {
 mod tests {
     use super::*;
     use std::mem::offset_of;
+
+    #[test]
+    fn molding_icons_keep_their_pixel_budget_at_high_dpi() {
+        assert_eq!(ReportImages::icon_side(72, 759), Some(72));
+        assert_eq!(ReportImages::icon_side(144, 759), Some(144));
+        assert_eq!(ReportImages::icon_side(216, 759), Some(148));
+        assert_eq!(ReportImages::icon_side(216, 0), None);
+        assert_eq!(ReportImages::icon_side(216, 4097), None);
+    }
 
     /// A record that starts at an odd address, as a packed one can. Every
     /// byte that the sender did not set keeps a value that no test expects.

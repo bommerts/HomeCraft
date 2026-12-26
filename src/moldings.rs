@@ -2138,7 +2138,7 @@ impl ProfilePicker {
         let dc = unsafe { ClientDc::acquire(window.handle) }?;
         let size = unsafe { MulDiv(72, GetDeviceCaps(dc.raw(), 90), 96) };
         let count = self.profiles.view().count();
-        let mut images = ReportImages::icons(size, count)?;
+        let (mut images, size) = ReportImages::icons(size, count)?;
         let r = tagRECT {
             left: 0,
             top: 0,

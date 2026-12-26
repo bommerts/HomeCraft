@@ -520,6 +520,61 @@ enum {
     SHIPPED_PLANTS = 98,
     SHIPPED_PROFILES = 20
 };
+#include "inventory_tests.h"
+enum X18Target { X18_MODEL, X18_PLANT, X18_CABINET, X18_STYLE, X18_MATERIAL, X18_TRIM, X18_COMMAND };
+static const struct {
+    const char *name;
+    int total, target;
+} x18_kinds[] = {{"Furniture / Interior Object", 641, X18_MODEL},
+                 {"Cabinet Door / Drawer", 474, X18_MODEL},
+                 {"Fixture", 438, X18_MODEL},
+                 {"Electrical", 234, X18_MODEL},
+                 {"Architectural Block", 182, X18_MODEL},
+                 {"Millwork", 166, X18_MODEL},
+                 {"Hardware", 96, X18_MODEL},
+                 {"3D Object", 52, X18_MODEL},
+                 {"Object Assembly", 28, X18_MODEL},
+                 {"Solid", 15, X18_MODEL},
+                 {"Stair", 6, X18_MODEL},
+                 {"3D Detail Object", 3, X18_MODEL},
+                 {"Terrain Feature", 2, X18_MODEL},
+                 {"Plant", 152, X18_PLANT},
+                 {"Distribution Path", 13, X18_MODEL},
+                 {"Cabinet", 157, X18_CABINET},
+                 {"Door Style", 80, X18_STYLE},
+                 {"Door / Opening", 23, X18_STYLE},
+                 {"Window", 6, X18_STYLE},
+                 {"Material", 2633, X18_MATERIAL},
+                 {"3D Cladding", 12, X18_MATERIAL},
+                 {"Material Region", 10, X18_MATERIAL},
+                 {"Backdrop", 1, X18_MATERIAL},
+                 {"Molding", 374, X18_TRIM},
+                 {"CAD Block", 358, X18_COMMAND},
+                 {"Style Palette / Tool", 269, X18_COMMAND},
+                 {"Macro", 101, X18_COMMAND},
+                 {"Wall / Railing Type", 86, X18_COMMAND},
+                 {"Text", 68, X18_COMMAND},
+                 {"Line Style", 43, X18_COMMAND},
+                 {"Fill Pattern", 38, X18_COMMAND},
+                 {"CAD Annotation", 20, X18_COMMAND},
+                 {"Callout", 4, X18_COMMAND},
+                 {"Schedule", 4, X18_COMMAND},
+                 {"Marker", 3, X18_COMMAND}};
+static int x18_kind(const char *name) {
+    for (int i = 0; i < COUNT(x18_kinds); i++)
+        if (SAME(x18_kinds[i].name, name))
+            return i;
+    fprintf(stderr, "Unknown X18 type %s\n", name);
+    CHECK(false);
+    return -1;
+}
+static int x18_total(int target) {
+    int total = 0;
+    for (int i = 0; i < COUNT(x18_kinds); i++)
+        if (x18_kinds[i].target == target)
+            total += x18_kinds[i].total;
+    return total;
+}
 static bool in_folder(const char *path, const char *folder) {
     size_t n = strlen(folder);
     return !n || (!strncmp(path, folder, n) && (!path[n] || path[n] == '/'));
@@ -10645,7 +10700,9 @@ static void test_dock_controls(void) {
     CHECK(count(property(app.prefs, "libraryBrowser.favorites")) == 1);
     CHECK(SAME(str(at(property(app.prefs, "libraryBrowser.favorites"), 0)), "obj:shape-box"));
     browser_reveal(P_BROWSER, "core/Architectural/Doors");
-    CHECK((int)TreeView_GetCount(tree) == folder_count && ListView_GetItemCount(results) == 21);
+    CHECK(folder_total("core/Architectural/Doors", true) == 21);
+    CHECK((int)TreeView_GetCount(tree) == folder_count &&
+          ListView_GetItemCount(results) == folder_total("core/Architectural/Doors", false));
     for (int i = 0; i < PANEL_COUNT; i++) {
         panel(i);
         work = dock_arrange(bounds0);
@@ -10665,6 +10722,8 @@ static void test_dock_controls(void) {
     dock_arrange(bounds0);
     HWND palette = browser_control(P_MATERIALS, 0), library = browser_control(P_MATERIALS, 2);
     CHECK(palette && library && TreeView_GetCount(library) > 375);
+    // Every material needs a row, although other panels stop at 4096.
+    CHECK((int)TreeView_GetCount(library) > count(get(app.lib.data, "materials")));
     HIMAGELIST icons = TreeView_GetImageList(library, TVSIL_NORMAL);
     CHECK(icons && TreeView_GetItemHeight(library) >= 30);
     HWND scope = GetDlgItem(palette, 16);
@@ -10839,6 +10898,9 @@ static void test_menu_controls(void) {
     CHECK(m && GetMenuItemCount(m) == count(list));
     int commands = verify_menu(m, list, PLAN_VIEW, true);
     CHECK(commands > 720);
+    int x18 = command_id("tools.x18Library");
+    CHECK(x18 > 0 && GetMenuState(GetSubMenu(m, 5), x18, MF_BYCOMMAND) != (UINT)-1);
+    CHECK(!strncmp(action_name(x18), "X18 Library", 11));
     HMENU window = GetSubMenu(m, 8);
     int first = GetMenuItemCount(window);
     CHECK(first > 10 && GetMenuState(window, VIEW_FIRST, MF_BYCOMMAND) & MF_CHECKED);
@@ -10937,6 +10999,7 @@ static void test_toolbar_controls(void) {
     CHECK(tool_matches(L"\u00a0send\u3000", results, 14) > 0 && is(results[0], "id", "layout.sendToLayout"));
     CHECK(tool_matches(L"behind\u2009appliances", results, 14) == 1 &&
           is(results[0], "id", "electrical.autoOutlets"));
+    CHECK(tool_matches(L"x18 library", results, 14) > 0 && is(results[0], "id", "tools.x18Library"));
     int n = tool_matches(L"partitions", results, 14);
     bool found = false;
     for (int i = 0; i < n; i++)
@@ -19380,7 +19443,10 @@ static void verify_plant_icons(Json *item) {
     setstr(o, "id", id(item));
     CHECK(plan_plant_hash(o, sp) == a);
     setstr(o, "id", "different individual");
-    CHECK(plan_plant_hash(o, sp) != a);
+    uint64_t second = plan_plant_hash(o, sp);
+    if (second == a)
+        fprintf(stderr, "No visible symbol variation for %s (%s)\n", id(item), text(item, "name"));
+    CHECK(second != a);
     Json *props = ensure(o, "props", OBJECT);
     setstr(props, "fill", "none");
     uint64_t bare = plan_plant_hash(o, sp);
@@ -27675,7 +27741,8 @@ static void test_stock_objects(void) {
     CHECK(fabs(num(lamp, "elevation") - 74.2 / 2.54) < .001);
     release_doc(&app.doc);
 }
-static const char *const design_sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-"};
+static const char *const design_sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-",
+                                          "x18-"};
 static int design_set(const char *key) {
     for (int i = 0; i < COUNT(design_sets); i++)
         if (!strncmp(key, design_sets[i], strlen(design_sets[i])))
@@ -27934,6 +28001,137 @@ static void test_design_plants(void) {
     printf("%d generated plants\n", plants);
     release_doc(&app.doc);
 }
+static int compare_x18_uuid(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+/* Every inventory row has exactly one destination. Matching totals alone
+   would let a repeated entry hide a missing one. */
+static void test_x18_inventory(void) {
+    X18Row *rows = x18_rows();
+    Json *lib = app.lib.data;
+    Json *lists[] = {get(lib, "items"), get(lib, "styles"), get(lib, "materials"),
+                     property(lib, "trim.profiles")};
+    const int shipped[] = {SHIPPED_OBJECTS, SHIPPED_STYLES, SHIPPED_MATERIALS, SHIPPED_PROFILES};
+    const int expected[] = {x18_total(X18_MODEL) + x18_total(X18_PLANT) + x18_total(X18_CABINET),
+                            x18_total(X18_STYLE), x18_total(X18_MATERIAL), x18_total(X18_TRIM)};
+    CHECK(expected[0] == 2659 && expected[1] == 109 && expected[2] == 2656 && expected[3] == 374);
+    CHECK(x18_total(X18_MODEL) == 2350 && x18_total(X18_COMMAND) == 994);
+    // The drafting pattern must preserve the dimensions on the label even
+    // when a similar material is already in the catalog.
+    static const struct {
+        const char *id, *texture;
+        double pitch;
+    } measured[] = {
+        {"x18-ef78fd99-b521-d74f-8c52-3d9385a77092", "wood-planks", 5},
+        {"x18-ac29ea45-782e-2d4f-b9c0-45efd8b3d1f3", "lap-siding", 11},
+        {"x18-9743a36e-56e3-454b-b0c1-6512d62d2f1f", "standing-seam", 16},
+        {"x18-6cd313a8-aa4b-174a-9905-035829e92047", "board-batten", 12},
+    };
+    for (int i = 0; i < COUNT(measured); i++) {
+        Json *finish = get(lists[2], measured[i].id);
+        CHECK(is(finish, "texture", measured[i].texture));
+        Json *pattern = material_pattern(finish);
+        CLOSE_TO(num(pattern, "height"), measured[i].pitch);
+        drop(pattern);
+    }
+    for (int k = 0; k < COUNT(lists); k++) {
+        int added = 0;
+        EACH (lists[k], i)
+            if (!strncmp(id(at(lists[k], i)), "x18-", 4)) {
+                CHECK(i >= shipped[k]);
+                added++;
+            }
+        if (added != expected[k])
+            fprintf(stderr, "X18 list %d has %d entries, expected %d\n", k, added, expected[k]);
+        CHECK(added == expected[k]);
+    }
+
+    static char *order[X18_ENTRIES];
+    int seen[COUNT(x18_kinds)] = {0};
+    Json *samples[COUNT(x18_kinds)] = {0};
+    for (int n = 0; n < X18_ENTRIES; n++) {
+        char *const *row = rows[n].field;
+        int kind = x18_kind(row[X18_KIND]), target = x18_kinds[kind].target;
+        int list = target <= X18_CABINET ? 0 : target == X18_STYLE ? 1 : target == X18_MATERIAL ? 2
+                   : target == X18_TRIM  ? 3 : -1;
+        order[n] = row[X18_UUID];
+        seen[kind]++;
+        char key[64];
+        snprintf(key, sizeof key, "x18-%s", row[X18_UUID]);
+        Json *entry = NULL;
+        for (int k = 0; k < COUNT(lists); k++) {
+            Json *match = k % 2 ? find_id(lists[k], key) : get(lists[k], key);
+            if (!!match != (k == list))
+                fprintf(stderr, "X18 row %d, %s %s (%s) is %s list %d\n", n + 1, row[X18_KIND], row[X18_NAME],
+                        key, match ? "wrongly in" : "missing from", k);
+            CHECK(!!match == (k == list));
+            if (match)
+                entry = match;
+        }
+        if (!entry)
+            continue;
+        const char *label = text(entry, list % 2 ? "label" : "name");
+        if (!SAME(id(entry), key) || !SAME(label, row[X18_NAME]))
+            fprintf(stderr, "X18 row %d is named %s, expected %s\n", n + 1, label, row[X18_NAME]);
+        CHECK(SAME(id(entry), key) && SAME(label, row[X18_NAME]));
+        if (list == 3)
+            continue;
+        // Repeated names stay reachable, since the ID finds one entry.
+        const int source = list == 0 ? LIB_OBJECT : list == 1 ? LIB_STYLE : LIB_MATERIAL;
+        char path[1024];
+        wchar_t query[64];
+        wide(query, COUNT(query), key);
+        CHECK(library_path(entry, source, path) && library_match(entry, source, path, query));
+        if (list)
+            continue;
+        bool plant = get(entry, "plant") != NULL, mesh = get(entry, "mesh") != NULL,
+             cabinet = get(property(lib, "cabinets.types"), key) != NULL;
+        bool fits = plant == (target == X18_PLANT) && mesh == (target == X18_MODEL) &&
+                    cabinet == (target == X18_CABINET);
+        if (!fits)
+            fprintf(stderr, "X18 row %d, %s has plant %d, mesh %d, cabinet %d\n", n + 1, row[X18_KIND], plant,
+                    mesh, cabinet);
+        CHECK(fits);
+        samples[kind] = entry;
+    }
+    for (int i = 0; i < COUNT(seen); i++)
+        CHECK(seen[i] == x18_kinds[i].total);
+    qsort(order, COUNT(order), sizeof *order, compare_x18_uuid);
+    for (int i = 1; i < COUNT(order); i++)
+        CHECK(strcmp(order[i - 1], order[i]) < 0);
+
+    // Styles once stopped at command 1200, where the unit menu began.
+    CHECK(STYLES + count(lists[1]) <= UNITS_MENU && UNITS_MENU + 5 <= ROOM_TYPES);
+    EACH (lists[1], i) {
+        char action[128];
+        snprintf(action, sizeof action, "dwl.place.%s", id(at(lists[1], i)));
+        int cmd = command_id(action);
+        CHECK(cmd == STYLES + i && SAME(action_name(cmd), text(at(lists[1], i), "label")));
+    }
+    CHECK(LIBRARY_ITEM + count(lists[0]) <= 32768);
+    CHECK(count(lists[0]) + count(lists[1]) + count(lists[2]) <= 16384);
+
+    // One object of each type must resolve again from a saved drawing.
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    int placed = 0;
+    for (int i = 0; i < COUNT(samples); i++)
+        if (samples[i])
+            CHECK(new_item(plan(), floor_data(), samples[i], v(placed++ * 500, 0), 0));
+    CHECK(placed == 16);
+    char *saved = encode(plan());
+    CHECK(saved);
+    release_doc(&app.doc);
+    CHECK(load_doc(&app.doc, parse(saved, strlen(saved))));
+    free(saved);
+    Json *objects = get(plan(), "objects");
+    CHECK(count(objects) == placed);
+    for (int i = 0, k = 0; i < COUNT(samples); i++)
+        if (samples[i])
+            CHECK(definition(app.lib, at(objects, k++)) == samples[i]);
+    release_doc(&app.doc);
+    printf("%d X18 entries, %d as commands\n", X18_ENTRIES, x18_total(X18_COMMAND));
+}
 static void desktop_tests(Json *lib) {
     CHECK(app.lib.bytes > 6000000);
     CHECK(num(settings(get(at(get(lib, "templates"), 0), "plan")), "exteriorWallThickness") > 7);
@@ -28018,6 +28216,7 @@ static void desktop_tests(Json *lib) {
     test_library_browser();
     test_stock_objects();
     test_shipped_catalog();
+    test_x18_inventory();
     test_design_objects();
     test_design_plants();
     test_dock_controls();
@@ -28272,7 +28471,7 @@ static void desktop_tests(Json *lib) {
     printf("%d catalog symbols, %d catalog triangles\n", SHIPPED_OBJECTS, expected);
     release_doc(&app.doc);
     Json *styles = get(lib, "styles");
-    CHECK(count(styles) == SHIPPED_STYLES);
+    CHECK(count(styles) == SHIPPED_STYLES + x18_total(X18_STYLE));
     EACH (styles, i) {
         CHECK(load_doc(&app.doc, empty_plan()));
         Json *w = wall(plan(), 0, 0, 500, 0, 6);

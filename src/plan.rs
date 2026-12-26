@@ -1365,11 +1365,14 @@ fn plant_symbol(canvas: &mut PlanCanvas<'_, '_>, item: PlanRef<'_>, species: Pla
     } else if group == c"grass" || matches!(form.to_bytes(), b"strappy" | b"spiky") {
         canvas.disk(center, r, shrub, plant_fill(props, green, 0.16), 1);
         for i in 0..16 {
-            let a = c.rot + plant_angle(i, 16);
+            // Rotation alone can produce the same 16-fold silhouette after
+            // pixel rounding. Vary each leaf using the stable placement seed.
+            let a = c.rot + plant_angle(i, 16) + (c.random() - 0.5) * 0.12;
+            let reach = 0.84 + c.random() * 0.15;
             let blade = [
                 c.point(a, 0.06),
-                c.point(a + 0.15, 0.55),
-                c.point(a + 0.05, 0.95),
+                c.point(a + 0.15, reach * 0.58),
+                c.point(a + 0.05, reach),
             ];
             canvas.polyline(&blade, shrub, 1);
         }

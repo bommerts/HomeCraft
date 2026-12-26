@@ -553,7 +553,7 @@ impl<'a> SharedField<'a> {
         let mut key = [0; 512];
         let mut label = [0; 256];
         let mut list = items.edit();
-        for i in 0..4096 {
+        for i in 0..CHOICE_LIMIT {
             if !self.choices.write(i, &mut key, &mut label) {
                 break;
             }
@@ -647,7 +647,7 @@ fn choice_key(item: PlanRef<'_>) -> &std::ffi::CStr {
 }
 
 fn intersect_choices(mut items: PlanEdit<'_>, other: PlanRef<'_>) -> bool {
-    let n = other.count().min(4096);
+    let n = other.count().min(CHOICE_LIMIT);
     if n <= 0 {
         return false;
     }
@@ -1623,7 +1623,7 @@ fn visit_is_scoped_and_does_not_allow_a_second_owner() {
 mod shared_fields {
     use super::*;
 
-    fn field(path: &'static CStr, kind: i32) -> SharedField<'static> {
+    fn field<'a>(path: &'static CStr, kind: i32) -> SharedField<'a> {
         SharedField {
             page: wide_content(wide_str!("Dimensions")),
             path,
@@ -1635,6 +1635,25 @@ mod shared_fields {
             options: None,
             choices: Choices::Empty,
         }
+    }
+
+    #[test]
+    fn shared_finishes_keep_the_default_after_a_large_catalog() {
+        let mut choices = json::Owned::empty_array();
+        for i in 0..4096 {
+            let key = CString::new(i.to_string()).unwrap();
+            choices.edit().append_object().set_text(c"id", &key);
+        }
+        let mut items = choices.edit();
+        let mut default = items.append_object();
+        default.set_text(c"id", c"");
+        default.set_text(c"label", c"Use default material");
+        let mut finish = field(c"_floorMaterial", CHOICE);
+        finish.choices = Choices::Items(choices.view());
+        let mut list = finish.list();
+        assert!(intersect_choices(list.edit(), choices.view()));
+        assert_eq!(list.view().count(), 4097);
+        assert_eq!(list.view().at(4096).text(c"label"), c"Use default material");
     }
 
     #[test]

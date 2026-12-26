@@ -290,6 +290,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cad.detailSheet", DETAIL_SHEET),
     (c"tools.projectStandards", PROJECT_STANDARDS),
     (c"tools.stylePalettes", STYLE_PALETTES),
+    (c"tools.x18Library", X18_LIBRARY),
     (c"cad-line-arrow", CAD_ARROW),
     (c"cad-polyline", CAD_POLY),
     (c"cad-construction", CAD_GUIDE),
@@ -2909,6 +2910,10 @@ pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
         }
         PROJECT_STANDARDS => {
             unsafe { crate::standards::manage_standards() };
+            return true;
+        }
+        X18_LIBRARY => {
+            unsafe { crate::browsers::choose_inventory_entry() };
             return true;
         }
         STYLE_PALETTES => {

@@ -68,9 +68,13 @@ impl AssetSource {
         let (group, rest): (&[u8], &[u8]) = match self {
             Self::Object => match head {
                 b"Cabinets" | b"Electrical" | b"Fireplaces" | b"Structure" | b"Mechanical"
-                | b"Stairs" => (b"Architectural", &category),
-                b"Appliances" | b"Furniture" | b"Lighting" | b"Decor" => (b"Interiors", &category),
+                | b"Stairs" | b"Cabinet Parts" | b"Hardware" | b"Roof" | b"Building Materials" => {
+                    (b"Architectural", &category)
+                }
+                b"Appliances" | b"Furniture" | b"Lighting" | b"Decor" | b"Kitchen"
+                | b"Wall Shelves" | b"Closet" | b"Electronics" => (b"Interiors", &category),
                 b"Plumbing" => (b"Interiors/Bath and Kitchen Fixtures", tail),
+                b"Exterior" => (b"Exteriors", tail),
                 b"Plants" | b"Outdoor" => (b"Exteriors", &category),
                 b"Shapes" => (b"Shapes", tail),
                 b"" => (b"Other", b"Other"),
@@ -8671,6 +8675,77 @@ unsafe fn dispatch_browser(cmd: i32) {
     }
 }
 
+// Keep the inventory in source order. Repeated names (even in one folder)
+// are distinct presets and are addressable by their short row number.
+fn inventory_choice(row: inventory::Row) -> ListChoice {
+    let title = CString::new(row.name).unwrap();
+    let mut hint = format!("{} / {}  #{}", row.kind, row.folder, row.index + 1);
+    for field in [row.scientific, row.common, row.variety, row.aliases] {
+        if !field.is_empty() {
+            hint.push_str("  ");
+            hint.push_str(field);
+        }
+    }
+    ListChoice::new(&title, &CString::new(hint).unwrap(), row.index as i32, true)
+}
+
+fn inventory_asset(row: inventory::Row) -> Option<json::Owned> {
+    let source = match row.destination() {
+        inventory::Destination::Object => AssetSource::Object,
+        inventory::Destination::Opening => AssetSource::Style,
+        inventory::Destination::Material => AssetSource::Material,
+        _ => return None,
+    };
+    let mut asset = json::Owned::empty_object();
+    asset.edit().set_number(c"source", source as i32 as f64);
+    asset.edit().set_text(c"ref", &CString::new(row.id()).unwrap());
+    Some(asset)
+}
+
+/// # Safety
+/// Runs on the editor thread while the main window owns a live plan.
+pub(crate) unsafe fn choose_inventory_entry() {
+    if visiting_specs() || !on_editor_thread() {
+        return;
+    }
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let prompt = ChoicePrompt::new(
+        wide_str!("X18 Library"),
+        inventory::rows().map(inventory_choice).collect(),
+        0,
+        wide_str!("Use"),
+    );
+    let Ok(index) = usize::try_from(unsafe { prompt.show(null_mut()) }) else {
+        return;
+    };
+    let Some(row) = inventory::rows().nth(index) else {
+        return;
+    };
+    // Dialog messages may have changed the drawing or selection.
+    if !unsafe { mark.current() } {
+        return;
+    }
+    use inventory::Destination::*;
+    let applied = match row.destination() {
+        Object | Material | Opening => {
+            // Use the same placement and paint paths as the main browser.
+            let asset = inventory_asset(row).unwrap();
+            unsafe { activate_asset(asset.view(), true) };
+            true
+        }
+        Block => unsafe { crate::x_cad::activate(row) },
+        Annotation => unsafe { crate::x_notes::activate(row) },
+        Surface => unsafe { crate::x_surfaces::activate(row) },
+        Preset => unsafe { crate::x_presets::activate(row) },
+        Trim => unsafe { crate::x_trim::activate(row) },
+    };
+    if !applied && unsafe { mark.current() } {
+        unsafe { notice(wide_ptr!("This preset needs a compatible view or selection. Choose the item to edit in plan view and try again.")) };
+    }
+}
+
 enum AssetUse {
     Paint(CString),
     Replace(AssetSource, json::Owned),
@@ -14999,6 +15074,27 @@ mod catalog_tests {
         assert_eq!(row.field(c"props").num(c"quantity"), 2.);
         assert!(!row.has(c"label"));
         assert!(!plan.view().field(c"openings").at(0).has(c"catalogId"));
+    }
+
+    #[test]
+    fn indexed_assets_resolve_by_stable_key_through_the_last_opening() {
+        let last = inventory::rows()
+            .filter(|r| r.destination() == inventory::Destination::Opening)
+            .last().unwrap();
+        let plant = inventory::rows().find(|r| r.variety == "Clemson spineless").unwrap();
+        let paint = inventory::rows().find(|r| r.kind == "Material").unwrap();
+        let styles = (0..154).map(|i| format!(r#"{{"id":"style-{i}"}},"#)).collect::<String>();
+        let id = plant.id();
+        let material = paint.id();
+        let lib = data(format!(
+            r#"{{"items":{{"{id}":{{"id":"{id}"}}}},"styles":[{styles}{{"id":"{}"}}],"materials":{{"{material}":{{"id":"{material}"}}}}}}"#,
+            last.id()
+        ).as_bytes());
+        let resolve = |row| AssetUse::for_row(catalogs(lib.view()), inventory_asset(row).unwrap().view(), false);
+        assert!(matches!(resolve(plant), Some(AssetUse::Place(0))));
+        assert!(matches!(resolve(last), Some(AssetUse::Style(154))));
+        assert!(matches!(resolve(paint), Some(AssetUse::Paint(key)) if key.to_bytes() == material.as_bytes()));
+        assert!(STYLES + 154 < UNITS_MENU && UNITS_MENU + 5 <= ROOM_TYPES);
     }
 
     #[test]

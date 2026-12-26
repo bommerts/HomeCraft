@@ -1984,15 +1984,22 @@ static void catalog_commands(void) {
     CHECK(ListView_GetItemCount(list) == 1 && IsDlgButtonChecked(h, 63));
     show_first(h);
     choose_popup(list, L"Show in Folder");
-    CHECK(is(get(app.prefs, "libraryBrowser"), "folder", "core/Shapes") && ListView_GetItemCount(list) == 2);
-    CHECK(catalog_search(h, L"path: Core Catalogs / Architectural / Doors") == 21);
+    CHECK(is(get(app.prefs, "libraryBrowser"), "folder", "core/Shapes") &&
+          catalog_total("core/Shapes", L"", true) == 2 &&
+          ListView_GetItemCount(list) == catalog_total("core/Shapes", L"", false));
+    // Added door styles may join these folders. The shipped ones stay fixed.
+    const wchar_t *door_path = L"path: Core Catalogs / Architectural / Doors";
+    const int doors = catalog_total("core/Architectural/Doors", L"", false);
+    CHECK(catalog_total("", door_path, true) == 21 &&
+          catalog_total("core/Architectural/Doors", L"", true) == 21 && doors >= 21);
+    CHECK(catalog_search(h, door_path) == catalog_total("", door_path, false));
     key_event(search, VK_RETURN, false, false, false);
-    CHECK(!GetWindowTextLengthW(search) && ListView_GetItemCount(list) == 21);
+    CHECK(!GetWindowTextLengthW(search) && ListView_GetItemCount(list) == doors);
     CHECK(catalog_search(h, L"\"door door-shaker\"") == 1);
     key_event(search, VK_RETURN, false, false, false);
     CHECK(ListView_GetItemCount(list) == 1);
     key_event(search, VK_BACK, false, false, false);
-    CHECK(ListView_GetItemCount(list) == 21);
+    CHECK(ListView_GetItemCount(list) == doors);
     SendMessageW(h, WM_COMMAND, 67, 0);
     CHECK(ListView_GetItemCount(list) == total);
     CHECK(catalog_search(h, L"\"door door-shaker\"") == 1);
@@ -2104,7 +2111,7 @@ static void design_catalog_commands(void) {
     CHECK(wcsstr(details, title));
     CHECK(row_thumbnail(h, last) >= 0);
 
-    const char *sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-"};
+    const char *sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-", "x18-"};
     Json *items = get(app.lib.data, "items");
     for (int i = 0; i < COUNT(sets); i++) {
         // Enter replaces an existing selection. Each pass tests a new placement.
@@ -2135,6 +2142,182 @@ static void design_catalog_commands(void) {
     }
     CHECK(catalog_search(h, L"") == total);
     panel_close(P_BROWSER);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+#include "inventory_tests.h"
+static int x18_target;
+/* Rows stay in file order, and their data is the zero-based row number. */
+static int x18_full_list(HWND h) {
+    X18Row *rows = x18_rows();
+    HWND list = GetDlgItem(h, 11);
+    wchar_t label[1024], name[512];
+    CHECK(GetDlgItemTextW(h, IDOK, label, COUNT(label)) && !wcscmp(label, L"Use"));
+    CHECK(ListBox_GetCount(list) == X18_ENTRIES && ListBox_GetCurSel(list) == 0);
+    for (int i = 0; i < X18_ENTRIES; i++) {
+        CHECK(ListBox_GetTextLen(list, i) < COUNT(label) && ListBox_GetText(list, i, label) > 0);
+        wide(name, COUNT(name), rows[i].field[X18_NAME]);
+        if (!wcsstr(label, name) || ListBox_GetItemData(list, i) != i)
+            fwprintf(stderr, L"X18 picker row %d shows '%ls', expected '%ls'\n", i, label, name);
+        CHECK(wcsstr(label, name) && ListBox_GetItemData(list, i) == i);
+    }
+    CHECK(SetDlgItemTextW(h, 10, L"missing.x123456"));
+    CHECK(!ListBox_GetCount(list) && !IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(SetDlgItemTextW(h, 10, L""));
+    CHECK(ListBox_GetCount(list) == X18_ENTRIES && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return 0;
+}
+static int x18_pick(HWND h) {
+    char *const *row = x18_rows()[x18_target].field;
+    HWND list = GetDlgItem(h, 11);
+    wchar_t term[512], hint[1024];
+    wide(term, COUNT(term), row[X18_NAME]);
+    CHECK(SetDlgItemTextW(h, 10, term));
+    int found = -1, n = ListBox_GetCount(list);
+    CHECK(n > 0 && n < X18_ENTRIES);
+    // Filtering must keep the original row numbers, even for equal names.
+    for (int i = 0; i < n; i++)
+        if (ListBox_GetItemData(list, i) == x18_target)
+            found = i;
+    CHECK(found >= 0 && ListBox_SetCurSel(list, found) == found);
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(11, LBN_SELCHANGE), (LPARAM)list);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)) && GetDlgItemTextW(h, 12, hint, COUNT(hint)));
+    wide(term, COUNT(term), row[X18_KIND]);
+    CHECK(wcsstr(hint, term));
+    wide(term, COUNT(term), row[X18_FOLDER]);
+    CHECK(wcsstr(hint, term));
+    return x18_target + 1;
+}
+static int x18_find(const char *kind, const char *name, bool last) {
+    X18Row *rows = x18_rows();
+    int found = -1;
+    for (int i = 0; i < X18_ENTRIES && (last || found < 0); i++)
+        if (SAME(rows[i].field[X18_KIND], kind) && (!name || SAME(rows[i].field[X18_NAME], name)))
+            found = i;
+    CHECK(found >= 0);
+    return found;
+}
+static void x18_library_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    int cmd = command_id("tools.x18Library"), step = app.doc.current;
+    CHECK(cmd > 0);
+    CHECK(!(GetMenuState(GetMenu(app.main), cmd, MF_BYCOMMAND) & (MF_GRAYED | MF_DISABLED)));
+    uint64_t stamp = json_stamp(0, plan());
+    expect_step((DialogStep){206, L"X18 Library", NULL, x18_full_list});
+    command(cmd);
+    CHECK(!step_count && app.tool == SELECT_TOOL && app.doc.current == step && json_stamp(0, plan()) == stamp);
+
+    const struct {
+        const char *kind, *name;
+        int source;
+    } picks[] = {{"Furniture / Interior Object", NULL, LIB_OBJECT},
+                 {"Cabinet Door / Drawer", NULL, LIB_OBJECT},
+                 {"Fixture", NULL, LIB_OBJECT},
+                 {"Electrical", NULL, LIB_OBJECT},
+                 {"Millwork", NULL, LIB_OBJECT},
+                 {"Hardware", NULL, LIB_OBJECT},
+                 {"3D Object", NULL, LIB_OBJECT},
+                 {"Object Assembly", NULL, LIB_OBJECT},
+                 {"Solid", NULL, LIB_OBJECT},
+                 {"Stair", NULL, LIB_OBJECT},
+                 {"3D Detail Object", NULL, LIB_OBJECT},
+                 {"Terrain Feature", NULL, LIB_OBJECT},
+                 {"Plant", NULL, LIB_OBJECT},
+                 {"Distribution Path", NULL, LIB_OBJECT},
+                 {"Cabinet", NULL, LIB_OBJECT},
+                 // Twelve rows share this name, so the first and last must differ.
+                 {"Architectural Block", "Pot-004", LIB_OBJECT},
+                 {"Door Style", NULL, LIB_STYLE},
+                 {"Door / Opening", NULL, LIB_STYLE},
+                 {"Window", NULL, LIB_STYLE},
+                 {"Material", NULL, LIB_MATERIAL},
+                 {"3D Cladding", NULL, LIB_MATERIAL},
+                 {"Material Region", NULL, LIB_MATERIAL},
+                 {"Backdrop", NULL, LIB_MATERIAL}};
+    CHECK(x18_find("Architectural Block", "Pot-004", false) != x18_find("Architectural Block", "Pot-004", true));
+    int placed = 0;
+    for (int i = 0; i < COUNT(picks) * 2; i++) {
+        int k = i / 2;
+        x18_target = x18_find(picks[k].kind, picks[k].name, i % 2);
+        char key[64];
+        snprintf(key, sizeof key, "x18-%s", x18_rows()[x18_target].field[X18_UUID]);
+        expect_step((DialogStep){206, L"X18 Library", NULL, x18_pick});
+        command(cmd);
+        CHECK(!step_count);
+        bool chosen = picks[k].source == LIB_OBJECT  ? app.tool == PLACE && is(app.item, "id", key)
+                      : picks[k].source == LIB_STYLE ? opening_tool() && is(app.style, "id", key)
+                                                     : app.tool == PAINT_TOOL && is(paint_current(), "id", key);
+        if (!chosen)
+            fprintf(stderr, "X18 row %d (%s) did not select %s\n", x18_target + 1, picks[k].kind, key);
+        CHECK(chosen && count(get(plan(), "objects")) == placed);
+        // Wall and ceiling items may need a host, so only select those here.
+        if (picks[k].source == LIB_OBJECT && is(app.item, "mount", "floor")) {
+            place_at(v(60 + placed * 500, 60));
+            command(SELECT_TOOL);
+            Json *objects = get(plan(), "objects"), *o = at(objects, placed);
+            CHECK(count(objects) == ++placed && is(o, "catalogId", key));
+            CHECK(num(o, "width") > 0 && num(o, "depth") > 0 && num(o, "height") > 0);
+            select_one(NULL);
+        }
+        command(SELECT_TOOL);
+    }
+    CHECK(placed > 0);
+    command(UNDO);
+    CHECK(count(get(plan(), "objects")) == placed - 1);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
+static void x18_detail_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    int cmd = command_id("tools.x18Library");
+    CHECK(cmd > 0);
+    x18_target = x18_find("Molding", NULL, true);
+    char profile[64];
+    snprintf(profile, sizeof profile, "x18-%s", x18_rows()[x18_target].field[X18_UUID]);
+    expect_step((DialogStep){206, L"X18 Library", NULL, x18_pick});
+    expect_choice(L"Use Molding", L"Draw a closed molding");
+    command(cmd);
+    CHECK(!step_count && app.tool == RECT_TOOL && app.variant == MOLD_PATH &&
+          is(app.tool_options, "profile", profile));
+    CHECK(molding_draw(v(20, 20), v(120, 120)));
+    Json *path = at(get(plan(), "moldingPolylines"), 0);
+    CHECK(path && flag(path, "closed") && is(at(get(path, "items"), 0), "profile", profile));
+    command(SELECT_TOOL);
+    command(UNDO);
+    CHECK(!count(get(plan(), "moldingPolylines")));
+    // Two instances share one editable definition. Undo each placement
+    // separately, then undo the original addition to the detail manager.
+    x18_target = x18_find("CAD Block", "WALL INT. TYP.", false);
+    for (int i = 0; i < 2; i++) {
+        expect_step((DialogStep){206, L"X18 Library", NULL, x18_pick});
+        command(cmd);
+        CHECK(!step_count && app.variant == CAD_INSERT_BLOCK && cad_block_click(v(40 + i * 200, 80)));
+        Json *defs = get(plan(), "cadBlockDefs"), *blocks = get(plan(), "cadBlocks");
+        CHECK(count(defs) == 1 && count(get(at(defs, 0), "shapes")) > 0);
+        CHECK(count(blocks) == i + 1 && is(at(blocks, i), "def", id(at(defs, 0))));
+    }
+    command(UNDO);
+    CHECK(count(get(plan(), "cadBlocks")) == 1);
+    command(UNDO);
+    CHECK(!count(get(plan(), "cadBlocks")) && count(get(plan(), "cadBlockDefs")) == 1);
+    command(UNDO);
+    CHECK(!count(get(plan(), "cadBlockDefs")));
+    x18_target = x18_find("Macro", "Nails 1", false);
+    int fields = count(get(settings(plan()), "textMacros"));
+    for (int i = 0; i < 2; i++) {
+        expect_step((DialogStep){206, L"X18 Library", NULL, x18_pick});
+        command(cmd);
+        CHECK(!step_count && count(get(plan(), "annotations")) == i + 1);
+        CHECK(count(get(settings(plan()), "textMacros")) == fields + 1);
+        CHECK(strstr(text(app.sel, "text"), "%x18.") != NULL);
+    }
+    command(UNDO);
+    CHECK(count(get(plan(), "annotations")) == 1);
     expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
@@ -14606,6 +14789,15 @@ static void display_commands(void) {
             command(LIBRARY_ITEM + slots[i]);
             CHECK(app.item == at(catalog, slots[i]) && app.tool == PLACE);
         }
+    // Style commands past 1200 used to change the drawing units instead.
+    Json *styles = get(app.lib.data, "styles");
+    int drawing_units = units(plan());
+    CHECK(count(styles) > 100 && STYLES + count(styles) <= UNITS_MENU);
+    EACH (styles, i) {
+        command(STYLES + i);
+        CHECK(app.style == at(styles, i) && opening_tool() && (int)units(plan()) == drawing_units);
+    }
+    CHECK(!dirty(&app.doc));
     command(SELECT_TOOL);
     expect_prompt(L"HomeCraft", L"Windows Rust edition", IDOK);
     command(ABOUT);
@@ -17767,6 +17959,8 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_commands());
     RUN_TEST(catalog_commands());
     RUN_TEST(design_catalog_commands());
+    RUN_TEST(x18_library_commands());
+    RUN_TEST(x18_detail_commands());
     RUN_TEST(texture_commands(dir));
     RUN_TEST(project_commands());
     RUN_TEST(palette_commands());

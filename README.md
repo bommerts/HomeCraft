@@ -179,25 +179,42 @@ or set the plan defaults. Choose **Details** to review the settings first.
 
 ### Objects and finishes
 
-Press **Ctrl+L** to search 3,542 objects, 3,028 materials and 46 opening
+Press **Ctrl+L** to search 6,201 objects, 5,684 materials and 155 opening
 styles in the Library Browser. Try `kitchen island`, `shower`, `fireplace`,
 `rocking chair`, `desk lamp` or `quaking aspen`. If a folder filter is active,
 use **Show All Folders** to search across the catalog. Select an object to
 preview it, then place it in the plan. The library works offline. Saved plans
 reference the embedded models by ID.
 
-Under **Cabinets > Configurable**, the 162 presets use the cabinet editor.
+Under **Cabinets > Configurable**, the 319 presets use the cabinet editor.
 Other new objects include closets, shelves, bath assemblies, fireplaces,
 garden structures, window accessories, railings, stair parts and mechanical,
 electrical and plumbing fixtures. A freestanding model can be resized
 and painted. For functional stairs or openings, use the building tools.
-Room trim has a separate selection of 385 molding profiles.
+Room trim has a separate selection of 759 molding profiles.
+
+Choose **Tools > X18 Library** to search by entry name, folder, type or
+plant variety. For example, search for `Clemson spineless`, choose the
+okra plant and click **Use** to place it. The hint below the list includes
+a row number to distinguish entries with the same name. For presets that
+modify an existing object, select the object before opening the library.
+
+The picker covers all 6,792 entries in the November 25, 2026
+[Rabbitt Design X18 inventory](https://www.rabbittdesign.net/shop/p/full-rabbitt-design-library-x18).
+It includes 5,798 assets and 994 editor commands. HomeCraft supplies its
+own designs and tool behavior. Some variants share designs. Check sizes,
+finishes and notes before using them on a project.
+
+Planting paths place fixed rows of plants. Cladding uses a relief finish.
+Some artwork uses abstract designs. Reapply the area and footing tools
+after editing the plan to update their totals. Fill in circuit numbers
+on the electrical panel schedule by hand.
 
 The library includes 1,510 models adapted from the eight free
 [Sweet Home 3D collections](https://www.sweethome3d.com/import-models/)
 in release 1.9.3. These include 52 lights with editable light sources and
 25 tree models under **Exteriors > Plants > Trees > 3D Models**. Fixed plant
-models follow terrain. For seasonal appearance and growth, use the 170 species
+models follow terrain. For seasonal appearance and growth, use the plant presets
 in **Plant Chooser**. Doors, windows, stairs and cabinets labeled **(Model)**
 are freestanding objects. Use the dedicated building tools for wall openings,
 stairwells and configurable cabinets.

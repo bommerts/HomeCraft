@@ -152,7 +152,7 @@ enum Command {
     TOOLS,
     TEMPLATES = 1000,
     STYLES = 1100,
-    UNITS_MENU = 1200,
+    UNITS_MENU = 1280,
     ROOM_TYPES = 1300,
     WALL_TYPES = 2000,
     LAYER_SETS = 3000,

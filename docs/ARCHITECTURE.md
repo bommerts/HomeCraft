@@ -127,6 +127,18 @@ copy of the model bank, preserving the original offsets. Plans store
 catalog IDs. The build checks IDs, material references and triangle
 indices before embedding the catalog.
 
+The second pass uses the public [X18 catalog index](https://rabbitt-youtube-data.fly.dev/catalog-data.json)
+dated November 25, 2026. The offline table in `native/x18.tsv` stores one
+record per source UUID. Each row contains the ID, type, name and primary
+folder. Optional columns hold the scientific name, common name, variety
+and alternate folder or name. The app and resource compiler share the parser and
+destination mapping in `src/inventory.rs`. Each saved asset uses a stable
+`x18-<uuid>` key, independent of search order and duplicate names.
+The build verifies every asset against its intended collection. It counts
+the other 994 entries separately because they invoke editor operations.
+Those operations and original procedural models approximate the public
+descriptions. An ID match alone cannot verify visual or functional parity.
+
 The resource builder shares the editor's JSON parser, stores repeated
 strings once and compresses the stock meshes individually. The Windows
 resource compiler embeds the data, combined model bank, icons and dialogs

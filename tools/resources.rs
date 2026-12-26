@@ -46,6 +46,54 @@ mod components;
 mod finishes;
 #[path = "landscaping.rs"]
 mod landscaping;
+#[path = "../src/inventory.rs"]
+mod inventory;
+#[path = "x_cabinets.rs"]
+mod x_cabinets;
+#[path = "x_finishes.rs"]
+mod x_finishes;
+#[path = "x_openings.rs"]
+mod x_openings;
+#[path = "x_plants.rs"]
+mod x_plants;
+#[path = "x_trim.rs"]
+mod x_trim;
+
+// Validate the destination as well as the count. A second copy of one
+// preset must never compensate for a missing preset with the same label.
+fn verify_inventory(root: json::PlanRef<'_>) {
+    use inventory::Destination::*;
+    let mut assets = HashMap::new();
+    for (collection, dest) in [
+        (root.field(c"items"), Object),
+        (root.field(c"materials"), Material),
+        (root.field(c"styles"), Opening),
+        (root.property(c"trim.profiles"), Trim),
+    ] {
+        for asset in collection.children() {
+            let id = asset.id().to_str().unwrap();
+            if id.starts_with("x18-") {
+                assert!(assets.insert(id, dest).is_none(), "Repeated asset {id}");
+                if matches!(dest, Object | Material) {
+                    assert_eq!(asset.key(), Some(asset.id()));
+                }
+            }
+        }
+    }
+    let mut ids = HashSet::new();
+    let mut commands = 0;
+    for row in inventory::rows() {
+        assert!(ids.insert(row.uuid), "Repeated inventory key {}", row.uuid);
+        assert!(row.aliases.len() <= 1024, "Oversized search aliases for {}", row.uuid);
+        match row.destination() {
+            Block | Annotation | Surface | Preset => commands += 1,
+            dest => assert_eq!(assets.remove(row.id().as_str()), Some(dest), "Missing {row:?}"),
+        }
+    }
+    assert!(assets.is_empty(), "Unknown assets: {assets:?}");
+    assert_eq!((ids.len(), commands), (6792, 994));
+    println!("Checked {} indexed assets and {commands} tool entries", ids.len() - commands);
+}
 
 // Only the build process writes the model bank. Offsets of existing meshes
 // stay valid and generated geometry never goes into the source directory.
@@ -286,6 +334,13 @@ unsafe fn merge(pack: &Compressor, out: &Path) -> *mut Json {
     assemblies::extend(catalog.reborrow());
     components::extend(catalog.reborrow());
     landscaping::extend(catalog.reborrow());
+    x_finishes::extend(catalog.reborrow());
+    assemblies::extend_inventory(catalog.reborrow());
+    x_openings::extend(catalog.reborrow());
+    x_cabinets::extend(catalog.reborrow());
+    x_plants::extend(catalog.reborrow());
+    x_trim::extend(catalog.reborrow());
+    verify_inventory(catalog.view());
     MODELS.with_borrow(|bank| {
         verify_additions(catalog.view(), bank, first);
         fs::write(out.join("catalog-models.bin"), bank).unwrap();
@@ -362,11 +417,13 @@ pub fn build(out: &Path) {
         "stock.json",
         "models.bin",
         "stock.bin",
+        "x18.tsv",
         "icons.svg",
     ] {
         println!("cargo:rerun-if-changed=native/{input}");
     }
     println!("cargo:rerun-if-changed=src/json.rs");
+    println!("cargo:rerun-if-changed=src/inventory.rs");
     println!("cargo:rerun-if-changed=tools/resources.rs");
     for module in [
         "assemblies",
@@ -374,6 +431,8 @@ pub fn build(out: &Path) {
         "components",
         "finishes",
         "landscaping",
+        "x_building", "x_cabinets", "x_electrical", "x_finishes", "x_fixtures",
+        "x_furniture", "x_groups", "x_openings", "x_parts", "x_plants", "x_trim",
     ] {
         println!("cargo:rerun-if-changed=tools/{module}.rs");
     }

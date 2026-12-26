@@ -39,6 +39,7 @@ impl LightState {
             let props = item.field(c"props");
             let id = item.text(c"catalogId");
             let fire = id == c"fx-wood-stove"
+                || (id.to_bytes().starts_with(b"x18-") && props.has(c"fire"))
                 || id
                     .to_bytes()
                     .windows(b"fx-fireplace-".len())
@@ -58,6 +59,19 @@ impl LightState {
             brightness: clamp(percent, 0., 1000.) * 0.01,
         }
     }
+}
+
+#[test]
+fn indexed_fireplaces_obey_the_fire_switch() {
+    let mut item = json::Owned::from_bytes(
+        br#"{"catalogId":"x18-test","props":{"on":true,"fire":false}}"#,
+    ).unwrap();
+    let set = PlanRef::empty();
+    assert!(!LightState::read(set, item.view()).on);
+    item.edit().field(c"props").set_flag(c"fire", true);
+    assert!(LightState::read(set, item.view()).on);
+    item.edit().field(c"props").set_flag(c"on", false);
+    assert!(!LightState::read(set, item.view()).on);
 }
 
 /// # Safety

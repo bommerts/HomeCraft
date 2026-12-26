@@ -12,6 +12,20 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::ffi::CString;
 use std::fmt::Write;
+use super::inventory::{self, Row};
+
+#[path = "x_building.rs"]
+mod x_building;
+#[path = "x_electrical.rs"]
+mod x_electrical;
+#[path = "x_fixtures.rs"]
+mod x_fixtures;
+#[path = "x_furniture.rs"]
+mod x_furniture;
+#[path = "x_groups.rs"]
+mod x_groups;
+#[path = "x_parts.rs"]
+mod x_parts;
 
 type P2 = [f64; 2];
 type P3 = [f64; 3];
@@ -882,6 +896,14 @@ fn item(key: impl Into<String>, name: impl Into<String>, category: &'static str)
         nominal: None,
     }
 }
+fn x_item(row: Row, category: &'static str) -> Item {
+    item(row.id(), row.name, category)
+        .family(row.kind)
+        .words("X18")
+        .note(format!("HomeCraft interpretation, {}", row.folder))
+        .cost(0.)
+}
+
 impl Item {
     fn family(mut self, family: &'static str) -> Self {
         self.family = family;
@@ -961,14 +983,14 @@ impl Item {
 struct Catalog<'a> {
     root: super::json::PlanEdit<'a>,
     names: HashSet<String>,
-    shapes: HashSet<Vec<u8>>,
+    shapes: HashMap<Vec<u8>, usize>,
     bytes: usize,
     faces: usize,
     groups: [(&'static str, usize); 4],
 }
 fn quoted(s: &str) -> String {
-    assert!(s.is_ascii() && !s.contains(['\\', '\n']), "Invalid text {s}");
-    format!("\"{}\"", s.replace('"', "\\\""))
+    assert!(!s.chars().any(char::is_control), "Invalid text {s}");
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 impl Catalog<'_> {
@@ -977,13 +999,18 @@ impl Catalog<'_> {
         draw(&mut m);
         // The runtime ties the fire switch of a lit unit to this ID prefix.
         let fire = it.glow.is_some() && !it.lamp;
-        let id = format!("{ID}{}{}", if fire { "fx-fireplace-" } else { "" }, it.key);
+        let indexed = it.key.starts_with("x18-");
+        let id = if indexed {
+            it.key.clone()
+        } else {
+            format!("{ID}{}{}", if fire { "fx-fireplace-" } else { "" }, it.key)
+        };
         assert!(
             id.bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
             "Invalid ID {id}"
         );
-        assert!(self.names.insert(it.name.clone()), "Repeated name {}", it.name);
+        assert!(indexed || self.names.insert(it.name.clone()), "Repeated name {}", it.name);
         assert!(
             (1..=MAX_FACES).contains(&m.faces.len()) && m.points.len() <= 65536,
             "{id} has {} faces",
@@ -1039,10 +1066,18 @@ impl Catalog<'_> {
             }
             data.extend_from_slice(&slot.to_le_bytes());
         }
-        assert!(self.shapes.insert(data.clone()), "{id} repeats another model");
-        self.bytes += data.len();
+        // Named variants can share a mesh while keeping their own dimensions,
+        // finishes and mounting options. Store the identical bytes just once.
+        let offset = if let Some(&offset) = self.shapes.get(&data) {
+            assert!(indexed, "{id} repeats another model");
+            offset
+        } else {
+            self.bytes += data.len();
+            let offset = super::append_mesh(&data);
+            self.shapes.insert(data, offset);
+            offset
+        };
         self.faces += faces.len();
-        let offset = super::append_mesh(&data);
 
         let mut parts = m.slots.clone();
         if it.chimney == "pipe" {
@@ -1157,15 +1192,19 @@ impl Catalog<'_> {
     }
 }
 
-pub(super) fn extend(root: super::json::PlanEdit<'_>) {
-    let mut c = Catalog {
+fn catalog(root: super::json::PlanEdit<'_>) -> Catalog<'_> {
+    Catalog {
         root,
         names: HashSet::new(),
-        shapes: HashSet::new(),
+        shapes: HashMap::new(),
         bytes: 0,
         faces: 0,
         groups: [("showers", 0), ("baths", 0), ("bath extras", 0), ("fireplaces", 0)],
-    };
+    }
+}
+
+pub(super) fn extend(root: super::json::PlanEdit<'_>) {
+    let mut c = catalog(root);
     let before = c.root.view().field(c"items").count() as usize;
     showers(&mut c);
     baths(&mut c);
@@ -1185,6 +1224,25 @@ pub(super) fn extend(root: super::json::PlanEdit<'_>) {
         "Assemblies: {added} models {:?}, {} faces, {} mesh bytes",
         c.groups, c.faces, c.bytes
     );
+}
+
+// Append after all previous generators so existing object command numbers
+// and offsets stay unchanged.
+pub(super) fn extend_inventory(root: super::json::PlanEdit<'_>) {
+    let mut c = catalog(root);
+    for row in inventory::rows() {
+        match row.kind {
+            "Furniture / Interior Object" => x_furniture::add(&mut c, row),
+            "Fixture" => x_fixtures::add(&mut c, row),
+            "Electrical" => x_electrical::add(&mut c, row),
+            "Cabinet Door / Drawer" | "Hardware" => x_parts::add(&mut c, row),
+            "Architectural Block" | "Object Assembly" => x_groups::add(&mut c, row),
+            "Millwork" | "3D Object" | "Solid" | "Stair" | "3D Detail Object"
+            | "Terrain Feature" => x_building::add(&mut c, row),
+            _ => continue,
+        }
+    }
+    println!("Indexed assemblies: {} distinct meshes, {} bytes", c.shapes.len(), c.bytes);
 }
 
 // Showers

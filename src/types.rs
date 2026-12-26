@@ -141,7 +141,7 @@ pub const TOOLBAR: i32 = 505;
 pub const TOOLS: i32 = 506;
 pub const TEMPLATES: i32 = 1000;
 pub const STYLES: i32 = 1100;
-pub const UNITS_MENU: i32 = 1200;
+pub const UNITS_MENU: i32 = 1280;
 pub const ROOM_TYPES: i32 = 1300;
 pub const WALL_TYPES: i32 = 2000;
 pub const LAYER_SETS: i32 = 3000;
@@ -726,6 +726,7 @@ pub const PROJECT_STANDARDS: i32 = 5546;
 pub const STYLE_PALETTES: i32 = 5547;
 pub const DETAIL_DESIGNATIONS: i32 = 5548;
 pub const DETAIL_SHEET: i32 = 5549;
+pub const X18_LIBRARY: i32 = 5550;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;

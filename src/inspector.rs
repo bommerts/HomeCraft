@@ -2576,6 +2576,9 @@ unsafe extern "C" fn page_keys(
     }
 }
 
+// Include the default and mixed selections appended after catalog materials.
+pub(crate) const CHOICE_LIMIT: i32 = 16_384;
+
 /// The two representations of a dropdown use the same stable key and
 /// display text. The key is independent of the localized caption.
 pub(crate) enum Choices<'a> {
@@ -2774,7 +2777,7 @@ impl Dropdown {
         let mut rows = Vec::new();
         let mut selected = None;
         let mut title = [0; 256];
-        for index in 0..4096 {
+        for index in 0..CHOICE_LIMIT {
             let Some(choice) = choices.at(index) else {
                 break;
             };
