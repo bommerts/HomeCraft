@@ -1,4 +1,4 @@
-# Builds the Windows x64 executable for a version tag (v0.1.0, ...) and
+# Builds the Windows x64 packages for a version tag (v0.1.0, ...) and
 # attaches it to that tag's GitHub Release. The release starts as a draft
 # and is published once the build and tests pass and artifacts are uploaded.
 
@@ -42,23 +42,35 @@ jobs:
       - name: Package Windows release
         run: |
           $version = $env:TAG.TrimStart('v')
+          if ((Get-Item 'HomeCraft.exe').VersionInfo.ProductVersion -ne $version) {
+            throw 'The release tag must match the HomeCraft product version.'
+          }
           New-Item -ItemType Directory -Force -Path release | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" HomeCraft.iss
+          if ($LASTEXITCODE) { throw 'Installer build failed.' }
           $exeOut = "release/HomeCraft-$version-win-x64.exe"
           $zipOut = "release/HomeCraft-$version-win-x64.zip"
           Copy-Item -LiteralPath "HomeCraft.exe" -Destination $exeOut -Force
           Compress-Archive -Path "HomeCraft.exe", "LICENSE" -DestinationPath $zipOut -Force
 
       - name: Create or update draft release
+        id: draft
         run: |
-          gh release view "$env:TAG" 2>$null
+          $draft = gh release view "$env:TAG" --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create "$env:TAG" --draft --title "HomeCraft $($env:TAG.TrimStart('v'))" --notes-file .github/release-notes.md
+            if ($LASTEXITCODE) { throw 'Release creation failed.' }
+          } elseif ($draft -eq 'false') {
+            Write-Output 'The release is already public. Keeping its existing downloads.'
+            'published=true' >> $env:GITHUB_OUTPUT
           }
 
       - name: Upload release artifacts
+        if: steps.draft.outputs.published != 'true'
         run: |
           $version = $env:TAG.TrimStart('v')
-          gh release upload "$env:TAG" "release/HomeCraft-$version-win-x64.exe" "release/HomeCraft-$version-win-x64.zip" --clobber
+          gh release upload "$env:TAG" "release/HomeCraft-$version-win-x64-Setup.exe" "release/HomeCraft-$version-win-x64.exe" "release/HomeCraft-$version-win-x64.zip" --clobber
 
       - name: Publish release
+        if: steps.draft.outputs.published != 'true'
         run: gh release edit "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --draft=false

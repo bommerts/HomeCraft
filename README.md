@@ -1,5 +1,14 @@
 # HomeCraft
 
+**Open and import Chief Architect `.plan` files.** Choose **File > Open**
+or drop a plan onto the window. Review the import summary, then save a
+new `.house` file. HomeCraft leaves the original untouched. Import support
+is [partial](#limits-and-operational-caps).
+
+[Download HomeCraft for Windows x64](https://github.com/bommerts/HomeCraft/releases/latest).
+Choose the **Setup.exe** installer for a Start menu shortcut, or extract the
+portable ZIP and run **HomeCraft.exe**.
+
 Draw a house in 2D and walk through it in 3D. HomeCraft is a native
 Windows desktop application written in Rust, modelled on professional
 home-design software such as Chief Architect (see [ROADMAP.md](ROADMAP.md)
@@ -26,6 +35,10 @@ and Windows SDK, and PowerShell 7. From the repository root, run
 The script sets up the Visual Studio developer shell, builds the release
 executable with Cargo and puts **HomeCraft.exe** in the repository
 root. Run that file. The Rust 2021 project uses no third-party crates.
+
+To package the installer, run `ISCC.exe HomeCraft.iss` with Inno Setup 6
+after building. The installer goes in `release` and uses the version from
+**HomeCraft.exe**.
 
 Use `.\build.ps1 -Test` to build and run the Rust unit tests (1,800+ tests)
 and the original **house** (192,000+ checks) and **shell** (25,700+ checks)
@@ -258,5 +271,5 @@ a material slot index). All values are little-endian, with Y up.
 
 Chief Architect is a trademark of Chief Architect, Inc. HomeCraft
 is an independent project. It is not affiliated with, sponsored by or endorsed
-by Chief Architect, Inc. The name is used only to describe the interface
-conventions this app follows.
+by Chief Architect, Inc. The name describes the supported file format and
+interface conventions.
