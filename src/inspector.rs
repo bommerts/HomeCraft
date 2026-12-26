@@ -702,6 +702,13 @@ impl ListChoice {
 
 type GenerateRows = Box<dyn Fn(&[u16]) -> Vec<ListChoice>>;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ChoiceButton {
+    Primary,
+    Left,
+    Right,
+}
+
 pub(crate) struct ChoicePrompt {
     title: Vec<u16>,
     button: Option<Vec<u16>>,
@@ -742,8 +749,19 @@ impl ChoicePrompt {
     /// # Safety
     /// The owner is null or a live window on the calling editor thread.
     pub(crate) unsafe fn show(self, owner: *mut c_void) -> i32 {
+        unsafe { self.show_actions(owner, None) }.0
+    }
+
+    /// Optional buttons act on the same filtered selection as the default button.
+    /// # Safety
+    /// The owner is null or a live window on the calling editor thread.
+    pub(crate) unsafe fn show_actions(
+        self,
+        owner: *mut c_void,
+        actions: Option<[&'static [u16]; 2]>,
+    ) -> (i32, ChoiceButton) {
         if visiting_specs() || !on_editor_thread() {
-            return -1;
+            return (-1, ChoiceButton::Primary);
         }
         let _guard = EditorGuard::enter();
         let owner = if owner.is_null() {
@@ -751,7 +769,7 @@ impl ChoicePrompt {
         } else {
             owner
         };
-        let chooser = Rc::new(Chooser::new(self));
+        let chooser = Rc::new(Chooser::new(self, actions));
         let callback = chooser.clone();
         let handler = move |window: DialogWindow<'_>, msg, wp, lp| {
             let dispatch = ();
@@ -763,7 +781,10 @@ impl ChoicePrompt {
         // SAFETY: the caller vouches for the owner. Resource 206 has the
         // controls that the handler expects. The handler owns its state.
         let code = unsafe { run_dialog(owner, 206, handler) };
-        ListChoice::chosen(&chooser.rows(), code)
+        (
+            ListChoice::chosen(&chooser.rows(), code),
+            chooser.clicked.get(),
+        )
     }
 }
 
@@ -771,6 +792,8 @@ impl ChoicePrompt {
 /// another one is ignored, so a nested change of the query cannot see a
 /// partly filled list. No borrow of the rows is held over a window call.
 struct Chooser {
+    actions: Option<[&'static [u16]; 2]>,
+    clicked: Cell<ChoiceButton>,
     title: Vec<u16>,
     button: Option<Vec<u16>>,
     selected: i32,
@@ -785,7 +808,7 @@ enum ChooserAction {
     Filter,
     Describe,
     Cancel,
-    Accept,
+    Accept(ChoiceButton),
 }
 
 impl ChooserAction {
@@ -794,15 +817,19 @@ impl ChooserAction {
             (10, 768) => Some(Self::Filter),
             (11, 1) => Some(Self::Describe),
             (2, _) => Some(Self::Cancel),
-            (1, _) | (11, 2) => Some(Self::Accept),
+            (1, _) | (11, 2) => Some(Self::Accept(ChoiceButton::Primary)),
+            (13, 0) => Some(Self::Accept(ChoiceButton::Left)),
+            (14, 0) => Some(Self::Accept(ChoiceButton::Right)),
             _ => None,
         }
     }
 }
 
 impl Chooser {
-    fn new(prompt: ChoicePrompt) -> Self {
+    fn new(prompt: ChoicePrompt, actions: Option<[&'static [u16]; 2]>) -> Self {
         Self {
+            actions,
+            clicked: Cell::new(ChoiceButton::Primary),
             title: prompt.title,
             button: prompt.button,
             selected: prompt.selected,
@@ -846,9 +873,13 @@ impl Chooser {
             ChooserAction::Filter => self.filter(window, dialog),
             ChooserAction::Describe => self.describe(dialog),
             ChooserAction::Cancel => dialog.end(0),
-            ChooserAction::Accept => {
+            ChooserAction::Accept(button) => {
+                if button != ChoiceButton::Primary && self.actions.is_none() {
+                    return 0;
+                }
                 let index = list_index(dialog);
                 if ListChoice::at(&self.rows(), index).is_some_and(|row| row.enabled) {
+                    self.clicked.set(button);
                     dialog.end(i64::from(index) + 1);
                 }
             }
@@ -857,7 +888,7 @@ impl Chooser {
     }
 
     fn open(&self, window: DialogWindow<'_>, dialog: Window) {
-        static ANCHORS: [DialogAnchor; 5] = [
+        static ANCHORS: [DialogAnchor; 7] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -871,6 +902,14 @@ impl Chooser {
                 flags: GROW_X | MOVE_Y,
             },
             DialogAnchor {
+                id: 13,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
                 id: 1,
                 flags: MOVE_X | MOVE_Y,
             },
@@ -880,6 +919,14 @@ impl Chooser {
             },
         ];
         dialog.set_text(&self.title);
+        if let Some(labels) = self.actions {
+            for (id, label) in [13, 14].into_iter().zip(labels) {
+                if let Some(button) = dialog.child(id) {
+                    button.set_text(label);
+                    button.show(true);
+                }
+            }
+        }
         if let (Some(button), Some(accept)) = (&self.button, dialog.child(1)) {
             accept.set_text(button);
         }
@@ -898,8 +945,10 @@ impl Chooser {
         if let Some(hint) = dialog.child(12) {
             hint.set_text(row.map_or(wide_str!("No matches"), |r| &r.hint));
         }
-        if let Some(accept) = dialog.child(1) {
-            accept.enable(row.is_some_and(|r| r.enabled));
+        for id in [1, 13, 14] {
+            if let Some(button) = dialog.child(id) {
+                button.enable(row.is_some_and(|r| r.enabled));
+            }
         }
     }
 
@@ -6226,8 +6275,11 @@ mod decoding_tests {
         assert_eq!(action(10, 768), Some(ChooserAction::Filter));
         assert_eq!(action(10, 256), None);
         assert_eq!(action(11, 1), Some(ChooserAction::Describe));
-        assert_eq!(action(11, 2), Some(ChooserAction::Accept));
-        assert_eq!(action(1, 0), Some(ChooserAction::Accept));
+        let accept = |button| Some(ChooserAction::Accept(button));
+        assert_eq!(action(11, 2), accept(ChoiceButton::Primary));
+        assert_eq!(action(1, 0), accept(ChoiceButton::Primary));
+        assert_eq!(action(13, 0), accept(ChoiceButton::Left));
+        assert_eq!(action(14, 0), accept(ChoiceButton::Right));
         assert_eq!(action(2, 1), Some(ChooserAction::Cancel));
         assert_eq!(action(3, 0), None);
         for key in [33, 34, 38, 40] {
@@ -7239,7 +7291,7 @@ mod window_tests {
         assert_eq!(s.page.get(), 4);
         let rows = vec![ListChoice::new(c"One", c"First", 8, true)];
         let prompt = ChoicePrompt::new(wide_str!("Pick"), rows, 0, wide_str!("OK"));
-        let chooser = Chooser::new(prompt);
+        let chooser = Chooser::new(prompt, None);
         let held = chooser.rows();
         let busy = chooser.enter().unwrap();
         assert!(chooser.enter().is_none());

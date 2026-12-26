@@ -419,6 +419,55 @@ static int select_recovery(HWND h) {
     cancel_recovery(h);
     return 1;
 }
+static int recovery_button(HWND h, int id) {
+    wchar_t text[32];
+    CHECK(GetDlgItemTextW(h, id, text, COUNT(text)));
+    CHECK(!wcscmp(text, id == 13 ? L"Ignore" : L"Delete"));
+    CHECK(GetWindowLongW(GetDlgItem(h, id), GWL_STYLE) & WS_VISIBLE);
+    SetDlgItemTextW(h, 10, L"not-a-recovery-match");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 13)) && !IsWindowEnabled(GetDlgItem(h, 14)));
+    SetDlgItemTextW(h, 10, L"");
+    CHECK(IsWindowEnabled(GetDlgItem(h, id)) && SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 1);
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)GetDlgItem(h, id));
+    return 1;
+}
+static int ignore_recovery(HWND h) {
+    return recovery_button(h, 13);
+}
+static int delete_recovery(HWND h) {
+    return recovery_button(h, 14);
+}
+static void legacy_recovery_commands(const wchar_t *dir) {
+    wchar_t old[1024], archives[1024], autos[1024], file[1024];
+    swprintf(old, COUNT(old), L"%ls\\Open 3D House Designer", dir);
+    swprintf(archives, COUNT(archives), L"%ls\\Archives", old);
+    swprintf(autos, COUNT(autos), L"%ls\\AutoSave", archives);
+    swprintf(file, COUNT(file), L"%ls\\doc-test_auto_save.house", autos);
+    CHECK(CreateDirectoryW(old, NULL) && CreateDirectoryW(archives, NULL) && CreateDirectoryW(autos, NULL));
+    CHECK(save_bytes(file, app.doc.history[0].json));
+    recovery_init(dir, dir);
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, ignore_recovery});
+    CHECK(!recovery_dialog(true) && !step_count && GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES);
+    Json *saved = read_plan(app.preferences_path);
+    CHECK(saved && count(get(saved, "ignoredRecoveries")) == 1);
+    drop(saved);
+    preferences_init(dir);
+    CHECK(!recovery_dialog(true));
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, cancel_recovery});
+    command(RECOVER);
+    CHECK(!step_count && save_bytes(file, "{\"version\":2,\"walls\":[]}"));
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, cancel_recovery});
+    CHECK(!recovery_dialog(true) && !step_count);
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, delete_recovery});
+    expect_prompt(L"Recover Auto Save", L"doc-test_auto_save.house", IDNO);
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, cancel_recovery});
+    CHECK(!recovery_dialog(true) && !step_count && GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES);
+    expect_step((DialogStep){206, L"Recover Auto Save", NULL, delete_recovery});
+    expect_prompt(L"Recover Auto Save", L"Permanently delete", IDYES);
+    CHECK(!recovery_dialog(true) && !step_count && GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES);
+    recovery_init(dir, NULL);
+    CHECK(RemoveDirectoryW(autos) && RemoveDirectoryW(archives) && RemoveDirectoryW(old));
+}
 static void recovery_commands(const wchar_t *dir) {
     wchar_t before[1024], after[1024], scratch[1024], automatic[1024];
     swprintf(before, COUNT(before), L"%ls\\Before.house", dir);
@@ -452,7 +501,7 @@ static void recovery_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     expected_dialog = 206;
     dialog_test = select_recovery;
-    expect_prompt(L"Recover Auto Save", L"unsaved", IDCANCEL);
+    expect_prompt(L"Recover Auto Save", L"unsaved", IDNO);
     desktop_start(before);
     CHECK(!dirty(&app.doc) && is(plan(), "trial", "original") &&
           GetFileAttributesW(scratch) != INVALID_FILE_ATTRIBUTES);
@@ -477,8 +526,7 @@ static void recovery_commands(const wchar_t *dir) {
     recovery_close(false);
     command(UNDO);
     CHECK(!dirty(&app.doc));
-    dialog_test = select_recovery;
-    expect_prompt(L"Recover Auto Save", L"unsaved", IDNO);
+    dialog_test = delete_recovery;
     expect_prompt(L"Recover Auto Save", L"Permanently", IDYES);
     command(RECOVER);
     CHECK(is(plan(), "trial", "changed") && GetFileAttributesW(scratch) == INVALID_FILE_ATTRIBUTES);
@@ -17476,6 +17524,7 @@ int main(int argc, char **argv) {
     RUN_TEST(number_style_commands());
     RUN_TEST(save_commands(dir));
     RUN_TEST(recovery_commands(dir));
+    RUN_TEST(legacy_recovery_commands(dir));
     RUN_TEST(layout_commands(dir));
     RUN_TEST(layout_view_commands());
     RUN_TEST(sheet_setup_commands());

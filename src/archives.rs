@@ -4,7 +4,7 @@
 //! or leave through the native ABI, Win32 or the CRT-owned JSON tree.
 use crate::files::{path_leaf, put_wide, wide_units};
 use crate::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -1265,8 +1265,58 @@ struct Recovery {
     hint: CString,
     bytes: u32,
     time: u64,
+    modified: u64,
     owned: bool,
     live: bool,
+}
+
+impl Recovery {
+    // A replacement at the same path should be offered again. Store only a
+    // compact identifier in preferences, never the plan or its full path.
+    fn ignore_id(&self) -> u64 {
+        let path = fnv64(14695981039346656037, self.file.as_bytes().iter().copied());
+        fnv64(path, [self.modified, u64::from(self.bytes)])
+    }
+
+    fn unchanged(&self) -> bool {
+        recovery_entry(self.path.clone(), self.owned, false)
+            .is_some_and(|now| now.modified == self.modified && now.bytes == self.bytes)
+    }
+}
+
+const IGNORED: &CStr = c"ignoredRecoveries";
+
+fn ignored_recoveries(prefs: PlanRef<'_>, found: &[Recovery]) -> BTreeSet<u64> {
+    let mut ids: BTreeSet<_> = prefs
+        .field(IGNORED)
+        .children()
+        .take(LIST_LIMIT)
+        .filter_map(|row| u64::from_str_radix(row.as_text().to_str().ok()?, 16).ok())
+        .collect();
+    if !ids.is_empty() {
+        let current: BTreeSet<_> = found.iter().map(Recovery::ignore_id).collect();
+        ids.retain(|id| current.contains(id));
+    }
+    ids
+}
+
+// Prune stale entries on every change. At most LIST_LIMIT 16-digit IDs
+// survive, even when users rotate through many different drawings.
+fn save_ignored(mut prefs: PlanEdit<'_>, ids: &BTreeSet<u64>) -> bool {
+    let mut list = json::Owned::empty_array();
+    for id in ids {
+        let text = CString::new(format!("{id:016x}")).unwrap();
+        list.edit().append_owned(json::Owned::text(&text));
+    }
+    let Some(mut draft) = prefs.view().duplicate() else {
+        return false;
+    };
+    draft.edit().copy_value(IGNORED, list.view());
+    if !persist_preferences(draft.view()) {
+        return false;
+    }
+    prefs.replace(IGNORED, list);
+    true
 }
 
 fn local_date(mut time: _FILETIME) -> Option<_SYSTEMTIME> {
@@ -1312,6 +1362,8 @@ fn recovery_entry(path: Wide, owned: bool, live: bool) -> Option<Recovery> {
         hint: CString::new(hint).ok()?,
         bytes,
         time: milliseconds(info.ftLastWriteTime),
+        modified: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | u64::from(info.ftLastWriteTime.dwLowDateTime),
         owned,
         live,
         path,
@@ -1553,7 +1605,7 @@ pub unsafe extern "C" fn recovery_update(now: u64, blur: bool) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
+pub unsafe extern "C" fn recovery_dialog(startup: bool) -> bool {
     let Some(action) = FileAction::begin() else {
         return false;
     };
@@ -1561,11 +1613,15 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
         return false;
     };
     const YES: i32 = 6;
-    const NO: i32 = 7;
+    let mut initial = true;
     loop {
-        let found = closed_recoveries();
+        let mut found = closed_recoveries();
+        let mut ignored = ignored_recoveries(PlanRef::from_raw(app().prefs.get()), &found);
+        if startup {
+            found.retain(|copy| !ignored.contains(&copy.ignore_id()));
+        }
         if found.is_empty() {
-            if !startup {
+            if !startup && initial {
                 notice(wide_ptr!(
                     "There are no recovery copies from closed sessions."
                 ));
@@ -1573,13 +1629,14 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             return false;
         }
         let rows = recovery_rows(&found);
-        let n = ChoicePrompt::read(
+        initial = false;
+        let (n, button) = ChoicePrompt::read(
             wide_str!("Recover Auto Save"),
             PlanRef::from_raw(rows.0),
             0,
             wide_str!("Review"),
         )
-        .show(null_mut());
+        .show_actions(null_mut(), Some([wide_str!("Ignore"), wide_str!("Delete")]));
         std::mem::drop(rows);
         if !unsafe { before.current() } {
             return false;
@@ -1588,55 +1645,78 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             return false;
         };
         let guard = if copy.owned { claim(&copy.path) } else { None };
-        if guard.is_some() != copy.owned || !plain_file(&copy.path) {
+        if guard.is_some() != copy.owned || !copy.unchanged() {
             std::mem::drop(guard);
             notice(wide_ptr!(
-                "This recovery copy is in use or no longer available."
+                "This recovery copy has changed, is in use or is no longer available."
             ));
             return false;
         }
-        let answer = if copy.owned {
-            native_prompt(
-                app().main.get(),
-                wide_ptr!("Open this copy as an unsaved plan?\n\nYes opens it. No discards the recovery copy. Cancel keeps it for later."),
-                wide_ptr!("Recover Auto Save"),
-                32 | 3,
-            )
-        } else {
-            YES
-        };
-        if !unsafe { before.current() } {
-            return false;
-        }
-        if answer == YES {
-            // Hold the recovery file claim while the current plan's save
-            // prompt runs. Transfer it only after installing the copy.
-            let drawing = read_json_file(copy.path.units());
-            let restored = unsafe { action.install(drawing, &DrawingPath::default(), true) };
-            if restored && copy.owned {
-                *lock(&LIVE) = guard;
-                set_recovery_path(copy.path.units());
-                if let Some(revision) = app().current_revision() {
-                    app().recovery_revision.set(revision);
+        match button {
+            ChoiceButton::Left => {
+                if ignored.insert(copy.ignore_id())
+                    && !save_ignored(PlanEdit::from_raw(app().prefs.get()), &ignored)
+                {
+                    notice(wide_ptr!("HomeCraft could not save your choice. The recovery copy is still available."));
+                    return false;
                 }
+                if startup {
+                    continue;
+                }
+                return false;
             }
-            return restored;
+            ChoiceButton::Right => {
+                let mut message: Vec<_> = format!(
+                    "Permanently delete this recovery copy?\n\n{}\0",
+                    copy.file.to_string_lossy()
+                )
+                .encode_utf16()
+                .collect();
+                let answer = native_prompt(
+                    app().main.get(),
+                    message.as_mut_ptr(),
+                    wide_ptr!("Recover Auto Save"),
+                    48 | 4 | 256,
+                );
+                if !before.current() {
+                    return false;
+                }
+                if answer == YES {
+                    if !copy.unchanged() {
+                        notice(wide_ptr!("The recovery copy changed or is no longer available. Nothing was deleted."));
+                    } else if !delete_file(&copy.path) {
+                        notice(wide_ptr!("Windows could not remove the recovery copy."));
+                    }
+                }
+                continue;
+            }
+            ChoiceButton::Primary => {}
         }
-        if answer != NO {
+        if copy.owned
+            && native_prompt(
+                app().main.get(),
+                wide_ptr!("Open this copy as an unsaved plan?"),
+                wide_ptr!("Recover Auto Save"),
+                32 | 4,
+            ) != YES
+        {
             return false;
         }
-        if native_prompt(
-            app().main.get(),
-            wide_ptr!("Permanently discard this recovery copy?"),
-            wide_ptr!("Recover Auto Save"),
-            (48 | 4) | 256,
-        ) == YES
-            && unsafe { before.current() }
-            && !delete_file(&copy.path)
-        {
-            notice(wide_ptr!("Windows could not remove the recovery copy."));
+        if !before.current() || !copy.unchanged() {
+            return false;
         }
-        startup = true;
+        // Hold the recovery file claim while the current plan's save
+        // prompt runs. Transfer it only after installing the copy.
+        let drawing = read_json_file(copy.path.units());
+        let restored = unsafe { action.install(drawing, &DrawingPath::default(), true) };
+        if restored && copy.owned {
+            *lock(&LIVE) = guard;
+            set_recovery_path(copy.path.units());
+            if let Some(revision) = app().current_revision() {
+                app().recovery_revision.set(revision);
+            }
+        }
+        return restored;
     }
 }
 

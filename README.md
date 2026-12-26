@@ -179,9 +179,13 @@ A classic preset is also available in Preferences.
 ## Limits and operational caps
 
 - **Plans and history**: Plan files are capped at 32 MiB and 1,000,000 JSON
-  values. Undo and redo share up to 50 edits (~64 MiB of snapshots). Autosave
-  replaces a single recovery file every minute while unsaved changes exist at
-  `%LOCALAPPDATA%\OpenArchitect-recovery.house` (**File > Recover Autosave**).
+  values. Undo and redo share up to 50 edits (~64 MiB of snapshots).
+- **Recovery copies**: Choose **Ignore** to stop seeing a copy at startup.
+  You can still open it from **File > Recover Auto Save**. New or changed
+  copies appear at startup. **Cancel** dismisses the prompt for now.
+  **Delete** asks for confirmation before removing the selected copy.
+  HomeCraft keeps up to 30 autosaves (256 MiB total) in
+  `%LOCALAPPDATA%\OpenArchitect-Archives\AutoSave`, protecting active sessions.
 - **Importers**:
   - `.plan` import is partial (focused on straight walls, layers,
     openings, floors, rooms, cabinets, fixtures, devices, roofs and common
