@@ -230,6 +230,7 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
 pub fn build(out: &Path) {
     for input in [
         "resources.rc",
+        "HomeCraft.ico",
         "library.json",
         "stock.json",
         "models.bin",

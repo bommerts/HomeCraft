@@ -175,7 +175,7 @@ thread_local! {
     static RESET_OPTIONS: std::cell::Cell<[bool;5]> = const { std::cell::Cell::new([false;5]) };
 }
 
-pub(crate) fn preferences_active() -> bool {
+pub fn preferences_active() -> bool {
     IN_PREFERENCES.get() || template_preferences_active()
 }
 
@@ -215,6 +215,7 @@ pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
     let mut templates = ProfileFile::Templates.load();
     normalize_finishes(catalog.edit());
     normalize_recent(prefs.edit());
+    normalize_update_preferences(prefs.edit());
     templates.edit().require_array(c"items");
     // SAFETY: the editor acquires each complete replacement exactly once.
     // No reference into the previous profile is used during migration.
@@ -223,6 +224,14 @@ pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
         drop(app().prefs.replace(prefs.into_raw()));
         drop(app().templates.replace(templates.into_raw()));
         migrate_templates();
+    }
+}
+
+fn normalize_update_preferences(mut prefs: PlanEdit<'_>) {
+    // Before 0.1.2 one setting controlled both startup and daily checks.
+    if !prefs.view().has(c"checkUpdatesOnStartup") {
+        let enabled = prefs.view().option(c"checkForUpdates", true);
+        prefs.set_flag(c"checkUpdatesOnStartup", enabled);
     }
 }
 
@@ -1088,10 +1097,26 @@ fn preference_fields(choices: &[InspectorChoices; 2], metric: bool) -> Inspector
         .add(
             wide_str!("General"),
             c"checkForUpdates",
-            wide_str!("Automatically check for updates"),
+            wide_str!("Check for updates daily"),
             CHECK_BOX,
         )
         .initial(1.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"checkUpdatesOnStartup",
+            wide_str!("Check for updates on startup"),
+            CHECK_BOX,
+        )
+        .initial(1.);
+    fields
+        .add(
+            wide_str!("General"),
+            c"_checkUpdates",
+            wide_str!("HomeCraft updates"),
+            ACTION_FIELD,
+        )
+        .options(c"Check for Updates");
     fields
         .add(
             wide_str!("File Management"),
@@ -1517,6 +1542,11 @@ unsafe extern "C" fn preview_preferences(h: *mut c_void, changes: *mut Json, dat
         return;
     }
     let _busy = TemporaryCell::new(&state.updating, true);
+    if ui.edit(|edits| edits.view().flag(c"_checkUpdates")) == Some(true) {
+        // SAFETY: WM_COMMAND carries only the menu ID. No edits are borrowed.
+        unsafe { SendMessageW(app().main.get(), 273, CHECK_UPDATES as u64, 0) };
+        return;
+    }
     if !unsafe { edit_template_choices(h, &ui, &state.templates) } {
         return;
     }
@@ -4267,6 +4297,19 @@ mod preference_tests {
 
     fn data(bytes: &[u8]) -> json::Owned {
         json::Owned::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn startup_checks_default_on_and_respect_existing_choices() {
+        let mut prefs = json::Owned::empty_object();
+        normalize_update_preferences(prefs.edit());
+        assert!(prefs.view().flag(c"checkUpdatesOnStartup"));
+        let mut prefs = data(br#"{"checkForUpdates":false}"#);
+        normalize_update_preferences(prefs.edit());
+        assert!(!prefs.view().option(c"checkUpdatesOnStartup", true));
+        prefs.edit().set_flag(c"checkForUpdates", true);
+        normalize_update_preferences(prefs.edit());
+        assert!(!prefs.view().flag(c"checkUpdatesOnStartup"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 DisableProgramGroupPage=yes
+SetupIconFile=native\HomeCraft.ico
 UninstallDisplayIcon={app}\HomeCraft.exe
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=HomeCraft

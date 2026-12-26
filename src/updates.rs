@@ -46,17 +46,22 @@ fn digest(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn release(bytes: &[u8], current: &str) -> Option<Update> {
+pub enum CheckResult {
+    Current,
+    Available(Update),
+}
+
+// A failed request or malformed release must never report a successful check.
+fn release(bytes: &[u8], current: &str) -> Option<CheckResult> {
     let data = json::Owned::from_bytes(bytes)?;
     let root = data.view();
     let tag = root.text(c"tag_name").to_str().ok()?.strip_prefix('v')?;
     let assets = root.field(c"assets");
-    if root.option(c"draft", true)
-        || root.option(c"prerelease", true)
-        || version(tag)? <= version(current)?
-        || assets.kind() != ARRAY
-    {
+    if root.option(c"draft", true) || root.option(c"prerelease", true) || assets.kind() != ARRAY {
         return None;
+    }
+    if version(tag)? <= version(current)? {
+        return Some(CheckResult::Current);
     }
     let name = format!("HomeCraft-{tag}-win-x64-Setup.exe");
     let asset = assets
@@ -69,11 +74,11 @@ fn release(bytes: &[u8], current: &str) -> Option<Update> {
     {
         return None;
     }
-    Some(Update {
+    Some(CheckResult::Available(Update {
         version: tag.to_owned(),
         size: size as u64,
         digest: digest(asset.text(c"digest").to_str().ok()?)?,
-    })
+    }))
 }
 
 fn cache_path() -> Option<PathBuf> {
@@ -90,7 +95,7 @@ pub fn clear_installer() {
     }
 }
 
-pub fn check() -> Option<Update> {
+pub fn check() -> Option<CheckResult> {
     let mut data = Vec::new();
     get("api.github.com", LATEST, 512 * 1024, |chunk| {
         data.extend_from_slice(chunk);
@@ -100,8 +105,13 @@ pub fn check() -> Option<Update> {
 }
 
 impl Update {
-    pub fn offer(&self) -> Vec<u16> {
-        format!("HomeCraft {} is available. You have {CURRENT}.\n\nDownload and install the update? HomeCraft will ask you to save any changes before it closes. Setup installs HomeCraft for your Windows account and leaves portable copies unchanged.\0", self.version)
+    pub fn offer(&self, in_preferences: bool) -> Vec<u16> {
+        let wait = if in_preferences {
+            "Close Preferences when you are ready to continue. "
+        } else {
+            ""
+        };
+        format!("HomeCraft {} is available. You have {CURRENT}.\n\nDownload and install the update? {wait}HomeCraft will ask you to save any changes before it closes. Setup installs HomeCraft for your Windows account and leaves portable copies unchanged.\0", self.version)
             .encode_utf16().collect()
     }
 
@@ -365,12 +375,19 @@ mod tests {
     #[test]
     fn only_newer_stable_versions_with_a_matching_installer() {
         let data = example();
-        let update = release(data.as_bytes(), "1.9.8").unwrap();
+        let Some(CheckResult::Available(update)) = release(data.as_bytes(), "1.9.8") else {
+            panic!("expected a newer release");
+        };
         assert_eq!(update.version, "1.10.0");
         assert_eq!(update.digest, [0xab; 32]);
         assert_eq!(update.size, 512);
-        assert!(release(data.as_bytes(), "1.10.0").is_none());
-        assert!(release(data.as_bytes(), "2.0.0").is_none());
+        for installed in ["1.10.0", "2.0.0"] {
+            assert!(matches!(
+                release(data.as_bytes(), installed),
+                Some(CheckResult::Current)
+            ));
+        }
+        assert!(release(b"{}", "1.10.0").is_none());
         for invalid in [
             data.replace("draft\":false", "draft\":true"),
             data.replace("prerelease\":false", "prerelease\":true"),

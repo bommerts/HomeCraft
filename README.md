@@ -1,4 +1,4 @@
-# HomeCraft
+# <img src="native/HomeCraft.png" width="48" alt=""> HomeCraft
 
 **Open and import `.plan` files.** Choose **File > Open**
 or drop a plan onto the window. Review the import summary, then save a
@@ -23,9 +23,12 @@ Pack for MP4 video export.
 
 ## Updates
 
-HomeCraft checks GitHub for a newer stable release at startup and once a day
-while open. To turn checks off, clear **Automatically check for updates** in
-**Edit > Preferences > General**. Turning checks back on starts a new check.
+Choose **Help > Check for Updates** or use **Check for Updates** in
+**Edit > Preferences > General**. Both work even when automatic checks are off.
+
+In **General**, **Check for updates on startup** and **Check for updates daily**
+are independent. Both are on by default. If you previously turned off automatic
+checks, both stay off. Daily checks run every 24 hours while HomeCraft is open.
 
 Choose **Yes** to download the Windows installer. HomeCraft checks its size
 and SHA-256 checksum, then asks about unsaved changes before starting Setup.

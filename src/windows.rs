@@ -1571,6 +1571,10 @@ fn run_command(command: i32) {
         return;
     };
     let main = ed.main();
+    if command == CHECK_UPDATES {
+        manual_update(ed);
+        return;
+    }
     let live = || input_ready() && ed.main() == main;
     // SAFETY: the desktop is running on its own thread. Like every editor
     // command below, this may pump messages, and nothing borrowed from the
@@ -1604,7 +1608,6 @@ fn run_command(command: i32) {
             return;
         }
     }
-    let updates_were_off = command == PREFERENCES && !ed.pref_option(c"checkForUpdates", true);
     let editors: [unsafe extern "C" fn(i32) -> bool; 3] =
         [settings_action, selection_command, extra_command];
     for handler in editors {
@@ -1614,8 +1617,16 @@ fn run_command(command: i32) {
             return;
         }
         if handled {
-            if updates_were_off && ed.pref_option(c"checkForUpdates", true) {
-                schedule_update(main, 3000);
+            if command == PREFERENCES {
+                let state = UPDATE_STATE.take();
+                match state {
+                    UpdateState::Idle => schedule_daily_update(ed),
+                    UpdateState::Waiting(source) if !source.enabled(ed) => {
+                        stop_timer(main, TIMER_UPDATES);
+                        schedule_daily_update(ed);
+                    }
+                    _ => UPDATE_STATE.set(state),
+                }
             }
             if changes_tool_options(command) {
                 // SAFETY: as for finish_cost_edit.
@@ -1938,7 +1949,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.1.1\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.1.2\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the
@@ -3350,6 +3361,21 @@ unsafe extern "C" fn main_proc(h: Hwnd, msg: u32, wp: u64, lp: i64) -> i64 {
     // and `delivery` is dropped before this call returns.
     let message = unsafe { MainMessage::decode(&delivery, msg, wp, lp) };
     if editor_busy() {
+        // Preferences holds the editor guard for the entire dialog. Only the
+        // updater may respond here, without editing or closing the drawing.
+        if preferences_active() && DESKTOP_PHASE.get() == Phase::Running {
+            match message {
+                MainMessage::Command(CHECK_UPDATES) => {
+                    manual_update(ed);
+                    return 0;
+                }
+                MainMessage::Timer(TIMER_UPDATES) => {
+                    update_timer(ed, h);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
         if let MainMessage::FilesDropped(files) = message {
             // SAFETY: this WM_DROPFILES owns its drop handle, and nothing
             // else will release it.
@@ -3573,37 +3599,73 @@ fn timer_owner(id: u64) -> Option<TimerOwner> {
     })
 }
 
-// Workers never hold editor state or window handles. Poll only while a request
-// is active and stop the timer before opening a dialog, which pumps messages.
-enum UpdateResult {
-    Checked(Option<updates::Update>),
-    Downloaded(Option<updates::Installer>),
+// Only the UI thread remembers which window requested a result. Workers own
+// their data and never touch a window or the editor.
+#[derive(Clone, Copy)]
+enum CheckSource {
+    Startup,
+    Daily,
+    Manual(Hwnd),
+}
+
+impl CheckSource {
+    fn enabled(self, ed: Editor) -> bool {
+        match self {
+            Self::Startup => ed.pref_option(c"checkUpdatesOnStartup", true),
+            Self::Daily => ed.pref_option(c"checkForUpdates", true),
+            Self::Manual(_) => true,
+        }
+    }
+}
+
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Waiting(CheckSource),
+    Checking(
+        CheckSource,
+        std::thread::JoinHandle<Option<updates::CheckResult>>,
+    ),
+    Downloading(std::thread::JoinHandle<Option<updates::Installer>>),
 }
 
 thread_local! {
-    static UPDATE_JOB: Cell<Option<std::thread::JoinHandle<UpdateResult>>> = const { Cell::new(None) };
+    static UPDATE_STATE: Cell<UpdateState> = const { Cell::new(UpdateState::Idle) };
 }
 
-const UPDATE_DAY: u32 = 24 * 60 * 60 * 1000;
-
-fn schedule_update(window: Hwnd, delay: u32) {
-    if input_ready() {
+fn schedule_update(window: Hwnd, state: UpdateState, delay: u32) {
+    if DESKTOP_PHASE.get() == Phase::Running {
+        UPDATE_STATE.set(state);
         // SAFETY: the main window owns the timer. No pointers or callbacks.
         unsafe { SetTimer(window, TIMER_UPDATES, delay, None) };
     }
 }
 
-fn start_update_job(window: Hwnd, job: impl FnOnce() -> UpdateResult + Send + 'static) {
+fn schedule_daily_update(ed: Editor) {
+    // Preferences may still be previewing unsaved choices. Its command
+    // handler schedules the next check once OK or Cancel has taken effect.
+    if input_ready() && CheckSource::Daily.enabled(ed) {
+        schedule_update(
+            ed.main(),
+            UpdateState::Waiting(CheckSource::Daily),
+            86_400_000,
+        );
+    }
+}
+
+fn start_update_job<T: Send + 'static>(
+    ed: Editor,
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+    state: impl FnOnce(std::thread::JoinHandle<Option<T>>) -> UpdateState,
+) {
     match std::thread::Builder::new()
         .name("HomeCraft update".into())
-        .spawn(job)
+        .spawn(work)
     {
-        Ok(worker) => {
-            UPDATE_JOB.set(Some(worker));
-            schedule_update(window, 500);
-        }
+        Ok(worker) => schedule_update(ed.main(), state(worker), 250),
         Err(_) => {
-            schedule_update(window, UPDATE_DAY);
+            schedule_daily_update(ed);
             show_status();
             show_notice(wide_str!(
                 "Windows could not start the HomeCraft update check or download."
@@ -3612,63 +3674,104 @@ fn start_update_job(window: Hwnd, job: impl FnOnce() -> UpdateResult + Send + 's
     }
 }
 
+fn manual_update(ed: Editor) {
+    // SAFETY: used only for comparison while polling, never dereferenced.
+    let source = CheckSource::Manual(unsafe { GetActiveWindow() });
+    match UPDATE_STATE.take() {
+        job @ UpdateState::Downloading(_) => {
+            UPDATE_STATE.set(job);
+            show_notice(wide_str!("A HomeCraft update is already downloading."));
+            return;
+        }
+        // Reuse a startup or daily check that is already in flight.
+        UpdateState::Checking(_, worker) => UPDATE_STATE.set(UpdateState::Checking(source, worker)),
+        _ => schedule_update(ed.main(), UpdateState::Waiting(source), 50),
+    }
+    status_text(ed, wide_str!("Checking for HomeCraft updates..."));
+}
+
 fn update_timer(ed: Editor, window: Hwnd) {
-    if !input_ready() || !captured_window().is_null() {
+    if DESKTOP_PHASE.get() != Phase::Running || !captured_window().is_null() {
         return;
     }
-    // SAFETY: wait for the main window rather than interrupting a modal edit.
-    if unsafe {
-        IsWindowEnabled(window) == 0 || GetActiveWindow() != window || IsIconic(window) != 0
-    } {
+    // SAFETY: these queries refer to this thread's active window.
+    let active = unsafe { GetActiveWindow() };
+    let state = UPDATE_STATE.take();
+    // Only a manual check may show its result inside Preferences. Always wait
+    // for the main window before running the normal save and close sequence.
+    let requested_here = matches!(&state,
+        UpdateState::Waiting(CheckSource::Manual(owner))
+        | UpdateState::Checking(CheckSource::Manual(owner), _) if *owner == active
+    );
+    if editor_busy() && (!requested_here || active == window) {
+        UPDATE_STATE.set(state);
+        return;
+    }
+    if active.is_null()
+        || (active != window && !requested_here)
+        || unsafe { IsWindowEnabled(active) == 0 || IsIconic(active) != 0 }
+    {
+        // Retry a due daily check soon after the user returns.
+        schedule_update(window, state, 1000);
+        return;
+    }
+    let ready = match &state {
+        UpdateState::Checking(_, worker) => worker.is_finished(),
+        UpdateState::Downloading(worker) => worker.is_finished(),
+        _ => true,
+    };
+    if !ready {
+        UPDATE_STATE.set(state);
         return;
     }
     stop_timer(window, TIMER_UPDATES);
-    let enabled = ed.pref_option(c"checkForUpdates", true);
-    let Some(job) = UPDATE_JOB.take() else {
-        if enabled {
-            start_update_job(window, || UpdateResult::Checked(updates::check()));
+    match state {
+        UpdateState::Idle => return,
+        UpdateState::Waiting(source) if source.enabled(ed) => {
+            start_update_job(ed, updates::check, |worker| {
+                UpdateState::Checking(source, worker)
+            });
+            return;
         }
-        return;
-    };
-    if !job.is_finished() {
-        UPDATE_JOB.set(Some(job));
-        schedule_update(window, 500);
-        return;
-    }
-    let result = job.join().ok();
-    match result {
-        Some(UpdateResult::Checked(Some(update))) if enabled => {
-            let mut prompt = update.offer();
-            // SAFETY: both strings outlive the modal Yes/No prompt. Default to No.
-            let yes = unsafe {
-                native_prompt(
-                    window,
-                    prompt.as_mut_ptr(),
-                    wide_ptr!("HomeCraft Update"),
-                    4 | 64 | 256,
-                )
-            } == 6;
-            if yes && input_ready() && ed.pref_option(c"checkForUpdates", true) {
-                status_text(ed, wide_str!("Downloading the HomeCraft update..."));
-                start_update_job(window, move || UpdateResult::Downloaded(update.download()));
+        UpdateState::Checking(source, worker) if source.enabled(ed) => {
+            let manual = matches!(source, CheckSource::Manual(_));
+            if manual {
+                show_status();
+            }
+            match worker.join().ok().flatten() {
+                Some(updates::CheckResult::Available(update)) => {
+                    let mut prompt = update.offer(active != window);
+                    // SAFETY: the strings outlive the modal Yes/No prompt. Default to No.
+                    let yes = unsafe {
+                        native_prompt(window, prompt.as_mut_ptr(), wide_ptr!("HomeCraft Update"), 4 | 64 | 256)
+                    } == 6;
+                    if yes && DESKTOP_PHASE.get() == Phase::Running {
+                        status_text(ed, wide_str!("Downloading the HomeCraft update..."));
+                        start_update_job(ed, move || update.download(), UpdateState::Downloading);
+                        return;
+                    }
+                }
+                Some(updates::CheckResult::Current) if manual => {
+                    show_notice(wide_str!("HomeCraft is up to date."));
+                }
+                None if manual => show_notice(wide_str!(
+                    "HomeCraft could not check for updates. Check your internet connection and try again."
+                )),
+                _ => {}
+            }
+        }
+        UpdateState::Downloading(worker) => {
+            show_status();
+            if let Some(setup) = worker.join().ok().flatten() {
+                schedule_daily_update(ed);
+                close_desktop(ed, window, Some(setup));
                 return;
             }
-        }
-        Some(UpdateResult::Downloaded(setup)) => {
-            show_status();
-            if input_ready() && enabled {
-                if let Some(setup) = setup {
-                    schedule_update(window, UPDATE_DAY);
-                    close_desktop(ed, window, Some(setup));
-                    return;
-                } else {
-                    show_notice(wide_str!("HomeCraft could not download or verify the update. No changes were made. Try again by reopening HomeCraft."));
-                }
-            }
+            show_notice(wide_str!("HomeCraft could not download or verify the update. No changes were made. Use Check for Updates to try again."));
         }
         _ => {}
     }
-    schedule_update(window, UPDATE_DAY);
+    schedule_daily_update(ed);
 }
 
 /// Run the owner of a main window timer.
@@ -3901,11 +4004,10 @@ fn init_desktop(
     class_info.lpszClassName = text_ptr(class);
     class_info.lpfnWndProc = Some(main_proc);
     class_info.style = 0;
-    // SAFETY: a system color index and a stock icon number, with no
-    // module. COLOR_BTNFACE and IDI_APPLICATION.
+    // SAFETY: COLOR_BTNFACE and the shared HomeCraft icon from this module.
     unsafe {
         class_info.hbrBackground = GetSysColorBrush(15);
-        class_info.hIcon = LoadIconW(null_mut(), 32512usize as *mut u16);
+        class_info.hIcon = LoadIconW(instance, 104usize as *mut u16);
     }
     // SAFETY: as for the canvas class. The name is null or an owned
     // terminated copy that Windows copies during the call.
@@ -3956,8 +4058,10 @@ fn start_desktop(path: &DrawingPath) {
     unsafe { recovery_dialog(true) };
     if input_ready() {
         updates::clear_installer();
-        if ed.pref_option(c"checkForUpdates", true) {
-            schedule_update(ed.main(), 3000);
+        if CheckSource::Startup.enabled(ed) {
+            schedule_update(ed.main(), UpdateState::Waiting(CheckSource::Startup), 3000);
+        } else {
+            schedule_daily_update(ed);
         }
     }
 }

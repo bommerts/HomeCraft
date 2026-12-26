@@ -1,6 +1,8 @@
-**Open and import `.plan` files** in HomeCraft for Windows. Review the import summary and save your work as a new `.house` file. The original plan stays unchanged.
+HomeCraft has a new house logo and matching Windows app and installer icons.
 
-Import support is partial and has been tested with synthetic drawings. Check the imported walls, rooms, openings and other details before using the design.
+Choose **Help > Check for Updates** or **Edit > Preferences > General > Check for Updates** to check anytime, even with automatic checks off.
+
+In **General**, you can choose whether to check at startup, once a day while HomeCraft is open, or both. Both options start enabled unless you previously turned automatic checks off. HomeCraft asks before downloading an update.
 
 ## Downloads
 

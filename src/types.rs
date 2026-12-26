@@ -130,6 +130,7 @@ pub const ORBIT_FILE: i32 = 227;
 pub const PATH_FROM_CAD: i32 = 228;
 pub const SUN_SPEC: i32 = 229;
 pub const SUN_ANGLE: i32 = 230;
+pub const CHECK_UPDATES: i32 = 231;
 pub const STAIR_KIND: i32 = 400;
 pub const TREE: i32 = 500;
 pub const SEARCH: i32 = 501;

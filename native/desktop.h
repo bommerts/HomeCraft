@@ -141,6 +141,7 @@ enum Command {
     PATH_FROM_CAD,
     SUN_SPEC,
     SUN_ANGLE,
+    CHECK_UPDATES,
     STAIR_KIND = 400,
     TREE = 500,
     SEARCH,

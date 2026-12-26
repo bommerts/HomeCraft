@@ -2404,6 +2404,10 @@ static void palette_commands(void) {
 }
 static int turn_off_undo(HWND h) {
     inspector_page(h, L"General");
+    wchar_t label[64];
+    CHECK(GetDlgItemTextW(h, 306, label, COUNT(label)) && !wcscmp(label, L"Check for Updates"));
+    CHECK(IsDlgButtonChecked(h, 305) == BST_CHECKED);
+    CHECK(CheckDlgButton(h, 305, BST_UNCHECKED));
     CHECK(IsDlgButtonChecked(h, 304) == BST_CHECKED);
     CHECK(CheckDlgButton(h, 304, BST_UNCHECKED));
     CHECK(IsDlgButtonChecked(h, 301) == BST_CHECKED);
@@ -2412,6 +2416,13 @@ static int turn_off_undo(HWND h) {
 }
 static int turn_on_undo(HWND h) {
     inspector_page(h, L"General");
+    CHECK(IsDlgButtonChecked(h, 305) == BST_UNCHECKED);
+    CHECK(IsWindowEnabled(GetDlgItem(h, 306)));
+    wchar_t status_text[128];
+    SetWindowTextW(app.status, L"");
+    SendDlgItemMessageW(h, 306, BM_CLICK, 0, 0);
+    CHECK(GetWindowTextW(app.status, status_text, COUNT(status_text)) &&
+          wcsstr(status_text, L"Checking for HomeCraft updates"));
     CHECK(IsDlgButtonChecked(h, 304) == BST_UNCHECKED);
     CHECK(CheckDlgButton(h, 304, BST_CHECKED));
     CHECK(IsDlgButtonChecked(h, 301) == BST_UNCHECKED);
@@ -2516,7 +2527,14 @@ static void history_commands(void) {
     CHECK(units(plan()) == MM && strstr(app.doc.history[0].json, "\"mm\""));
     Json *saved = read_plan(app.preferences_path);
     CHECK(saved && !option(saved, "undoEnabled", true) && !option(saved, "checkForUpdates", true));
+    CHECK(!option(saved, "checkUpdatesOnStartup", true));
     drop(saved);
+    CHECK(command_id("help.checkUpdates") == CHECK_UPDATES);
+    CHECK(!(GetMenuState(GetMenu(app.main), CHECK_UPDATES, MF_BYCOMMAND) & (MF_GRAYED | MF_DISABLED)));
+    command(CHECK_UPDATES);
+    wchar_t status_text[128];
+    CHECK(GetWindowTextW(app.status, status_text, COUNT(status_text)) &&
+          wcsstr(status_text, L"Checking for HomeCraft updates"));
     V center = app.center;
     key_event(app.canvas, VK_RIGHT, false, false, false);
     CHECK(fabs(app.center.x - center.x - 300. / 25.4) < 1e-5 && fabs(app.center.y - center.y) < 1e-5);
@@ -2525,6 +2543,8 @@ static void history_commands(void) {
     command(PREFERENCES);
     CHECK(!step_count && app.doc.max_undos == 2 && !app.doc.last && dirty(&app.doc));
     CHECK(flag(app.prefs, "checkForUpdates"));
+    CHECK(!option(app.prefs, "checkUpdatesOnStartup", true));
+    CHECK(!get(app.prefs, "_checkUpdates"));
     CHECK(stamp == json_stamp(0, plan()));
     for (int n = 0; n < 4; n++) {
         setnum(plan(), "step", n);
@@ -17393,6 +17413,22 @@ static void interrupted_catalog_scale(HWND browser) {
     browser_position(P_BROWSER, original, true);
 }
 
+// The simulated monitor can be larger than the build runner's desktop.
+// Let the hidden host accept the entire suggested rectangle at each DPI.
+static LRESULT CALLBACK dpi_test_monitor(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR tag,
+                                         DWORD_PTR data) {
+    (void)tag;
+    (void)data;
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    if (msg == WM_GETMINMAXINFO) {
+        MINMAXINFO *limits = (MINMAXINFO *)lp;
+        if (limits->ptMaxTrackSize.x < 2640)
+            limits->ptMaxTrackSize.x = 2640;
+        if (limits->ptMaxTrackSize.y < 1720)
+            limits->ptMaxTrackSize.y = 1720;
+    }
+    return result;
+}
 static void dpi_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -17418,6 +17454,7 @@ static void dpi_commands(void) {
     interrupted_catalog_scale(browser);
     HMENU menu = GetSubMenu(GetMenu(app.main), 0);
     int densities[] = {144, 192, 120, 96, start};
+    CHECK(SetWindowSubclass(app.main, dpi_test_monitor, 803, 0));
     for (int i = 0; i < COUNT(densities); i++) {
         int dpi = densities[i];
         RECT box = {15, 21, 15 + MulDiv(1320, dpi, 96), 21 + MulDiv(860, dpi, 96)};
@@ -17466,6 +17503,7 @@ static void dpi_commands(void) {
             command(DOCK_RESTORE);
         }
     }
+    CHECK(RemoveWindowSubclass(app.main, dpi_test_monitor, 803));
     command(ZOOM_BACK);
     CHECK(!app.zoom_count && fabs(app.zoom - 1.5) < 1e-7 && dist(app.center, center) < 1e-7);
     CHECK(ui_dpi() == start && !dirty(&app.doc));
@@ -17514,6 +17552,8 @@ int main(int argc, char **argv) {
     HWND host =
         CreateWindowExW(0, L"TestMessages", L"", 0, 0, 0, 1320, 860, HWND_MESSAGE, NULL, instance, NULL);
     CHECK(host && host == app.main && !IsWindowVisible(host));
+    HICON logo = LoadIconW(instance, MAKEINTRESOURCEW(104));
+    CHECK(logo && GetClassLongPtrW(host, GCLP_HICON) == (ULONG_PTR)logo);
     CHECK(app.status && app.canvas && app.gl && app.tab && GetParent(app.canvas) == host);
     CHECK(!IsWindowVisible(app.canvas) && !IsWindowVisible(app.gl));
     CHECK(view_count() == 1 && app.view == PLAN_VIEW && app.tool == SELECT_TOOL);

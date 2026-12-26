@@ -598,6 +598,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"view.levelsAbove", SHOW_ABOVE),
     (c"view.frame3d", FIT_MODEL),
     (c"help.keys", KEY_EDITOR),
+    (c"help.checkUpdates", CHECK_UPDATES),
     (c"help.about", ABOUT),
     (c"openings.flipHinge", HINGE),
     (c"openings.flipSwing", SWING),
