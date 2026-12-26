@@ -1,30 +1,46 @@
 # <img src="native/HomeCraft.png" width="48" alt=""> HomeCraft
 
-**Open and import `.plan` files.** Choose **File > Open**
-or drop a plan onto the window. Review the import summary, then save a
-new `.house` file. HomeCraft leaves the original untouched. Import support
-is [partial](#limits-and-operational-caps).
+Draw a floor plan in 2D, compare it with the 3D model side by side, and
+walk through the house.
 
 [Download HomeCraft for Windows x64](https://github.com/bommerts/HomeCraft/releases/latest).
 Choose the **Setup.exe** installer for a Start menu shortcut, or extract the
 portable ZIP and run **HomeCraft.exe**.
 
-Draw a house in 2D and walk through it in 3D. HomeCraft is a native
-Windows desktop application written in Rust. See the [roadmap](ROADMAP.md)
-and [interface reference](docs/UI-REFERENCE.md).
+[![HomeCraft showing the Two-Story Starter in 3D beside its labeled first-floor plan](docs/screenshots/overview.png)](docs/screenshots/overview.png)
 
-The build produces a single self-contained executable, **HomeCraft.exe**,
-with the plan templates, object library, door and window styles, material
-definitions, 3D models, pricing data and toolbar icons embedded inside. It
-uses standard Windows system libraries (Win32 controls, GDI, Direct2D, OpenGL,
-Windows Imaging Component and Media Foundation) with no Node, Electron or
-third-party runtime dependencies. Windows N editions require the Media Feature
-Pack for MP4 video export.
+**Open and import `.plan` files.** Choose **File > Open Plan**
+or drop a plan onto the window. Review the import summary, then save a
+new `.house` file. HomeCraft leaves the original untouched. Import support
+is [partial](#limits-and-operational-caps).
+
+HomeCraft is a native Windows desktop application written in Rust.
+See the [roadmap](ROADMAP.md) and [interface reference](docs/UI-REFERENCE.md).
+
+## Screenshots
+
+Explore both floors of the **Two-Story Starter**. Select a plan to see its
+room dimensions, door swings, and window labels at full size.
+
+| First floor | Second floor |
+| :---: | :---: |
+| [![First floor with a kitchen and dining area, living room, office, and laundry](docs/screenshots/first-floor.png)](docs/screenshots/first-floor.png) | [![Second floor with three bedrooms, two bathrooms, and a loft beneath the roof plan](docs/screenshots/second-floor.png)](docs/screenshots/second-floor.png) |
+
+To try the side-by-side view, choose **File > Templates > Built-in Plans >
+Two-Story Starter**. Press `Shift+K` to open the 3D overview, then
+`Shift+F6` to tile the views vertically.
 
 ## Updates
 
 Choose **Help > Check for Updates** or use **Check for Updates** in
 **Edit > Preferences > General**. Both work even when automatic checks are off.
+
+<details>
+<summary>Show update settings in Preferences</summary>
+
+[![General preferences with startup and daily checks enabled and a Check for Updates button](docs/screenshots/preferences.png)](docs/screenshots/preferences.png)
+
+</details>
 
 In **General**, **Check for updates on startup** and **Check for updates daily**
 are independent. Both are on by default. If you previously turned off automatic
@@ -39,6 +55,14 @@ HomeCraft keeps at most one installer (128 MiB maximum) and removes it on
 the next startup.
 
 ## Build and test
+
+The build produces a single self-contained executable, **HomeCraft.exe**,
+with the plan templates, object library, door and window styles, material
+definitions, 3D models, pricing data and toolbar icons embedded inside. It
+uses standard Windows system libraries (Win32 controls, GDI, Direct2D, OpenGL,
+Windows Imaging Component and Media Foundation) with no Node, Electron or
+third-party runtime dependencies. Windows N editions require the Media Feature
+Pack for MP4 video export.
 
 On 64-bit Windows, use stable Rust and Cargo for
 `x86_64-pc-windows-msvc`, Visual Studio Build Tools with the MSVC x64 tools
@@ -68,7 +92,7 @@ from the Microsoft C/C++ extension.
 
 ## Using the editor
 
-- **Plans and templates**: Choose **File > New from Template**, open an
+- **Plans and templates**: Choose **File > Templates > New Plan From Template**, open an
   existing `.house` file, or drag and drop `.house`, `.plan`, `.ifc`, `.dxf`
   or `.dwg` files onto the window. Plans save as `.house` (JSON), storing
   lengths in inches. Earlier Electron-edition saved data and preferences can
