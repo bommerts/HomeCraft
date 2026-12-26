@@ -11492,8 +11492,22 @@ impl<'a> PanelResize<'a> {
                     };
                     let width = r.right.saturating_sub(r.left).max(1);
                     let height = r.bottom.saturating_sub(r.top).max(1);
+                    let mut top = r.top;
+                    let row = match id {
+                        B_SCOPE => Some(ui_px(24)),
+                        B_KEY_LIST | B_OPTION => Some(ui_px(25)),
+                        _ => None,
+                    };
+                    if let Some(row_h) = row {
+                        let mut actual = tagRECT::default();
+                        // SAFETY: an active child is queried for its closed combo height.
+                        if unsafe { GetWindowRect(control, &mut actual) } != 0 {
+                            let combo_h = actual.bottom.saturating_sub(actual.top);
+                            top = top.saturating_add((row_h - combo_h) / 2);
+                        }
+                    }
                     // SAFETY: an active child is moved with scalar dimensions.
-                    unsafe { MoveWindow(control, r.left, r.top, width, height, 1) };
+                    unsafe { MoveWindow(control, r.left, top, width, height, 1) };
                     if self.child(id) == Some(control) {
                         unsafe { ShowWindow(control, 8) };
                     }

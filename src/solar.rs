@@ -2223,17 +2223,29 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
         }
         let child = unsafe { GetDlgItem(h, id) };
         if !child.is_null() {
+            let (width, height) = (
+                r.right.saturating_sub(r.left),
+                r.bottom.saturating_sub(r.top),
+            );
+            let mut top = r.top;
+            if id == 10 || id == 13 {
+                let mut row = tagRECT {
+                    bottom: 17,
+                    ..Default::default()
+                };
+                let mut actual = tagRECT::default();
+                // SAFETY: both controls live on the editor thread; only sizes are read.
+                if unsafe { MapDialogRect(h, &mut row) } != 0
+                    && unsafe { GetWindowRect(child, &mut actual) } != 0
+                {
+                    let combo_h = actual.bottom.saturating_sub(actual.top);
+                    top = top.saturating_add((row.bottom - combo_h) / 2);
+                }
+            }
             // SAFETY: a synchronous resize may close the parent, so check
             // the original binding again before using it.
             unsafe {
-                MoveWindow(
-                    child,
-                    r.left,
-                    r.top,
-                    r.right.saturating_sub(r.left),
-                    r.bottom.saturating_sub(r.top),
-                    1,
-                );
+                MoveWindow(child, r.left, top, width, height, 1);
             }
         }
     }

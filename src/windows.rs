@@ -1938,7 +1938,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.1.0\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.1.1\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the

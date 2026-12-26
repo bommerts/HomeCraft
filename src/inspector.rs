@@ -3162,6 +3162,8 @@ struct FieldBounds {
 // their bounds from the current columns so an edit survives a window resize.
 // The dialog supplies the conversion from template units to pixels.
 
+const FIELD_HEIGHT: i32 = 12;
+
 fn field_bounds(
     pixels: impl Fn(tagRECT) -> tagRECT,
     columns: &InspectorColumns,
@@ -3170,19 +3172,31 @@ fn field_bounds(
 ) -> FieldBounds {
     let y = 28 + 21 * slot;
     let width = if kind == HEX_COLOR { 116 } else { 151 };
-    let height = if kind == CHOICE { 160 } else { 16 };
+    let height = if kind == CHOICE { 160 } else { FIELD_HEIGHT };
     let InspectorColumns { left, extra, .. } = *columns;
-    let mut label = pixels(unit_rect(154, y + 2, 121, 16));
+    let mut label = pixels(unit_rect(154, y, 121, FIELD_HEIGHT));
     label.left += left;
     label.right += left + extra / 3;
     let mut input = pixels(unit_rect(278, y, width, height));
     input.left += left + extra / 3;
     input.right += left + extra;
-    let picker = moved(pixels(unit_rect(397, y, 32, 16)), left + extra, 0);
+    let picker = moved(pixels(unit_rect(397, y, 32, FIELD_HEIGHT)), left + extra, 0);
     FieldBounds {
         label,
         input,
         picker,
+    }
+}
+
+/// Center a drop-down list vertically inside a row whose height differs
+/// from the system-chosen closed height of the combo box.
+fn align_choice(control: Window, row: tagRECT, input: tagRECT) {
+    let actual = control.bounds();
+    let actual_h = actual.bottom - actual.top;
+    let row_h = row.bottom - row.top;
+    let shift = (row_h - actual_h) / 2;
+    if actual_h > 0 && shift != 0 {
+        control.place(moved(input, 0, shift));
     }
 }
 
@@ -3221,7 +3235,8 @@ fn field_control(s: &InspectorState, slot: i32, f: &FieldRow) {
     let title = dialog.create(&NewControl {
         class: Class::Label,
         caption: &caption,
-        style: 128,
+        // SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS
+        style: 12 | 512 | 128 | 16384,
         sunken: false,
         at: at.label,
         id: LABEL_ID + slot,
@@ -3245,6 +3260,9 @@ fn field_control(s: &InspectorState, slot: i32, f: &FieldRow) {
     };
     if let Some(input) = input {
         finish(input);
+        if f.kind == CHOICE {
+            align_choice(input, at.label, at.input);
+        }
     }
     if f.kind == HEX_COLOR {
         let picker = dialog.create(&NewControl {
@@ -4262,7 +4280,7 @@ impl PreviewArea {
     }
 
     fn fit(self) -> tagRECT {
-        unit_rect(self.x + self.width - 38, self.y, 38, 15)
+        unit_rect(self.x + self.width - 38, self.y, 38, FIELD_HEIGHT)
     }
 
     fn options(self) -> tagRECT {
@@ -4375,6 +4393,7 @@ fn preview_controls(s: &InspectorState, area: PreviewArea) {
     restore_preview(s);
     if let Some(mode) = mode {
         mode.ask(Ask::Choose(s.preview_view().technique));
+        align_choice(mode, dialog.pixels(area.fit()), dialog.pixels(area.mode()));
     }
     let button = (Class::Button, 0);
     preview_control(dialog, PREVIEW_FIT, button, wide_str!("Fit"), area.fit());
@@ -4535,7 +4554,7 @@ fn column_places(
     c: &InspectorColumns,
     dy: i32,
 ) -> [(i32, tagRECT); 4] {
-    let mut search = pixels(unit_rect(8, 8, 136, 15));
+    let mut search = pixels(unit_rect(8, 8, 136, FIELD_HEIGHT));
     search.right += c.left;
     let (height, down) = if c.compact { (70, dy / 2) } else { (190, dy) };
     let mut pages = pixels(unit_rect(8, 28, 136, height));
@@ -4543,7 +4562,7 @@ fn column_places(
     pages.bottom += down;
     let mut bar = moved(pixels(unit_rect(147, 8, 4, 210)), c.left, 0);
     bar.bottom += dy;
-    let mut header = moved(pixels(unit_rect(153, 10, 276, 14)), c.left, 0);
+    let mut header = moved(pixels(unit_rect(153, 8, 276, FIELD_HEIGHT)), c.left, 0);
     header.right += c.extra;
     [(10, search), (11, pages), (LIST_SASH, bar), (12, header)]
 }
@@ -4580,6 +4599,11 @@ fn arrange_columns(s: &InspectorState) {
             dialog,
             [(LABEL_ID + slot, at.label), (FIELD_ID + slot, at.input)],
         );
+        if field.kind == CHOICE {
+            if let Some(input) = dialog.child(FIELD_ID + slot) {
+                align_choice(input, at.label, at.input);
+            }
+        }
         if field.kind == HEX_COLOR {
             place_children(dialog, [(SWATCH_ID + slot, at.picker)]);
         }
@@ -4587,7 +4611,14 @@ fn arrange_columns(s: &InspectorState) {
     if s.pane.get().is_some() {
         let diagram = s.form.diagram.is_some();
         let places = preview_places(pixels, &s.columns.get(), diagram, dx, dy);
-        place_children(dialog, places);
+        place_children(dialog, places.iter().copied());
+        if !diagram {
+            let mode = places.iter().find(|(id, _)| *id == PREVIEW_MODE).map(|(_, r)| *r);
+            let fit = places.iter().find(|(id, _)| *id == PREVIEW_FIT).map(|(_, r)| *r);
+            if let (Some(control), Some(mode), Some(fit)) = (dialog.child(PREVIEW_MODE), mode, fit) {
+                align_choice(control, fit, mode);
+            }
+        }
         s.redraw_pane();
     }
 }
@@ -6333,13 +6364,14 @@ mod layout_tests {
             ..Default::default()
         };
         let at = field_bounds(double, &columns, 2, LABEL);
-        assert_eq!(edges(at.label), [318, 144, 570, 176]);
-        assert_eq!(edges(at.input), [576, 140, 898, 172]);
+        assert_eq!(edges(at.label), [318, 140, 570, 164]);
+        assert_eq!(edges(at.input), [576, 140, 898, 164]);
         let list = field_bounds(double, &columns, 0, CHOICE);
+        assert_eq!(edges(list.label), [318, 56, 570, 80]);
         assert_eq!(edges(list.input), [576, 56, 898, 376]);
         let color = field_bounds(double, &columns, 0, HEX_COLOR);
-        assert_eq!(edges(color.input), [576, 56, 828, 88]);
-        assert_eq!(edges(color.picker), [834, 56, 898, 88]);
+        assert_eq!(edges(color.input), [576, 56, 828, 80]);
+        assert_eq!(edges(color.picker), [834, 56, 898, 80]);
     }
 
     #[test]
@@ -6419,13 +6451,13 @@ mod layout_tests {
         let wide = preview_places(same, &c, false, 50, 10);
         assert_eq!(find(&wide, PREVIEW_PANE), Some([471, 28, 686, 211]));
         assert_eq!(find(&wide, PREVIEW_MODE), Some([471, 8, 645, 108]));
-        assert_eq!(find(&wide, PREVIEW_FIT), Some([648, 8, 686, 23]));
+        assert_eq!(find(&wide, PREVIEW_FIT), Some([648, 8, 686, 20]));
         assert_eq!(find(&wide, PREVIEW_ORBIT), Some([471, 214, 542, 228]));
         assert_eq!(find(&wide, PREVIEW_WEIGHT), Some([614, 214, 686, 228]));
         assert_eq!(find(&wide, PREVIEW_SASH), Some([464, 8, 468, 228]));
         let list = column_places(same, &c, 10);
         assert_eq!(find(&list, 11), Some([8, 28, 156, 228]));
-        assert_eq!(find(&list, 12), Some([165, 10, 461, 24]));
+        assert_eq!(find(&list, 12), Some([165, 8, 461, 20]));
         let diagram = preview_places(same, &c, true, 50, 10);
         assert_eq!(diagram.len(), 2);
         assert_eq!(find(&diagram, PREVIEW_PANE), Some([471, 8, 686, 227]));
@@ -6445,7 +6477,7 @@ mod layout_tests {
         assert_eq!(options[1].left, options[0].right);
         assert_eq!(options[2].left, options[1].right);
         assert_eq!(options[2].right, 439 + 197);
-        assert_eq!(edges(area.fit()), [598, 8, 636, 23]);
+        assert_eq!(edges(area.fit()), [598, 8, 636, 20]);
     }
 
     #[test]

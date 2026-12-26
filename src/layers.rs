@@ -3551,7 +3551,14 @@ impl LayerTable {
             }
         };
         if controls {
-            place(11, 4, y, w - row - 3, row * 10);
+            let mut combo_y = y;
+            let combo = unsafe { GetDlgItem(window.handle, 11) };
+            let mut actual = tagRECT::default();
+            if !combo.is_null() && unsafe { GetWindowRect(combo, &mut actual) } != 0 {
+                let combo_h = actual.bottom.saturating_sub(actual.top);
+                combo_y = y + (row - combo_h) / 2;
+            }
+            place(11, 4, combo_y, w - row - 3, row * 10);
             place(12, 4 + w - row, y, row, row);
             y += row + 3;
             place(13, 4, y, w, row);
