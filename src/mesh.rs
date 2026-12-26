@@ -1013,7 +1013,7 @@ unsafe fn record_face(m: &mut Model, book: &mut SceneBook, a: V3, b: V3, c: V3, 
         }
         let owner = PlanRef::from_raw(finish.owner);
         card = owner.field(c"props").is(c"render", c"image")
-            && owner.text(c"catalogId").to_bytes().starts_with(b"plant-");
+            && crate::plants::catalog_plant(owner);
     }
     let index: i32 = finish_index(m, book, rgb & 16777215u32, map, glass);
     if index < 0 {

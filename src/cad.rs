@@ -356,28 +356,22 @@ pub unsafe extern "C" fn normalize_cad(p: *mut Json) {
             i -= 1;
         }
     }
-    {
-        let mut i: i32 = count(defs) - 1;
-        while i >= 0 {
-            {
-                let def: *mut Json = at(defs, i);
-                let mut used: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(blocks) {
-                        if is(at(blocks, j), c"def".as_ptr().cast_mut(), id(def)) {
-                            used = true;
-                            break 'cycle3;
-                        }
-                        j += 1;
-                    }
-                }
-                if !used {
-                    remove_at(defs, i);
-                }
-            }
-            i -= 1;
-        }
+    // A sheet or a saved detail can be the only owner. Normalize after
+    // invalid floor instances are removed, including on undo and reopen.
+    if count(defs) != 0 {
+        let mut drawing = unsafe { PlanEdit::from_raw(p) };
+        let Some([mut definitions, instances, layout]) =
+            drawing.split_fields([c"cadBlockDefs", c"cadBlocks", c"layout"])
+        else {
+            return;
+        };
+        let placed: std::collections::HashSet<_> = instances
+            .view()
+            .children()
+            .map(|row| row.text(c"def"))
+            .chain(sheet_detail_ids(layout.view()))
+            .collect();
+        definitions.retain_rows(|def| def.flag(c"detail") || placed.contains(def.id()));
     }
     {
         let mut i: i32 = count(shapes) - 1;
@@ -438,6 +432,30 @@ pub unsafe extern "C" fn normalize_cad(p: *mut Json) {
             }
             i -= 1;
         }
+    }
+}
+
+#[test]
+fn normalization_preserves_the_detail_library_and_sheet_only_blocks_after_reopening() {
+    let mut drawing = json::Owned::from_bytes(
+        br#"{
+        "levels":[{"id":"first"}],
+        "cadBlockDefs":[{"id":"shelf","detail":true},{"id":"onSheet"},{"id":"master"},
+                        {"id":"placed"},{"id":"orphan"},{"id":"badFloor"}],
+        "cadBlocks":[{"def":"placed","levelId":"first"},{"def":"badFloor","levelId":"gone"}],
+        "layout":{"master":[{"kind":"plan","detailId":"master"}],
+                  "sheets":[{"items":[{"kind":"plan","detailId":"onSheet"}]}]}
+    }"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        unsafe { normalize_cad(drawing.as_mut_ptr()) };
+        let defs = drawing.view().field(c"cadBlockDefs");
+        let ids: Vec<_> = defs.children().map(|def| def.id()).collect();
+        assert_eq!(ids, [c"shelf", c"onSheet", c"master", c"placed"]);
+        assert_eq!(drawing.view().field(c"cadBlocks").count(), 1);
+        let encoded = drawing.view().encode_bounded(8192).unwrap();
+        drawing = json::Owned::from_bytes(encoded.as_bytes()).unwrap();
     }
 }
 

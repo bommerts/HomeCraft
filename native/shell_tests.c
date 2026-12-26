@@ -1816,6 +1816,29 @@ static void delete_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+/* Count the entries under a folder that match a search. The shipped entries
+   come first in each list and keep fixed totals. The build adds the others. */
+static int catalog_total(const char *folder, const wchar_t *q, bool shipped) {
+    const struct {
+        const char *key;
+        int source, shipped;
+    } lists[] = {{"items", LIB_OBJECT, 1875}, {"styles", LIB_STYLE, 46}, {"materials", LIB_MATERIAL, 376}};
+    size_t length0 = strlen(folder);
+    int total = 0;
+    for (int i = 0; i < COUNT(lists); i++) {
+        Json *list = get(app.lib.data, lists[i].key);
+        int n = shipped ? lists[i].shipped : count(list);
+        CHECK(n <= count(list));
+        for (int j = 0; j < n; j++) {
+            char path[1024];
+            CHECK(library_path(at(list, j), lists[i].source, path));
+            bool inside = !length0 || (!strncmp(path, folder, length0) &&
+                                       (!path[length0] || path[length0] == '/'));
+            total += inside && library_match(at(list, j), lists[i].source, path, q);
+        }
+    }
+    return total;
+}
 static int catalog_search(HWND h, const wchar_t *q) {
     CHECK(SetDlgItemTextW(h, 1, q));
     SendMessageW(h, WM_TIMER, 1, 0);
@@ -1827,11 +1850,13 @@ static void show_first(HWND h) {
     ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     CHECK(IsWindowEnabled(GetDlgItem(h, 9)));
 }
-static int catalog_thumbnail(HWND h) {
+static int row_thumbnail(HWND h, int row) {
     HWND list = GetDlgItem(h, 60);
-    NMLVDISPINFOW request = {.hdr = {list, 60, LVN_GETDISPINFOW}, .item = {.mask = LVIF_IMAGE, .iItem = 0}};
+    CHECK(ListView_EnsureVisible(list, row, FALSE));
+    NMLVDISPINFOW request = {.hdr = {list, 60, LVN_GETDISPINFOW}, .item = {.mask = LVIF_IMAGE, .iItem = row}};
     SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&request);
-    if (request.item.iImage < 0) {
+    // Each tick renders at most one visible row, in request order.
+    for (int tick = 0; request.item.iImage < 0 && tick < 256; tick++) {
         SendMessageW(h, WM_TIMER, 3, 0);
         SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&request);
     }
@@ -1865,6 +1890,9 @@ static int catalog_thumbnail(HWND h) {
     }
     return i;
 }
+static int catalog_thumbnail(HWND h) {
+    return row_thumbnail(h, 0);
+}
 static LRESULT CALLBACK change_catalog_preview(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR key, DWORD_PTR data) {
     if (msg != WM_SETTEXT || !lp || wcscmp((const wchar_t *)lp, L"Place"))
         return DefSubclassProc(button, msg, wp, lp);
@@ -1872,7 +1900,7 @@ static LRESULT CALLBACK change_catalog_preview(HWND button, UINT msg, WPARAM wp,
     LRESULT result = DefSubclassProc(button, msg, wp, lp);
     HWND h = GetParent(button);
     *(bool *)data = true;
-    CHECK(catalog_search(h, L"door-shaker") == 1);
+    CHECK(catalog_search(h, L"\"door door-shaker\"") == 1);
     show_first(h);
     return result;
 }
@@ -1882,7 +1910,8 @@ static int edit_sample_catalog(HWND h) {
     return IDOK;
 }
 static void catalog_commands(void) {
-    const int total = 1875 + 46 + 376; // Objects, opening styles and materials.
+    const int total = catalog_total("", L"", false);
+    CHECK(catalog_total("", L"", true) == 1875 + 46 + 376); // Objects, opening styles and materials.
     command(NEW_PLAN);
     panel_reveal(P_BROWSER, "");
     HWND h = browser_control(P_BROWSER, 0), list = GetDlgItem(h, 60), search = GetDlgItem(h, 1),
@@ -1903,7 +1932,11 @@ static void catalog_commands(void) {
     expect_popup(L"Clear All Filters");
     SendMessageW(h, WM_COMMAND, 68, 0);
     CHECK(ListView_GetItemCount(list) == total);
-    CHECK(catalog_search(h, L"quaking aspen") == 1);
+    // New species and finishes may share these names. Quoting the kind and
+    // ID together finds exactly one entry.
+    CHECK(catalog_total("", L"quaking aspen", true) == 1);
+    CHECK(catalog_search(h, L"quaking aspen") == catalog_total("", L"quaking aspen", false));
+    CHECK(catalog_search(h, L"\"object stock-tr-002\"") == 1);
     show_first(h);
     CHECK(catalog_thumbnail(h) >= 0);
     expect_prompt(L"Object Credits", L"Wolfram Diestel", IDOK);
@@ -1955,14 +1988,14 @@ static void catalog_commands(void) {
     CHECK(catalog_search(h, L"path: Core Catalogs / Architectural / Doors") == 21);
     key_event(search, VK_RETURN, false, false, false);
     CHECK(!GetWindowTextLengthW(search) && ListView_GetItemCount(list) == 21);
-    CHECK(catalog_search(h, L"door-shaker") == 1);
+    CHECK(catalog_search(h, L"\"door door-shaker\"") == 1);
     key_event(search, VK_RETURN, false, false, false);
     CHECK(ListView_GetItemCount(list) == 1);
     key_event(search, VK_BACK, false, false, false);
     CHECK(ListView_GetItemCount(list) == 21);
     SendMessageW(h, WM_COMMAND, 67, 0);
     CHECK(ListView_GetItemCount(list) == total);
-    CHECK(catalog_search(h, L"door-shaker") == 1);
+    CHECK(catalog_search(h, L"\"door door-shaker\"") == 1);
     show_first(h);
     CHECK(catalog_thumbnail(h) != box);
     key_event(list, VK_RETURN, false, false, false);
@@ -2019,7 +2052,9 @@ static void catalog_commands(void) {
     choose_popup(list, L"List Mode");
     CHECK((GetWindowLongW(list, GWL_STYLE) & LVS_TYPEMASK) == LVS_REPORT);
     CHECK(is(get(app.prefs, "libraryBrowser"), "mode", "list"));
-    CHECK(catalog_search(h, L"\"red brick\" material") == 1);
+    CHECK(catalog_total("", L"\"red brick\" material", true) == 1);
+    CHECK(catalog_search(h, L"\"red brick\" material") == catalog_total("", L"\"red brick\" material", false));
+    CHECK(catalog_search(h, L"\"material brick-red\"") == 1);
     show_first(h);
     CHECK(catalog_thumbnail(h) != box);
     choose_popup(list, L"Paint With This Material");
@@ -2047,6 +2082,58 @@ static void catalog_commands(void) {
     choose_popup(list, L"Delete from User Catalog");
     CHECK(count(get(app.catalog, "customMaterials")) == 0 && ListView_GetItemCount(list) == total);
     CHECK(DeleteFileW(app.catalog_path));
+    panel_close(P_BROWSER);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+/* Rows past the 4096 that other panels may show must still open and draw. */
+static void design_catalog_commands(void) {
+    command(NEW_PLAN);
+    panel_reveal(P_BROWSER, "");
+    HWND h = browser_control(P_BROWSER, 0), list = GetDlgItem(h, 60);
+    int total = catalog_total("", L"", false), last = total - 1;
+    CHECK(total > 4096 && catalog_search(h, L"") == total);
+    wchar_t title[512] = L"", details[1024];
+    ListView_GetItemText(list, last, 0, title, COUNT(title));
+    LVITEMW first_row = {.mask = LVIF_PARAM}, last_row = {.mask = LVIF_PARAM, .iItem = last};
+    CHECK(*title && ListView_GetItem(list, &first_row) && ListView_GetItem(list, &last_row) &&
+          first_row.lParam != last_row.lParam);
+    ListView_SetItemState(list, last, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    CHECK(IsWindowEnabled(GetDlgItem(h, 9)) && GetDlgItemTextW(h, 4, details, COUNT(details)) > 0);
+    CHECK(wcsstr(details, title));
+    CHECK(row_thumbnail(h, last) >= 0);
+
+    const char *sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-"};
+    Json *items = get(app.lib.data, "items");
+    for (int i = 0; i < COUNT(sets); i++) {
+        // Enter replaces an existing selection. Each pass tests a new placement.
+        select_one(NULL);
+        Json *item = NULL;
+        EACH (items, k)
+            if (!strncmp(id(at(items, k)), sets[i], strlen(sets[i])))
+                item = at(items, k);
+        CHECK(item);
+        // The space after the ID keeps longer IDs out of the results.
+        char term[300];
+        wchar_t query[300];
+        snprintf(term, sizeof term, "\"object %s \"", id(item));
+        wide(query, COUNT(query), term);
+        CHECK(catalog_search(h, query) == 1);
+        show_first(h);
+        CHECK(catalog_thumbnail(h) >= 0);
+        key_event(list, VK_RETURN, false, false, false);
+        if (app.tool != PLACE || app.item != item)
+            fprintf(stderr, "Placement of %s selected tool %d and item %s\n", id(item), app.tool, id(app.item));
+        CHECK(app.tool == PLACE && app.item == item);
+        int before = count(get(plan(), "objects"));
+        place_at(v(60 + i * 400, 60));
+        command(SELECT_TOOL);
+        Json *objects = get(plan(), "objects"), *placed = at(objects, before);
+        CHECK(count(objects) == before + 1 && is(placed, "catalogId", id(item)));
+        CHECK(num(placed, "width") > 0 && num(placed, "height") > 0);
+    }
+    CHECK(catalog_search(h, L"") == total);
     panel_close(P_BROWSER);
     expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
@@ -4210,7 +4297,8 @@ static void library_routes(void) {
         command(routes[i].cmd);
         CHECK(panel_visible(P_BROWSER) && !GetWindowTextLengthW(GetDlgItem(h, 1)));
         CHECK(is(get(app.prefs, "libraryBrowser"), "folder", routes[i].folder));
-        CHECK(ListView_GetItemCount(list) == routes[i].n);
+        CHECK(catalog_total(routes[i].folder, L"", true) == routes[i].n);
+        CHECK(ListView_GetItemCount(list) == catalog_total(routes[i].folder, L"", false));
         if (routes[i].cmd == PAINT_TOOL)
             CHECK(app.tool == PAINT_TOOL);
         show_first(h);
@@ -5339,9 +5427,18 @@ static void room_types_commands(void) {
 
 static int profile_tile(HWND h, const wchar_t *group, const wchar_t *profile) {
     HWND list = GetDlgItem(h, 10), folders = GetDlgItem(h, 11);
-    CHECK(ListBox_GetCount(folders) == 5 && ListView_GetItemCount(list) > 0);
+    Json *profiles = property(app.lib.data, "trim.profiles");
+    int groups = 0;
+    EACH (profiles, i) {
+        const char *name = text(at(profiles, i), "folder");
+        int j = 0;
+        while (j < i && !is(at(profiles, j), "folder", name))
+            j++;
+        groups += j == i;
+    }
+    CHECK(groups >= 10 && ListBox_GetCount(folders) == groups + 1 && ListView_GetItemCount(list) > 0);
     HIMAGELIST images = ListView_GetImageList(list, LVSIL_NORMAL);
-    CHECK(images && ImageList_GetImageCount(images) == 20);
+    CHECK(images && ImageList_GetImageCount(images) == count(profiles));
     int size = 0, height = 0;
     CHECK(ImageList_GetIconSize(images, &size, &height) && size >= 56 && height == size);
     int pos = ListBox_FindStringExact(folders, -1, group);
@@ -6622,7 +6719,7 @@ static int choose_track(HWND h) {
     CHECK(ListView_GetItem(grid, &old));
     CHECK(SetDlgItemTextW(h, 11, L"not a lighting device qqq"));
     CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)) && !ListView_GetItemCount(GetDlgItem(h, 10)));
-    CHECK(SetDlgItemTextW(h, 11, L"track"));
+    CHECK(SetDlgItemTextW(h, 11, L"Track Light (3 heads)"));
     CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)) &&
           grid_row(h, L"Library object", L"Track Light (3 heads)") == 0);
     CHECK(ListView_GetItem(grid, &current) && current.lParam != old.lParam);
@@ -7729,6 +7826,77 @@ static int reset_block_size(HWND h) {
     check_dimension(h, 0, 120);
     check_dimension(h, 1, 80);
     return IDOK;
+}
+static int send_saved_position(HWND h) {
+    inspector_page(h, L"Source View");
+    inspector_choose(h, 0, L"Linked view: Electrical Plan");
+    return IDOK;
+}
+static void linked_plan_commands(void) {
+    command(NEW_PLAN);
+    expect_choice(L"Saved Plan Views", L"Electrical Plan");
+    command(LAYER_PRESETS);
+    app.center = v(150, 177);
+    expect_choice(L"Saved Plan Views", L"Save floor, pan and zoom");
+    command(LAYER_PRESETS);
+    command(SHEETS);
+    expect_inspector(NULL, send_saved_position);
+    command(LY_PLAN);
+    CHECK(workspace_active() == workspace_find(SHEETS));
+    CHECK(is(drawing(0), "kind", "plan") && is(drawing(0), "layerSetId", "electrical-plan"));
+    CHECK(flag(drawing(0), "followView"));
+    CHECK(num(drawing(0), "cx") == 150 && num(drawing(0), "cy") == 177);
+    command(VIEW_CLOSE);
+    expect_choice(L"Saved Plan Views", L"Detach floor, pan and zoom");
+    expect_prompt(L"HomeCraft", L"Linked layout frames", IDOK);
+    command(LAYER_PRESETS);
+    CHECK(get(find_id(get(plan(), "layerSets"), "electrical-plan"), "planPosition"));
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+static int use_section_defaults(HWND h) {
+    CHECK(IsWindow(h));
+    return IDOK;
+}
+static void detail_sheet_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    expect_choice(L"Project Standards and Analysis", NULL);
+    command(command_id("tools.projectStandards"));
+    expect_choice(L"Style and Rendering Presets", NULL);
+    command(command_id("tools.stylePalettes"));
+    expect_choice(L"CAD Detail Management", L"Load construction");
+    expect_choice(L"Construction Detail Examples", L"All example");
+    expect_choice(L"CAD Detail Management", NULL);
+    command(command_id("cad.detailManagement"));
+    CHECK(count(get(plan(), "cadBlockDefs")) == 70 && !count(get(plan(), "cadBlocks")));
+    expect_choice(L"Detail Designations", NULL);
+    command(command_id("cad.detailDesignations"));
+    int pages = count(get(get(plan(), "layout"), "sheets"));
+    expect_choice(L"Create Detail Sheet", L"Stacked wall section");
+    expect_inspector(L"Stacked Wall Section", use_section_defaults);
+    command(command_id("cad.detailSheet"));
+    Json *sheets = get(get(plan(), "layout"), "sheets");
+    CHECK(count(sheets) > pages);
+    Json *section = at(sheets, count(sheets) - 1);
+    CHECK(is(section, "name", "Wall Section"));
+    Json *items = get(section, "items");
+    int frames = 0;
+    for (int i = 0; i < count(items); i++) {
+        Json *item = at(items, i);
+        if (!is(item, "kind", "plan"))
+            continue;
+        CHECK(find_id(get(plan(), "cadBlockDefs"), text(item, "detailId")));
+        CHECK(*text(item, "detailNumber") && sheet_plan_extent(item).valid);
+        frames++;
+    }
+    CHECK(frames == 4);
+    CHECK(workspace_find(SHEETS));
+    command(VIEW_CLOSE);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
 }
 static void block_commands(void) {
     command(NEW_PLAN);
@@ -13671,6 +13839,19 @@ static void editing_options_commands(void) {
     Json *added = at(sets, start);
     CHECK(added && is(p, "activeLayerSet", id(added)) && is(added, "name", "Permit set"));
     CHECK(count(get(added, "overrides")) == count(get(active, "overrides")));
+    app.center = v(174, 213);
+    expect_choice(L"Saved Plan Views", L"Save floor, pan and zoom");
+    command(LAYER_PRESETS);
+    CHECK(is(get(added, "planPosition"), "levelId", level_id()));
+    expect_choice(L"Saved Plan Views", L"Electrical Plan");
+    command(LAYER_PRESETS);
+    app.center = v(63, 89);
+    expect_choice(L"Saved Plan Views", L"Permit set");
+    command(LAYER_PRESETS);
+    CHECK(dist(app.center, v(174, 213)) < .001);
+    expect_choice(L"Saved Plan Views", L"Detach floor, pan and zoom");
+    command(LAYER_PRESETS);
+    CHECK(!get(added, "planPosition"));
     expect_choice(L"Saved Plan Views", L"Reset visibility");
     command(LAYER_PRESETS);
     CHECK(!count(get(added, "overrides")) && count(get(active, "overrides")));
@@ -14417,6 +14598,14 @@ static void display_commands(void) {
     CHECK(SAME(action_name(placement_id), text(last_item, "name")));
     command(placement_id);
     CHECK(app.item == last_item && app.tool == PLACE);
+    // These slots used to overlap layout, main toolbar and edit buttons.
+    CHECK(LIBRARY_ITEM > EDIT_ALIGN + 7 && LIBRARY_ITEM + 16384 < 32768);
+    const int slots[] = {2001, 2700, 2716, 4000, 4001, 4200, 4207};
+    for (int i = 0; i < COUNT(slots); i++)
+        if (slots[i] < last_slot) {
+            command(LIBRARY_ITEM + slots[i]);
+            CHECK(app.item == at(catalog, slots[i]) && app.tool == PLACE);
+        }
     command(SELECT_TOOL);
     expect_prompt(L"HomeCraft", L"Windows Rust edition", IDOK);
     command(ABOUT);
@@ -17577,6 +17766,7 @@ int main(int argc, char **argv) {
     RUN_TEST(layer_commands());
     RUN_TEST(delete_commands());
     RUN_TEST(catalog_commands());
+    RUN_TEST(design_catalog_commands());
     RUN_TEST(texture_commands(dir));
     RUN_TEST(project_commands());
     RUN_TEST(palette_commands());
@@ -17684,6 +17874,8 @@ int main(int argc, char **argv) {
     RUN_TEST(roof_opening_commands());
     RUN_TEST(build_roof_commands());
     RUN_TEST(shared_property_commands());
+    RUN_TEST(linked_plan_commands());
+    RUN_TEST(detail_sheet_commands());
     RUN_TEST(block_commands());
     RUN_TEST(coordinate_commands());
     RUN_TEST(conversion_commands());

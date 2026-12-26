@@ -557,6 +557,12 @@ fn asset_drawing(
         }
         AssetSource::Object => {
             let mut plan = model.edit();
+            // A catalog preview is an isolated model. Show the object's
+            // own layer even when the floor template hides building services.
+            let layer = item.text(c"layer");
+            if !layer.is_empty() {
+                plan.ensure_object(c"layers3d").set_flag(layer, true);
+            }
             let index = plan.view().field(c"objects").count();
             plan.append_entity(c"objects", Some(&floor));
             let (mut objects, levels) = plan.field_with(c"objects", c"levels");
@@ -764,6 +770,18 @@ const CATALOG_TREE: i32 = 36;
 const CATALOG_HISTORY: usize = 50;
 const CATALOG_TERMS: usize = 16;
 const PANEL_ROWS: usize = 4096;
+/// Catalog panels list every library entry. This leaves room for the
+/// built-in library and full drawing and user material lists, while
+/// keeping the copied labels to a few megabytes. Pictures stay lazy.
+const CATALOG_ROWS: usize = 16_384;
+
+fn row_limit(panel: i32) -> usize {
+    if asset_panel(panel) {
+        CATALOG_ROWS
+    } else {
+        PANEL_ROWS
+    }
+}
 
 #[derive(Clone)]
 struct CatalogVisit {
@@ -842,14 +860,14 @@ impl CatalogNavigation {
 // Numeric control data identifies both a specific population of the
 // control and one row. Delayed notifications for replaced rows are stale.
 fn row_tag(generation: u32, index: usize) -> Option<i64> {
-    if index >= PANEL_ROWS {
+    if index >= CATALOG_ROWS {
         return None;
     }
     control_tag(generation, index)
 }
 
 fn row_index(tag: i64, generation: u32, len: usize) -> Option<usize> {
-    control_index(tag, generation, len.min(PANEL_ROWS))
+    control_index(tag, generation, len.min(CATALOG_ROWS))
 }
 
 #[derive(Clone, Copy)]
@@ -1012,7 +1030,7 @@ impl CatalogImages {
     /// Return true only for the transition that needs to start the timer.
     fn enqueue(&self, request: ThumbnailRequest) -> bool {
         let mut pending = self.pending.borrow_mut();
-        if !(0..PANEL_ROWS as i32).contains(&request.row)
+        if !(0..CATALOG_ROWS as i32).contains(&request.row)
             || pending.len() >= CATALOG_ICONS as usize
             || pending.contains(&request)
         {
@@ -1224,7 +1242,7 @@ impl Browser {
     /// `handle` is null or an item this panel's tree returned for the
     /// rows it shows now. The table is emptied before they are deleted.
     unsafe fn store_handle(&self, index: usize, handle: *mut c_void) {
-        if index >= PANEL_ROWS {
+        if index >= row_limit(self.index) {
             return;
         }
         let mut entries = self.handles.borrow_mut();
@@ -1352,19 +1370,25 @@ fn browser_registration_expires_before_callback_storage() {
 
 #[test]
 fn browser_rows_have_a_hard_limit_and_restart_without_stale_handles() {
-    let browser = Browser::default();
-    let marker = std::ptr::dangling_mut();
-    // SAFETY: this panel has no tree window, so no entry is ever sent.
-    unsafe {
-        browser.store_handle(4095, marker);
-        browser.store_handle(4096, marker);
+    for (index, limit) in [(P_LAYERS, PANEL_ROWS), (P_BROWSER, CATALOG_ROWS)] {
+        let browser = Browser {
+            index,
+            ..Default::default()
+        };
+        let last = limit as i32 - 1;
+        let marker = std::ptr::dangling_mut();
+        // SAFETY: this panel has no tree window, so no entry is ever sent.
+        unsafe {
+            browser.store_handle(limit - 1, marker);
+            browser.store_handle(limit, marker);
+        }
+        assert!(browser.handle(-1).is_null());
+        assert_eq!(browser.handle(last), marker);
+        assert!(browser.handle(last + 1).is_null());
+        // SAFETY: as above.
+        unsafe { browser.store_handle(0, marker) };
+        assert!(browser.handle(last).is_null());
     }
-    assert!(browser.handle(-1).is_null());
-    assert_eq!(browser.handle(4095), marker);
-    assert!(browser.handle(4096).is_null());
-    // SAFETY: as above.
-    unsafe { browser.store_handle(0, marker) };
-    assert!(browser.handle(4095).is_null());
 }
 
 fn asset_panel(p: i32) -> bool {
@@ -1412,7 +1436,7 @@ impl<'a> Catalogs<'a> {
 
     fn lookup(self, source: AssetSource, index: Option<i32>, key: &CStr) -> PlanRef<'a> {
         let items = self.collection(source);
-        if let (AssetSource::Object, Some(index)) = (source, index) {
+        if let Some(index) = index {
             let candidate = items.at(index);
             if candidate.is(c"id", key) {
                 return candidate;
@@ -1429,20 +1453,35 @@ impl<'a> Catalogs<'a> {
     // during insertion cannot free a label, category, or preference we use.
     fn rows(self, filter: Option<AssetFilter<'_>>) -> Vec<AssetEntry> {
         let mut result = Vec::new();
-        let custom = self.collection(AssetSource::Custom);
+        // Index the lists once. Scanning them for every entry is too slow
+        // for a library of several thousand items.
+        let custom: std::collections::HashSet<_> = self
+            .collection(AssetSource::Custom)
+            .children()
+            .map(|item| item.id())
+            .collect();
+        let favorites = key_set(self.favorites);
+        let mut used = std::collections::HashMap::new();
+        if let Some(uses) = filter.as_ref().and_then(|f| f.uses) {
+            for entry in uses.children() {
+                used.entry(entry.id()).or_insert_with(|| {
+                    entry.num(c"uses") != 0. || entry.flag(c"assigned") || entry.flag(c"linked")
+                });
+            }
+        }
         let unit = plan_units(self.plan);
         for source in AssetSource::ALL {
             if filter.as_ref().is_some_and(|f| !f.includes(source)) {
                 continue;
             }
             for (index, item) in self.collection(source).children().enumerate() {
-                if result.len() >= PANEL_ROWS {
+                if result.len() >= CATALOG_ROWS {
                     return result;
                 }
                 let id = item.id();
                 if id.is_empty()
                     || (matches!(source, AssetSource::Material | AssetSource::User)
-                        && !custom.find_id(id).is_null())
+                        && custom.contains(id))
                 {
                     continue;
                 }
@@ -1456,18 +1495,12 @@ impl<'a> Catalogs<'a> {
                 let key = joined_label(&[source.prefix(), c":", id]);
                 let mut starred = false;
                 if let Some(f) = &filter {
-                    starred = includes_key(self.favorites, &key);
+                    starred = favorites.contains(key.as_c_str());
                     if f.favorites && !starred {
                         continue;
                     }
-                    if let Some(uses) = f.uses {
-                        let entry = uses.find_id(id);
-                        if entry.num(c"uses") == 0.
-                            && !entry.flag(c"assigned")
-                            && !entry.flag(c"linked")
-                        {
-                            continue;
-                        }
+                    if f.uses.is_some() && used.get(id) != Some(&true) {
+                        continue;
                     }
                     if !in_folder(&path, f.folder, f.deep || !f.query.is_empty())
                         || !catalog_matches(item, source, &path, f.query, unit)
@@ -1567,6 +1600,10 @@ fn in_folder(path: &CStr, folder: &CStr, deep: bool) -> bool {
     path.to_bytes()
         .strip_prefix(folder.to_bytes())
         .is_some_and(|tail| tail.is_empty() || (tail.starts_with(b"/") && deep))
+}
+
+fn key_set(list: PlanRef<'_>) -> std::collections::HashSet<&CStr> {
+    list.children().map(|item| item.as_text()).collect()
 }
 
 fn includes_key(list: PlanRef<'_>, key: &CStr) -> bool {
@@ -2036,16 +2073,23 @@ impl Browser {
     }
 
     fn append_row(&self, kind: i32, key: &CStr, label: &CStr) -> Option<(usize, i64)> {
+        let limit = row_limit(self.index);
         let index = self
             .rows
-            .edit(|rows| append_panel_row(rows, kind, key, label))?;
+            .edit(|rows| append_panel_row(rows, limit, kind, key, label))?;
         Some((index, row_tag(self.tree_generation.get(), index)?))
     }
 }
 
-fn append_panel_row(rows: &mut json::Owned, kind: i32, key: &CStr, label: &CStr) -> Option<usize> {
+fn append_panel_row(
+    rows: &mut json::Owned,
+    limit: usize,
+    kind: i32,
+    key: &CStr,
+    label: &CStr,
+) -> Option<usize> {
     let index = usize::try_from(rows.view().count()).ok()?;
-    if index >= PANEL_ROWS {
+    if index >= limit {
         return None;
     }
     let mut table = rows.edit();
@@ -2091,7 +2135,7 @@ impl PanelRows {
         if parent.is_some_and(|parent| parent >= self.parent.len()) {
             return None;
         }
-        let i = append_panel_row(&mut self.rows, kind, key, label)?;
+        let i = append_panel_row(&mut self.rows, PANEL_ROWS, kind, key, label)?;
         self.parent.push(parent);
         Some(i)
     }
@@ -2527,7 +2571,7 @@ impl CatalogTree {
                 parent = Some(index);
                 continue;
             }
-            if self.nodes.len() >= PANEL_ROWS {
+            if self.nodes.len() >= CATALOG_ROWS {
                 return None;
             }
             let label = if first == 0 {
@@ -2581,7 +2625,7 @@ impl CatalogTree {
                     folder = *next;
                 }
             } else {
-                if tree.nodes.len() >= PANEL_ROWS {
+                if tree.nodes.len() >= CATALOG_ROWS {
                     return false;
                 }
                 tree.nodes.push((parent, CatalogNode::Asset(index)));
@@ -2801,7 +2845,7 @@ unsafe fn catalog_rows(b: &Browser) {
         publish_tree(b, tree, &entries, pane.is_some());
     }
     if let Some(c) = pane {
-        entries.sort_by(catalog_order);
+        sort_catalog(&mut entries);
         c.items.replace(Some(entries.into()));
         // SAFETY: only the selected folder is accessed after publication.
         unsafe {
@@ -7453,19 +7497,35 @@ unsafe fn catalog_go(b: &Browser, delta: i32) {
     }
 }
 
-fn catalog_order(a: &AssetEntry, b: &AssetEntry) -> std::cmp::Ordering {
-    let mut x = [0u16; 1024];
-    let mut y = [0u16; 1024];
-    write_wide(&mut x, &a.title);
-    write_wide(&mut y, &b.title);
+/// Sort by title in the user's language. Each title is converted once
+/// rather than for every comparison.
+fn sort_catalog(entries: &mut Vec<AssetEntry>) {
+    let mut label = [0u16; 1024];
+    let mut rows: Vec<_> = entries
+        .drain(..)
+        .map(|entry| {
+            write_wide(&mut label, &entry.title);
+            let mut title = wide_content(&label).to_vec();
+            title.push(0);
+            (title, entry)
+        })
+        .collect();
+    rows.sort_by(|(x, a), (y, b)| title_order(x, y).then_with(|| a.key.cmp(&b.key)));
+    entries.extend(rows.into_iter().map(|(_, entry)| entry));
+}
+
+fn title_order(x: &[u16], y: &[u16]) -> std::cmp::Ordering {
+    if x.last() != Some(&0) || y.last() != Some(&0) {
+        return x.cmp(y);
+    }
     // SAFETY: CompareStringEx borrows both terminated labels for this call.
     let n = unsafe {
         CompareStringEx(
             null_mut(),
             1,
-            x.as_mut_ptr(),
+            x.as_ptr().cast_mut(),
             -1,
-            y.as_mut_ptr(),
+            y.as_ptr().cast_mut(),
             -1,
             null_mut(),
             null_mut(),
@@ -7473,7 +7533,7 @@ fn catalog_order(a: &AssetEntry, b: &AssetEntry) -> std::cmp::Ordering {
         )
     };
     match n {
-        0 | 2 => a.key.cmp(&b.key),
+        0 | 2 => std::cmp::Ordering::Equal,
         _ => n.cmp(&2),
     }
 }
@@ -7634,7 +7694,7 @@ unsafe fn catalog_buttons(b: &Browser, count: i32) {
         } else if matches!(app().tool.get(), PLACE | PAINT_TOOL | DOOR | WINDOW_TOOL) {
             "Esc ends placing".into()
         } else {
-            let suffix = if c.count() >= PANEL_ROWS {
+            let suffix = if c.count() >= CATALOG_ROWS {
                 " (limit reached)"
             } else {
                 ""
@@ -7711,6 +7771,7 @@ impl CatalogPane {
         let selected_text = panel.selected.get();
         let selected = fixed_cstr(&selected_text);
         let unit = plan_units(catalogs.plan);
+        let favorites = key_set(catalogs.favorites);
         let mut label = [0; 1024];
         entries
             .iter()
@@ -7719,7 +7780,7 @@ impl CatalogPane {
                 if !in_folder(&entry.path, folder, deep) {
                     return None;
                 }
-                let favorite = includes_key(catalogs.favorites, &entry.key);
+                let favorite = favorites.contains(entry.key.as_c_str());
                 if panel.favorites.get() && !favorite {
                     return None;
                 }
@@ -7805,7 +7866,10 @@ unsafe fn catalog_results(b: &Browser) {
         }
         SendMessageW(list, 11, 0, 0);
         SendMessageW(list, 4096 + 9, 0, 0);
-        read_catalogs(|data| c.results_for(b, data, &entries))
+        let results = read_catalogs(|data| c.results_for(b, data, &entries));
+        // Reserve the whole list once instead of growing it row by row.
+        SendMessageW(list, 4096 + 47, results.len() as u64, 0);
+        results
     };
     let mut n = 0;
     let mut chosen = None;
@@ -8293,7 +8357,7 @@ impl Browser {
         } else {
             ""
         };
-        let limit = if rows.count() >= PANEL_ROWS as i32 {
+        let limit = if rows.count() >= row_limit(self.index) as i32 {
             "   Refine search to see more"
         } else {
             ""
@@ -8723,7 +8787,7 @@ fn info_action(selection: bool, placement: i32, tool: i32) -> i32 {
 /// # Safety
 /// Resolve the layer set in the current drawing on both sides of the
 /// view transition. The command number refers to the new row position.
-unsafe fn activate_layer_set(key: &CStr) {
+pub(crate) unsafe fn activate_layer_set(key: &CStr) {
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     let row = drawing.field(c"layerSets").find_id(key);
     let Some(request) = DrawingRow::capture(drawing, c"layerSets", row.as_ptr().cast_mut()) else {
@@ -14974,7 +15038,7 @@ mod catalog_tests {
         let images = CatalogImages::default();
         let request = |row| ThumbnailRequest { generation: 8, row };
         assert!(!images.enqueue(request(-1)));
-        assert!(!images.enqueue(request(PANEL_ROWS as i32)));
+        assert!(!images.enqueue(request(CATALOG_ROWS as i32)));
         assert!(images.enqueue(request(0)));
         assert!(!images.enqueue(request(0)));
         for i in 1..=CATALOG_ICONS {
@@ -15172,6 +15236,141 @@ mod catalog_tests {
             .all(|(parent, node)| parent.is_none() && matches!(node, CatalogNode::Asset(_))));
     }
 
+    fn large_library(objects: usize, materials: usize) -> json::Owned {
+        let items: Vec<_> = (0..objects)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"o{i}","name":"Object {i}","category":"Furniture/Set {}"}}"#,
+                    i % 40
+                )
+            })
+            .collect();
+        let finishes: Vec<_> = (0..materials)
+            .map(|i| {
+                format!(
+                    r#""m{i}":{{"id":"m{i}","name":"Finish {i}","category":"Group {}"}}"#,
+                    i % 40
+                )
+            })
+            .collect();
+        data(
+            format!(
+                r#"{{"items":[{}],"materials":{{{}}},"expanded":[],"favorites":["mat:m{}"]}}"#,
+                items.join(","),
+                finishes.join(","),
+                materials - 1
+            )
+            .as_bytes(),
+        )
+    }
+
+    #[test]
+    fn large_catalogs_count_search_and_select_every_entry() {
+        let (objects, materials) = (5600, 3000);
+        let total = objects + materials;
+        let root = large_library(objects, materials);
+        let catalogs = catalogs(root.view());
+        let mut rows = catalogs.rows(None);
+        assert_eq!(rows.len(), total);
+        let options = |panel, saved| TreeOptions {
+            panel,
+            folder: c"",
+            query: false,
+            favorites: false,
+            saved,
+        };
+        let tree = CatalogTree::build(
+            &mut rows,
+            options(P_BROWSER, Some(root.view().field(c"expanded"))),
+        );
+        for (name, expected) in [
+            (c"core", total),
+            (c"core/Interiors/Furniture", objects),
+            (c"core/Interiors/Furniture/Set 39", objects / 40),
+            (c"core/Materials", materials),
+            (c"core/Materials/Group 39", materials / 40),
+        ] {
+            let CatalogNode::Folder(folder) = &tree.nodes[tree.positions[name]].1 else {
+                panic!("expected a folder");
+            };
+            assert_eq!(folder.count, expected, "{name:?}");
+        }
+        // The docked panels keep their entries in the tree itself.
+        let docked = CatalogTree::build(&mut rows, options(P_LIBRARY, None));
+        let assets = docked
+            .nodes
+            .iter()
+            .filter(|(_, node)| matches!(node, CatalogNode::Asset(_)));
+        assert_eq!(assets.count(), total);
+
+        sort_catalog(&mut rows);
+        assert_eq!(rows[0].title.as_c_str(), c"Finish 0");
+        assert_eq!(rows[total - 1].title.as_c_str(), c"Object 999");
+        let pane = CatalogPane::default();
+        let panel = Browser {
+            index: P_BROWSER,
+            ..Default::default()
+        };
+        panel.deep.set(true);
+        panel.selected.set(fixed_text(c"obj:o999"));
+        let results = pane.results_for(&panel, catalogs, &rows);
+        assert_eq!(results.len(), total);
+        assert!(results[total - 1].selected);
+        assert_eq!(results.iter().filter(|r| r.selected).count(), 1);
+        panel.query.set(std::array::from_fn(|i| {
+            "o5599".encode_utf16().nth(i).unwrap_or(0)
+        }));
+        let found = pane.results_for(&panel, catalogs, &rows);
+        assert_eq!(found.len(), 1);
+        panel.query.set([0; 512]);
+        panel.favorites.set(true);
+        assert_eq!(pane.results_for(&panel, catalogs, &rows).len(), 1);
+
+        pane.items.replace(Some(rows.into()));
+        let chosen = pane.snapshot(results[total - 1].tag);
+        assert_eq!(chosen.view().id(), c"obj:o999");
+        assert_eq!(pane.snapshot(found[0].tag).view().id(), c"obj:o5599");
+        // Listing the results must not build records for unseen rows.
+        let items = pane.items.borrow();
+        let built = items.as_ref().unwrap().iter();
+        assert_eq!(built.filter(|row| row.cached.get().is_some()).count(), 2);
+        let last = ThumbnailRequest {
+            generation: 0,
+            row: total as i32 - 1,
+        };
+        assert!(CatalogImages::default().enqueue(last));
+    }
+
+    #[test]
+    fn catalog_rows_stop_at_their_own_limit_and_other_panels_keep_theirs() {
+        let root = large_library(CATALOG_ROWS, 1);
+        let mut rows = catalogs(root.view()).rows(None);
+        assert_eq!(rows.len(), CATALOG_ROWS);
+        let docked = CatalogTree::build(
+            &mut rows,
+            TreeOptions {
+                panel: P_LIBRARY,
+                folder: c"",
+                query: false,
+                favorites: false,
+                saved: None,
+            },
+        );
+        assert_eq!(docked.nodes.len(), CATALOG_ROWS);
+        assert!(rows.len() < CATALOG_ROWS);
+        for (index, limit) in [(P_HISTORY, PANEL_ROWS), (P_LIBRARY, CATALOG_ROWS)] {
+            let panel = Browser {
+                index,
+                ..Default::default()
+            };
+            panel.start_rows();
+            for _ in 0..limit {
+                assert!(panel.append_row(NODE_INFO, c"", c"").is_some());
+            }
+            assert!(panel.append_row(NODE_INFO, c"", c"").is_none());
+        }
+    }
+
     #[test]
     fn catalog_history_owns_terms_and_bounds_both_directions() {
         let mut nav = CatalogNavigation::default();
@@ -15220,7 +15419,7 @@ mod catalog_tests {
         assert!(pane.snapshot(tag).0.is_none());
         pane.items.take();
         assert_eq!(record.view().text(c"label"), c"First");
-        assert!(row_tag(0, PANEL_ROWS).is_none());
+        assert!(row_tag(0, CATALOG_ROWS).is_none());
         assert_eq!(
             row_index(row_tag(u32::MAX, 0).unwrap(), u32::MAX, 1),
             Some(0)

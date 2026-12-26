@@ -510,6 +510,51 @@ static int triangles(bool framing) {
     scene_build(&s);
     return n;
 }
+/* The build adds generated design entries after the shipped catalog. Saved
+   drawings and command numbers rely on the shipped order. Counts of the whole
+   catalog come from its data, while the shipped part keeps fixed totals. */
+enum {
+    SHIPPED_OBJECTS = 1875,
+    SHIPPED_MATERIALS = 376,
+    SHIPPED_STYLES = 46,
+    SHIPPED_PLANTS = 98,
+    SHIPPED_PROFILES = 20
+};
+static bool in_folder(const char *path, const char *folder) {
+    size_t n = strlen(folder);
+    return !n || (!strncmp(path, folder, n) && (!path[n] || path[n] == '/'));
+}
+static int folder_total(const char *folder, bool shipped) {
+    const struct {
+        const char *key;
+        int source, shipped;
+    } lists[] = {{"items", LIB_OBJECT, SHIPPED_OBJECTS},
+                 {"styles", LIB_STYLE, SHIPPED_STYLES},
+                 {"materials", LIB_MATERIAL, SHIPPED_MATERIALS}};
+    int total = 0;
+    for (int i = 0; i < COUNT(lists); i++) {
+        Json *list = get(app.lib.data, lists[i].key);
+        int n = shipped ? lists[i].shipped : count(list);
+        CHECK(n <= count(list));
+        for (int j = 0; j < n; j++) {
+            char path[1024];
+            CHECK(library_path(at(list, j), lists[i].source, path));
+            total += in_folder(path, folder);
+        }
+    }
+    return total;
+}
+static int plant_total(const char *filter, bool shipped) {
+    Json *items = get(app.lib.data, "items"), *wanted = json(filter);
+    CHECK(wanted);
+    int total = 0, n = shipped ? SHIPPED_OBJECTS : count(items);
+    for (int i = 0; i < n; i++) {
+        Json *species = get(at(items, i), "plant");
+        total += species && plant_matches(species, wanted);
+    }
+    drop(wanted);
+    return total;
+}
 typedef struct {
     HDC dc;
     HGDIOBJ old;
@@ -2444,7 +2489,7 @@ static void test_preferences(void) {
     EACH (actions, i)
         if (command_id(id(at(actions, i))))
             mapped++;
-    CHECK(mapped == count(actions) && mapped >= 677);
+    CHECK(mapped == count(actions) && mapped >= 719);
     printf("%d of %d original action IDs connected\n", mapped, count(actions));
 }
 static void test_snap_and_reset(void) {
@@ -4538,9 +4583,14 @@ static void test_material_library(void) {
     app.level = 0;
     Json *p = plan(), *materials = get(app.lib.data, "materials"),
          *generators = get(app.lib.data, "generators");
-    CHECK(count(materials) >= 376 && count(generators) == 47);
+    CHECK(count(materials) > SHIPPED_MATERIALS + 1000 && count(generators) == 47);
+    CHECK(is(at(materials, 0), "id", "default") &&
+          is(at(materials, SHIPPED_MATERIALS - 1), "id", "wallpaper-grasscloth-gray"));
     EACH (materials, i) {
         Json *o = at(materials, i), *m = material_draft(o, true);
+        // A repeated ID would find the earlier entry.
+        CHECK(o->key && SAME(o->key, id(o)) && get(materials, id(o)) == o);
+        CHECK(*text(o, "name") && *text(o, "category") && strlen(text(o, "color")) == 7);
         const char *primary = text(get(generators, text(o, "texture")), "primary");
         const char *pigment = text(get(o, "textureParams"), primary);
         CHECK(SAME(id(m), id(o)) && is(m, "color", *pigment ? pigment : text(o, "color")));
@@ -5374,7 +5424,9 @@ static void test_molding_profiles(void) {
     setnum(item, "width", .5);
     CLOSE_TO(molding_depth(path), 2.5);
     Json *profiles = get(get(app.lib.data, "trim"), "profiles");
-    CHECK(count(profiles) == 20 && replace_moldings(p, path, 0, find_id(profiles, "base-shoe"), false) == 1);
+    CHECK(count(profiles) > SHIPPED_PROFILES && is(at(profiles, 0), "id", "base-flat") &&
+          is(at(profiles, SHIPPED_PROFILES - 1), "id", "board-1x8"));
+    CHECK(replace_moldings(p, path, 0, find_id(profiles, "base-shoe"), false) == 1);
     item = at(get(path, "items"), 0);
     CHECK(is(item, "profile", "base-shoe") && !get(item, "width"));
     CLOSE_TO(num(item, "hOffset"), 2);
@@ -5386,6 +5438,17 @@ static void test_molding_profiles(void) {
     s.user = &drawn;
     EACH (profiles, i) {
         Json *pr = at(profiles, i);
+        CHECK(find_id(profiles, id(pr)) == pr && *text(pr, "label") && *text(pr, "kind"));
+        double low = 1e9, high = -1e9, out = 0;
+        EACH (get(pr, "pts"), k) {
+            V q = xy(at(get(pr, "pts"), k));
+            low = fmin(low, q.y);
+            high = fmax(high, q.y);
+            out = fmax(out, q.x);
+        }
+        // Crowns hang down from zero. The other profiles stand on it.
+        CLOSE_TO(high - low, num(pr, "size"));
+        CLOSE_TO(out, num(pr, "depth"));
         setstr(item, "profile", id(pr));
         setnum(item, "height", num(pr, "size"));
         drawn = 0;
@@ -6588,7 +6651,9 @@ static void test_plants(void) {
     CHECK(pick(v(25, 10)) == a);
     setstr(p, "plantSeason", "winter");
     int winter = 0, plants = 0;
-    EACH (items, i) {
+    // The original generator has reference numbers for the shipped species.
+    // test_design_plants covers the others.
+    for (int i = 0; i < SHIPPED_OBJECTS; i++) {
         Json *def = at(items, i), *species = get(def, "plant");
         if (!species)
             continue;
@@ -6607,7 +6672,7 @@ static void test_plants(void) {
             winter++;
         }
     }
-    CHECK(plants == 98 && winter == 32);
+    CHECK(plants == SHIPPED_PLANTS && winter == 32);
     select_one(NULL);
     release_doc(&app.doc);
 }
@@ -10538,11 +10603,15 @@ static void test_dock_controls(void) {
     HWND results = browser_control(P_BROWSER, 60);
     CHECK(tree && results && !IsWindowVisible(tree) && TreeView_GetCount(tree) > 40);
     int folder_count = (int)TreeView_GetCount(tree);
-    CHECK(ListView_GetItemCount(results) == 2297);
+    int entries = folder_total("", false);
+    // The library outgrew the 4096 rows that other panels may show.
+    CHECK(folder_total("", true) == 2297 && entries > 4096);
+    CHECK(ListView_GetItemCount(results) == entries);
     browser_reveal(P_BROWSER, "core/Interiors");
-    CHECK(ListView_GetItemCount(results) == 1160);
+    CHECK(folder_total("core/Interiors", true) == 1160);
+    CHECK(ListView_GetItemCount(results) == folder_total("core/Interiors", false));
     browser_reveal(P_BROWSER, "");
-    CHECK(ListView_GetItemCount(results) == 2297);
+    CHECK(ListView_GetItemCount(results) == entries);
     CHECK(TreeView_GetCount(browser_control(P_PALETTE, 2)) >= 12);
     panel_toolbar(LINE_TOOL);
     CHECK(is(app.prefs, "paletteFamily", "family.cad"));
@@ -10617,7 +10686,7 @@ static void test_dock_controls(void) {
     CheckDlgButton(palette, 17, BST_UNCHECKED);
     SendMessageW(palette, WM_COMMAND, 17, 0);
     CHECK(TreeView_GetCount(library) > 375);
-    SetWindowTextW(GetDlgItem(palette, 1), L"\"brick-red\"");
+    SetWindowTextW(GetDlgItem(palette, 1), L"\"material brick-red\"");
     SendMessageW(palette, WM_TIMER, 1, 0);
     HTREEITEM node0 = TreeView_GetRoot(library);
     while (node0 && TreeView_GetChild(library, node0))
@@ -11042,7 +11111,7 @@ static void test_keymap(void) {
         {"Alt+L", "leader-line", 1},
         {"Shift+A", "annotate.autoExterior", 1},
         {"V", "cad.blockManagement", 15},
-        {"Shift+V", "", 15},
+        {"Shift+V", "cad.detailManagement", 15},
         {"Ctrl+L", "window.side.library-browser", 15},
         {"Shift+N", "levels.up", 3, "layout.prevSheet"},
         {"Shift+M", "levels.down", 3, "layout.nextSheet"},
@@ -19154,29 +19223,48 @@ static int verify_plant_description(HWND h) {
     CHECK(parcel_hash(h) != 0);
     return IDCANCEL;
 }
+/* New cultivars can share a botanical name with the shipped red oak. */
+static void select_red_oak(HWND list) {
+    int row = -1;
+    for (int i = 0; row < 0 && i < ListView_GetItemCount(list); i++)
+        for (int column = 0; column < 2; column++) {
+            wchar_t name[128];
+            ListView_GetItemText(list, i, column, name, COUNT(name));
+            if (!wcscmp(name, L"Red Oak"))
+                row = i;
+        }
+    CHECK(row >= 0);
+    ListView_SetItemState(list, -1, 0, LVIS_SELECTED);
+    ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+}
 static int choose_oak(HWND h) {
+    int plants = plant_total("{}", false), oaks = plant_total("{\"query\":\"Quercus rubra\"}", false);
+    CHECK(plant_total("{}", true) == SHIPPED_PLANTS && plants > SHIPPED_PLANTS);
+    CHECK(plant_total("{\"query\":\"Quercus rubra\"}", true) == 1);
     HWND list = GetDlgItem(h, 20), checks0 = GetDlgItem(h, 16);
     CHECK(ComboBox_GetCurSel(GetDlgItem(h, 12)) == 6 && ComboBox_GetCurSel(GetDlgItem(h, 13)) == 6);
     CHECK(ComboBox_GetCurSel(GetDlgItem(h, 25)) == 1);
     CHECK(ListView_GetItemCount(checks0) >= 33);
-    CHECK(ListView_GetItemCount(list) > 1 && ListView_GetItemCount(list) < 98);
-    CHECK(ImageList_GetImageCount(ListView_GetImageList(list, LVSIL_SMALL)) == 98);
+    CHECK(ListView_GetItemCount(list) > 1 && ListView_GetItemCount(list) < plants);
+    CHECK(ImageList_GetImageCount(ListView_GetImageList(list, LVSIL_SMALL)) == plants);
     SetDlgItemTextW(h, 10, L"no plant matches this phrase");
     CHECK(ListView_GetItemCount(list) == 0 && !IsWindowEnabled(GetDlgItem(h, IDOK)));
     SendMessageW(h, WM_COMMAND, 17, 0);
-    CHECK(ListView_GetItemCount(list) == 98 && ComboBox_GetCurSel(GetDlgItem(h, 25)) == 1);
+    CHECK(ListView_GetItemCount(list) == plants && ComboBox_GetCurSel(GetDlgItem(h, 25)) == 1);
     ListView_SetCheckState(checks0, 0, TRUE);
-    CHECK(ListView_GetItemCount(list) > 0 && ListView_GetItemCount(list) < 98);
+    CHECK(ListView_GetItemCount(list) > 0 && ListView_GetItemCount(list) < plants);
     ListView_SetCheckState(checks0, 0, FALSE);
-    CHECK(ListView_GetItemCount(list) == 98);
+    CHECK(ListView_GetItemCount(list) == plants);
     SetDlgItemTextW(h, 10, L"   QUERCUS rubra  ");
-    CHECK(ListView_GetItemCount(list) == 1 && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(ListView_GetItemCount(list) == oaks && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    select_red_oak(list);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
     wchar_t buf[128];
-    ListView_GetItemText(list, 0, 0, buf, COUNT(buf));
+    ListView_GetItemText(list, ListView_GetNextItem(list, -1, LVNI_SELECTED), 0, buf, COUNT(buf));
     CHECK(!wcscmp(buf, L"Red Oak"));
     CheckDlgButton(h, 18, BST_CHECKED);
     SendMessageW(h, WM_COMMAND, 18, 0);
-    ListView_GetItemText(list, 0, 0, buf, COUNT(buf));
+    ListView_GetItemText(list, ListView_GetNextItem(list, -1, LVNI_SELECTED), 0, buf, COUNT(buf));
     CHECK(!wcscmp(buf, L"Quercus rubra"));
     expected_dialog = 207;
     dialog_test = verify_plant_description;
@@ -19186,25 +19274,28 @@ static int choose_oak(HWND h) {
 }
 static int cancel_plant_selection(HWND h) {
     CHECK(IsDlgButtonChecked(h, 18) == BST_CHECKED);
-    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) == 1);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) == plant_total("{\"query\":\"Quercus rubra\"}", false));
     CHECK(ComboBox_GetCurSel(GetDlgItem(h, 25)) == 0);
     SendMessageW(h, WM_COMMAND, 17, 0);
-    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) == 98);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) == plant_total("{}", false));
     ComboBox_SetCurSel(GetDlgItem(h, 14), 10);
     SendMessageW(h, WM_COMMAND, MAKEWPARAM(14, CBN_SELCHANGE), 0);
-    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) < 15);
+    // The last height choice is 80 feet and taller.
+    CHECK(plant_total("{\"heightFrom\":960}", true) == 3);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 20)) == plant_total("{\"heightFrom\":960}", false));
     return IDCANCEL;
 }
 static int move_floor_in_chooser(HWND h) {
     HWND list = GetDlgItem(h, 20);
     SendMessageW(h, WM_COMMAND, 17, 0);
-    CHECK(ListView_GetItemCount(list) == 98);
+    CHECK(ListView_GetItemCount(list) == plant_total("{}", false));
     SetDlgItemTextW(h, 10, L"Quercus rubra");
-    CHECK(ListView_GetItemCount(list) == 1 && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(ListView_GetItemCount(list) == plant_total("{\"query\":\"Quercus rubra\"}", false) &&
+          IsWindowEnabled(GetDlgItem(h, IDOK)));
     reset_plant_search();
-    ListView_SetItemState(list, 0, 0, LVIS_SELECTED);
+    ListView_SetItemState(list, -1, 0, LVIS_SELECTED);
     CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
-    ListView_SetItemState(list, 0, LVIS_SELECTED, LVIS_SELECTED);
+    select_red_oak(list);
     CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
     app.level = 1;
     return IDOK;
@@ -22422,6 +22513,54 @@ static void test_print_style(void) {
     quick_output(NULL, LY_PREVIEW);
     CHECK(!dialog_test);
     drop(layout);
+    release_doc(&app.doc);
+}
+// Two sheet placements share a single CAD definition with no floor instance.
+// Check the actual print pixels, the PDF writer and restoration of the plan.
+static void test_live_detail_output(void) {
+    Json *source = empty_plan();
+    put(source, "cadBlockDefs", json("[{\"id\":\"join\",\"name\":\"Post section\","
+        "\"shapes\":[{\"kind\":\"polyline\",\"closed\":true,\"fill\":\"#ff0000\","
+        "\"pts\":[{\"x\":-6,\"y\":-6},{\"x\":6,\"y\":-6},{\"x\":6,\"y\":6},{\"x\":-6,\"y\":6}]}]}]"));
+    put(source, "layout", json("{\"sheets\":[{\"id\":\"details\",\"paper\":\"letter\","
+        "\"orientation\":\"landscape\",\"items\":["
+        "{\"kind\":\"plan\",\"detailId\":\"join\",\"detailNumber\":\"1\",\"x\":2,\"y\":2,\"w\":2,\"h\":2,\"scale\":\"1\"},"
+        "{\"kind\":\"plan\",\"detailId\":\"join\",\"detailNumber\":\"2\",\"x\":3.25,\"y\":2,\"w\":2,\"h\":2,"
+        "\"overlay\":true,\"scale\":\"1\"}]}]}"));
+    CHECK(load_doc(&app.doc, source));
+    app.level = 0;
+    app.view = PLAN_VIEW;
+    Json *p = plan(), *layout = get(p, "layout"), *sheet = at(get(layout, "sheets"), 0);
+    Json *def = find_id(get(p, "cadBlockDefs"), "join");
+    CHECK(def && count(get(p, "cadBlocks")) == 0);
+    Bounds bounds = sheet_plan_extent(at(get(sheet, "items"), 0));
+    CHECK(bounds.valid && bounds.lo.x == -6 && bounds.hi.x == 6);
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bitmap = CreateBitmap(1100, 850, 1, 32, NULL);
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    CHECK(dc && bitmap && old);
+    V center = app.center;
+    double zoom = app.zoom;
+    for (int i = 0; i < 2; ++i) {
+        if (i) {
+            setstr(at(get(def, "shapes"), 0), "fill", "#00ff00");
+            CHECK(commit(&app.doc));
+        }
+        uint64_t stamp = json_stamp(0, p);
+        CHECK(draw_output(dc, layout, sheet, (RECT){0, 0, 1100, 850}, (SheetStyle){0}));
+        COLORREF ink = i ? RGB(0, 255, 0) : RGB(255, 0, 0);
+        CHECK(GetPixel(dc, 300, 300) == ink && GetPixel(dc, 425, 300) == ink);
+        // The second frame overlaps the first. Its blank margin must stay transparent.
+        CHECK(GetPixel(dc, 340, 300) == ink && GetPixel(dc, 360, 300) == RGB(255, 255, 255));
+        CHECK(GetPixel(dc, 220, 300) == RGB(255, 255, 255));
+        FILE *file = tmpfile();
+        CHECK(file && write_styled_pdf(file, layout, NULL, 1, (SheetStyle){0}) && ftell(file) > 1000);
+        fclose(file);
+        CHECK(stamp == json_stamp(0, p) && app.zoom == zoom && dist(app.center, center) < .001);
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
     release_doc(&app.doc);
 }
 static void test_linked_layout(void) {
@@ -27536,6 +27675,265 @@ static void test_stock_objects(void) {
     CHECK(fabs(num(lamp, "elevation") - 74.2 / 2.54) < .001);
     release_doc(&app.doc);
 }
+static const char *const design_sets[] = {"hc-case-", "hc-garden-", "hc-assembly-", "hc-part-"};
+static int design_set(const char *key) {
+    for (int i = 0; i < COUNT(design_sets); i++)
+        if (!strncmp(key, design_sets[i], strlen(design_sets[i])))
+            return i;
+    return -1;
+}
+
+typedef struct {
+    PlantProbe box;
+    int faces, flat;
+} DesignProbe;
+static void design_points(void *user, V3 a, V3 b, V3 c, uint32_t rgb) {
+    DesignProbe *g = user;
+    inspect(&g->faces, a, b, c, rgb);
+    plant_points(&g->box, a, b, c, rgb);
+    double ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    double wx = c.x - a.x, wy = c.y - a.y, wz = c.z - a.z;
+    double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    g->flat += nx * nx + ny * ny + nz * nz < 1e-18;
+}
+
+static void test_shipped_catalog(void) {
+    Json *items = get(app.lib.data, "items");
+    const struct {
+        int index;
+        const char *id;
+    } marks[] = {{0, "shape-box"}, {364, "soffit-bulkhead"}, {365, "stock-bs0-001"}, {1874, "stock-tr-010"}};
+    for (int i = 0; i < COUNT(marks); i++)
+        CHECK(is(at(items, marks[i].index), "id", marks[i].id));
+    int plants = 0;
+    for (int i = 0; i < SHIPPED_OBJECTS; i++) {
+        Json *item = at(items, i), *mesh = get(item, "mesh");
+        CHECK(design_set(id(item)) < 0 && get(items, id(item)) == item);
+        plants += get(item, "plant") != NULL;
+        // Added meshes follow the shipped bank, so old offsets stay valid.
+        if (get(mesh, "offset"))
+            CHECK(num(mesh, "offset") + 6 * num(mesh, "count") + 8 * num(mesh, "triangles") <= 6433464);
+    }
+    CHECK(plants == SHIPPED_PLANTS);
+}
+
+/* Ordinary objects must use valid finishes and fill their stated size. The
+   allowance covers pulls, spouts and rims outside the nominal footprint. */
+static void check_design_mesh(Json *item) {
+    Json *mesh = get(item, "mesh"), *slots = get(mesh, "slots"), *materials = get(app.lib.data, "materials");
+    size_t offset = (size_t)num(mesh, "offset"), points = (size_t)num(mesh, "count"),
+           faces = (size_t)num(mesh, "triangles");
+    CHECK(!get(mesh, "stockOffset") && offset >= 6433464 && offset % 2 == 0);
+    CHECK(points >= 3 && points <= 65536 && faces > 0 && faces <= 20000 && count(slots) > 0);
+    CHECK(offset + points * 6 + faces * 8 <= app.lib.bytes);
+    EACH (slots, i) {
+        char slot[128];
+        snprintf(slot, sizeof slot, "%s", str(at(slots, i)));
+        char *glow = strstr(slot, "-glow");
+        if (glow)
+            *glow = 0;
+        CHECK(get(materials, text(get(item, "slots"), slot)));
+    }
+    const uint16_t *face = (const uint16_t *)(app.lib.models + offset) + points * 3;
+    for (size_t i = 0; i < faces; i++, face += 4)
+        if (face[0] >= points || face[1] >= points || face[2] >= points || face[3] >= count(slots))
+            CHECK(false);
+    Json *o = node(OBJECT);
+    setstr(o, "catalogId", id(item));
+    const char *sizes[] = {"width", "depth", "height"};
+    for (int i = 0; i < COUNT(sizes); i++)
+        setnum(o, sizes[i], num(item, sizes[i]));
+    DesignProbe g = {0};
+    Scene scene = {.lib = app.lib, .plan = plan(), .triangle = design_points, .user = &g};
+    catalog_mesh(&scene, o, NULL, 0);
+    drop(o);
+    double drawn[] = {g.box.xmax - g.box.xmin, g.box.zmax - g.box.zmin, g.box.hi - g.box.lo};
+    bool fits = g.faces == (int)faces && g.flat * 20 <= g.faces;
+    for (int i = 0; i < COUNT(sizes); i++) {
+        double size = num(item, sizes[i]);
+        fits &= drawn[i] >= size * .5 - 1 && drawn[i] <= size * 1.25 + 6;
+    }
+    // The insertion point is the middle of the plan symbol.
+    fits &= fabs(g.box.xmin + g.box.xmax) <= num(item, "width") * .5 + 6 &&
+            fabs(g.box.zmin + g.box.zmax) <= num(item, "depth") * .5 + 6;
+    if (!fits)
+        fprintf(stderr, "%s draws %d / %d faces, %d flat, %.2f x %.2f x %.2f for %.2f x %.2f x %.2f\n",
+                id(item), g.faces, (int)faces, g.flat, drawn[0], drawn[1], drawn[2], num(item, "width"),
+                num(item, "depth"), num(item, "height"));
+    CHECK(fits);
+}
+
+/* The cabinet engine draws configurable presets, which have no mesh. */
+static void check_design_cabinet(Json *item, int empty) {
+    Json *p = plan(), *l = floor_data(), *o = new_item(p, l, item, v(0, 0), 0), *type = cabinet_type(o);
+    CHECK(o && type && is(type, "id", id(item)));
+    CHECK(num(type, "width") == num(item, "width") && num(type, "height") == num(item, "height") &&
+          num(type, "depth") == num(item, "depth"));
+    int drawn = triangles(false) - empty;
+    if (drawn < 12)
+        fprintf(stderr, "%s draws %d triangles\n", id(item), drawn);
+    CHECK(drawn >= 12);
+    Json *objects = get(p, "objects");
+    CHECK(at(objects, count(objects) - 1) == o);
+    remove_at(objects, count(objects) - 1);
+}
+
+static void test_design_objects(void) {
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    Json *items = get(app.lib.data, "items"), *p = plan();
+    const char *folder = "";
+    int sets[COUNT(design_sets)] = {0}, meshes = 0, cabinets = 0, empty = triangles(false);
+    for (int i = SHIPPED_OBJECTS; i < count(items); i++) {
+        Json *item = at(items, i);
+        int set = design_set(id(item));
+        if (set < 0 || get(items, id(item)) != item)
+            fprintf(stderr, "Unexpected or repeated design object %s\n", id(item));
+        CHECK(set >= 0 && item->key && SAME(item->key, id(item)) && get(items, id(item)) == item);
+        sets[set]++;
+        char path[1024];
+        CHECK(library_path(item, LIB_OBJECT, path) && *text(item, "name"));
+        if (in_folder(path, "core/Other"))
+            fprintf(stderr, "%s has no library folder for %s\n", id(item), text(item, "category"));
+        CHECK(!in_folder(path, "core/Other"));
+        if (get(item, "plant"))
+            continue;
+        CHECK(count(get(item, "symbol")) > 0);
+        if (get(item, "mesh")) {
+            check_design_mesh(item);
+            meshes++;
+        } else {
+            check_design_cabinet(item, empty);
+            cabinets++;
+        }
+        // One browser picture per run of the same folder keeps this quick.
+        if (!SAME(folder, text(item, "category"))) {
+            SpecPreview preview = {0};
+            bool shown = preview_asset(&preview, item, LIB_OBJECT);
+            if (!shown || !preview.ground.valid)
+                fprintf(stderr, "Missing preview for %s (drawn %d)\n", id(item), shown);
+            CHECK(shown && preview.ground.valid);
+            preview_dispose(&preview);
+        }
+        folder = text(item, "category");
+    }
+    for (int i = 0; i < COUNT(sets); i++)
+        CHECK(sets[i] > 0);
+    CHECK(meshes > 0 && cabinets > 0 && !count(get(p, "objects")));
+
+    // Draw a sample from every folder together in the plan and in 3D.
+    int raw = 0, placed = 0;
+    folder = "";
+    for (int i = SHIPPED_OBJECTS; i < count(items); i++) {
+        Json *item = at(items, i);
+        if (SAME(folder, text(item, "category")))
+            continue;
+        folder = text(item, "category");
+        Json *o = create(p, "objects", "L1");
+        setstr(o, "catalogId", id(item));
+        setxy(o, v((placed % 10) * 160, (placed / 10) * 160));
+        setnum(o, "width", num(item, "width"));
+        setnum(o, "height", num(item, "height"));
+        setnum(o, "depth", num(item, "depth"));
+        placed++;
+        Scene scene = {.lib = app.lib, .plan = p, .triangle = inspect, .user = &raw};
+        if (!cabinet_type(o))
+            catalog_mesh(&scene, o, NULL, 0);
+    }
+    CHECK(placed > COUNT(design_sets) && raw > 0 && triangles(false) >= raw);
+    test_drawing();
+    printf("%d generated meshes, %d cabinets, %d folders drawn\n", meshes, cabinets, placed);
+    release_doc(&app.doc);
+}
+
+/* Added species have no reference numbers from the original generator. Check
+   that each is repeatable and fills the size stated in its catalog entry. */
+static int check_design_plant(Json *item, StockPass *pass) {
+    Json *o = node(OBJECT), *props = ensure(o, "props", OBJECT);
+    setstr(o, "id", id(item));
+    setstr(o, "catalogId", id(item));
+    double w = num(item, "width"), d = num(item, "depth"), h = num(item, "height");
+    setnum(o, "width", w);
+    setnum(o, "depth", d);
+    setnum(o, "height", h);
+    setbool(props, "followTerrain", false);
+    PlantProbe g = {0};
+    Scene scene = {.lib = app.lib, .plan = plan(), .triangle = plant_points, .user = &g};
+    catalog_mesh(&scene, o, NULL, 0);
+    double x = fmax(-g.xmin, g.xmax) * 2, z = fmax(-g.zmin, g.zmax) * 2;
+    bool fits = g.faces > 0 && fabs(x - w) < .5 && fabs(z - d) < .5 && fabs(g.hi - h) < .5;
+    if (!fits)
+        fprintf(stderr, "%s grows to %.2f x %.2f x %.2f, expected %.2f x %.2f x %.2f\n", id(item), x, z, g.hi,
+                w, d, h);
+    CHECK(fits);
+    StockPass again = {0};
+    *pass = (StockPass){0};
+    scene.triangle = stock_pass;
+    scene.user = pass;
+    catalog_mesh(&scene, o, NULL, 0);
+    scene.user = &again;
+    clear_plant_models();
+    catalog_mesh(&scene, o, NULL, 0);
+    CHECK(pass->faces * 3 == g.faces && again.faces == pass->faces && again.stamp == pass->stamp);
+    drop(o);
+    return pass->faces;
+}
+
+static void test_design_plants(void) {
+    CHECK(load_doc(&app.doc, empty_plan()));
+    app.level = 0;
+    Json *p = plan(), *l = floor_data(), *items = get(app.lib.data, "items"),
+         *types = get(app.lib.data, "plantTypes"), *traits = get(app.lib.data, "plantTraits"), *young = NULL;
+    int plants = 0, bare = 0;
+    for (int i = SHIPPED_OBJECTS; i < count(items); i++) {
+        Json *item = at(items, i), *sp = get(item, "plant");
+        if (!sp)
+            continue;
+        plants++;
+        verify_plant_icons(item);
+        double low = at(get(sp, "zones"), 0)->number, high = at(get(sp, "zones"), 1)->number;
+        CHECK(count(get(sp, "zones")) == 2 && low >= 1 && low <= high && high <= 13);
+        CHECK(get(types, text(sp, "type")) && *text(sp, "name") && *text(sp, "botanical") &&
+              *text(sp, "description"));
+        Json *start = get(sp, "start");
+        CHECK(num(start, "height") > 0 && num(start, "height") <= num(sp, "height"));
+        CHECK(num(start, "spread") > 0 && num(start, "spread") <= num(sp, "spread"));
+        CHECK(num(sp, "years") > 0 && count(get(sp, "sun")) > 0);
+        EACH (get(sp, "traits"), k) {
+            bool known = false;
+            EACH (traits, j)
+                known |= SAME(str(at(traits, j)), str(at(get(sp, "traits"), k)));
+            CHECK(known);
+        }
+        Json *slots = get(item, "slots");
+        EACH (slots, k)
+            CHECK(get(get(app.lib.data, "materials"), str(at(slots, k))));
+        StockPass summer, winter;
+        setstr(p, "plantSeason", "summer");
+        check_design_plant(item, &summer);
+        setstr(p, "plantSeason", "winter");
+        int n = check_design_plant(item, &winter);
+        if (!flag(sp, "evergreen") && (is(sp, "type", "deciduous-tree") || is(sp, "type", "shrub"))) {
+            CHECK(n >= 224 && n <= 700 && winter.stamp != summer.stamp);
+            bare++;
+        }
+        if (!young && num(start, "spread") + 2 < num(sp, "spread"))
+            young = item;
+    }
+    CHECK(plants > 0 && bare > 0 && young);
+
+    // Opening a drawing without plant ages must size the added species too.
+    setnum(p, "plantGrowthYears", 0);
+    Json *a = new_item(p, l, young, v(0, 0), 0);
+    CHECK(fabs(num(a, "width") - num(property(young, "plant.start"), "spread")) <= 1);
+    unset(get(a, "props"), "age");
+    setnum(p, "plantGrowthYears", num(get(young, "plant"), "years"));
+    normalize_plants(p);
+    CHECK(num(get(a, "props"), "age") > 0);
+    CHECK(num(a, "width") > num(property(young, "plant.start"), "spread") + 1);
+    printf("%d generated plants\n", plants);
+    release_doc(&app.doc);
+}
 static void desktop_tests(Json *lib) {
     CHECK(app.lib.bytes > 6000000);
     CHECK(num(settings(get(at(get(lib, "templates"), 0), "plan")), "exteriorWallThickness") > 7);
@@ -27619,6 +28017,9 @@ static void desktop_tests(Json *lib) {
     test_dock_layout();
     test_library_browser();
     test_stock_objects();
+    test_shipped_catalog();
+    test_design_objects();
+    test_design_plants();
     test_dock_controls();
     test_vector_icons();
     test_toolbar_controls();
@@ -27740,6 +28141,7 @@ static void desktop_tests(Json *lib) {
     test_plan_precision();
     test_layout_flow();
     test_print_style();
+    test_live_detail_output();
     test_linked_layout();
     test_print_choices();
     test_cad_imports();
@@ -27825,8 +28227,10 @@ static void desktop_tests(Json *lib) {
     Json *items = get(lib, "items");
     int expected = 0, raw_count = 0, cab_count = 0;
     Scene original = {app.lib, plan(), inspect, &raw_count};
-    CHECK(count(items) == 1875);
-    EACH (items, i) {
+    // Keep this scene and its exports at their original size. The generated
+    // objects are drawn one at a time in test_design_objects.
+    CHECK(count(items) > SHIPPED_OBJECTS);
+    for (int i = 0; i < SHIPPED_OBJECTS; i++) {
         Json *item = at(items, i), *o = create(plan(), "objects", "L1");
         setstr(o, "catalogId", id(item));
         setxy(o, v((i % 20) * 100, (i / 20) * 100));
@@ -27850,6 +28254,7 @@ static void desktop_tests(Json *lib) {
             cab_count += raw;
     }
     CHECK(expected > 500000);
+    CHECK(expected == 3443435 + 140615); // Meshes, then summer plants.
     CHECK(raw_count == expected);
     CHECK(cab_count > 0);
     CHECK(triangles(false) > expected - cab_count + 1000);
@@ -27864,10 +28269,10 @@ static void desktop_tests(Json *lib) {
         CHECK(DeleteFileW(file));
     }
     test_drawing();
-    printf("%d catalog symbols, %d catalog triangles\n", count(items), expected);
+    printf("%d catalog symbols, %d catalog triangles\n", SHIPPED_OBJECTS, expected);
     release_doc(&app.doc);
     Json *styles = get(lib, "styles");
-    CHECK(count(styles) == 46);
+    CHECK(count(styles) == SHIPPED_STYLES);
     EACH (styles, i) {
         CHECK(load_doc(&app.doc, empty_plan()));
         Json *w = wall(plan(), 0, 0, 500, 0, 6);

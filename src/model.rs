@@ -4801,8 +4801,27 @@ pub(crate) fn remove_floor(lib: PlanRef<'_>, mut plan: PlanEdit<'_>, index: i32)
         }
     }
     plan.field(c"levels").remove(index);
+    crate::designations::prune_floor_text(plan.reborrow());
+    crate::layout::repair_detail_floors(&mut plan);
     renumber(plan);
     true
+}
+
+#[test]
+fn removing_a_floor_cleans_its_designations_and_rehomes_detail_views() {
+    let mut drawing = json::Owned::from_bytes(br#"{
+        "levels":[{"id":"a","kind":"floor"},{"id":"b","kind":"floor"}],
+        "settings":{"textMacros":[{"name":"trim","floorText":{"a":"Oak","b":"Pine"}}]},
+        "layout":{"master":[{"kind":"plan","detailId":"d","levelId":"b"}],
+                  "sheets":[{"items":[{"kind":"plan","detailId":"d","levelId":"b"}]}]}
+    }"#).unwrap();
+    assert!(remove_floor(PlanRef::empty(), drawing.edit(), 1));
+    let text = drawing.view().settings().field(c"textMacros").at(0).field(c"floorText");
+    assert_eq!(text.count(), 1);
+    assert_eq!(text.text(c"a"), c"Oak");
+    let layout = drawing.view().field(c"layout");
+    assert_eq!(layout.field(c"master").at(0).text(c"levelId"), c"a");
+    assert_eq!(layout.field(c"sheets").at(0).field(c"items").at(0).text(c"levelId"), c"a");
 }
 
 /// # Safety

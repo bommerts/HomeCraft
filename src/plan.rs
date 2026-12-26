@@ -2473,6 +2473,9 @@ fn draw_block(
 ) {
     for member in block_members(drawing, block) {
         let item = member.view();
+        if block.flag(c"detailFrame") && !layer_visible(drawing, item.text(c"layer"), false) {
+            continue;
+        }
         if item.is(c"kind", c"text") {
             draw_note(canvas, item, &NoteLayout::new(desktop, drawing, item));
         } else {
@@ -2721,20 +2724,10 @@ impl<'a> Annotation<'a> {
                 CString::default(),
             );
         }
-        let link = self.item.text(c"linkPage");
-        let index = if link.is_empty() {
-            None
-        } else {
-            self.drawing
-                .property(c"layout.sheets")
-                .children()
-                .position(|x| x.id() == link)
-        };
-        let lower = match index {
-            Some(i) => CString::new((i + 1).to_string()).unwrap_or_default(),
-            None => self.expand(c"lower", c""),
-        };
-        (self.item.text(c"shape"), self.label(), lower)
+        let (upper, lower) = callout_reference(self.drawing, self.item)
+            .unwrap_or_else(|| (CString::default(), self.expand(c"lower", c"")));
+        let upper = if upper.is_empty() { self.label() } else { upper };
+        (self.item.text(c"shape"), upper, lower)
     }
 
     fn callout(&self, canvas: &mut PlanCanvas<'_, '_>) {
@@ -9801,6 +9794,7 @@ impl Drop for TemporaryField {
 pub(crate) struct PlanOutputOptions {
     layer: Option<json::Owned>,
     monochrome: bool,
+    detail: bool,
 }
 impl PlanOutputOptions {
     pub(crate) fn read(options: PlanRef<'_>) -> Self {
@@ -9808,6 +9802,7 @@ impl PlanOutputOptions {
         Self {
             layer: (layer.kind() == STRING).then(|| json::Owned::text(layer.as_text())),
             monochrome: options.flag(c"mono"),
+            detail: is_detail(options),
         }
     }
     fn selected(self, drawing: PlanRef<'_>) -> Option<json::Owned> {
@@ -9861,6 +9856,7 @@ impl PlanOutput {
             ..Default::default()
         };
         let mono = options.monochrome;
+        let detail = options.detail;
         let root = plan();
         let layer = options
             .selected(unsafe { PlanRef::from_raw(root) })
@@ -9886,7 +9882,13 @@ impl PlanOutput {
         // SAFETY: both native lookups read the current editor on this thread.
         unsafe {
             PALETTE.set(drawing_colors(null_mut()));
-            app().faces.set(detect(root, level_id()));
+            // A grid of details needs no room geometry. Leave the saved
+            // faces with the guard and restore them when this frame ends.
+            app().faces.set(if detail {
+                Faces::default()
+            } else {
+                detect(root, level_id())
+            });
         }
         Self {
             state: Some(state),
@@ -10146,6 +10148,116 @@ pub unsafe extern "C" fn measure_output() -> Bounds {
 #[no_mangle]
 pub unsafe extern "C" fn measure_plan() -> Bounds {
     unsafe { measure_current_plan(None) }
+}
+
+/// Build a synthetic unit-scale block at the origin for rendering or
+/// measuring a CAD detail definition on a sheet.
+pub(crate) fn detail_block(detail_id: &CStr, level_id: &CStr) -> json::Owned {
+    let mut block = json::Owned::empty_object();
+    let mut edit = block.edit();
+    edit.set_flag(c"detailFrame", true);
+    edit.set_text(c"def", detail_id);
+    edit.set_point(c"at", v(0., 0.));
+    edit.set_number(c"sx", 1.);
+    edit.set_number(c"sy", 1.);
+    edit.set_number(c"angle", 0.);
+    edit.set_text(c"levelId", level_id);
+    block
+}
+
+/// Render only one `cadBlockDefs` definition at origin with unit scale
+/// inside an active `PlanOutput` scope, without any floor geometry.
+///
+/// # Safety
+/// The editor thread supplies a live DC and owns the active drawing and
+/// catalog through the draw pass.
+pub(crate) unsafe fn render_detail(
+    dc: *mut c_void,
+    detail_id: &CStr,
+    level_id: &CStr,
+    overlay: bool,
+) -> bool {
+    if dc.is_null() || !editor_available() || detail_id.is_empty() {
+        return false;
+    }
+    let _guard = EditorGuard::enter();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if drawing.field(c"cadBlockDefs").find_id(detail_id).is_null() {
+        return false;
+    }
+    let mut rect = tagRECT {
+        left: 0,
+        top: 0,
+        right: app().width.get(),
+        bottom: app().height.get(),
+    };
+    // Stacked section frames overlap at their anchors. Keep the previous
+    // section visible through the empty parts of this frame.
+    if !overlay {
+        let previous_bg = unsafe { SetDCBrushColor(dc, PALETTE.get().background) };
+        unsafe {
+            FillRect(dc, &raw mut rect, GetStockObject(18));
+            SetDCBrushColor(dc, previous_bg);
+        }
+    }
+    unsafe {
+        SetBkMode(dc, 1);
+    }
+    let block = detail_block(detail_id, level_id);
+    let mut draw = Draw {
+        dc,
+        note_budget: 4_000_000,
+        hatch_budget: 4_000_000,
+        ..Default::default()
+    };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let desktop = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    // SAFETY: the guard keeps the drawing, catalog and DC live through draw_block.
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    draw_block(&mut canvas, lib, desktop, drawing, block.view());
+    true
+}
+
+#[test]
+fn detail_block_uses_origin_unit_scale_and_frame_level() {
+    let block = detail_block(c"d1", c"L2");
+    let view = block.view();
+    assert!(view.is(c"def", c"d1") && view.is(c"levelId", c"L2"));
+    let at = view.point(c"at");
+    assert_eq!(
+        (
+            at.x,
+            at.y,
+            view.num(c"sx"),
+            view.num(c"sy"),
+            view.num(c"angle")
+        ),
+        (0., 0., 1., 1., 0.)
+    );
+    let drawing = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"L1"},{"id":"L2"}],"cadBlockDefs":[{"id":"d1","shapes":[{"kind":"line","pts":[{"x":-4,"y":3},{"x":12,"y":15}]}],"texts":[{"kind":"text","at":{"x":2,"y":5},"text":"Detail","size":6}]}]}"#,
+    )
+    .unwrap();
+    let members: Vec<_> = block_members(drawing.view(), view).collect();
+    assert_eq!(members.len(), 2);
+    assert!(members[0].view().is(c"levelId", c"L2"));
+    let pts = members[0].view().field(c"pts");
+    assert_eq!((pts.at(0).xy().x, pts.at(0).xy().y), (-4., 3.));
+    assert_eq!((pts.at(1).xy().x, pts.at(1).xy().y), (12., 15.));
+    assert!(members[1].view().is(c"kind", c"text") && members[1].view().is(c"levelId", c"L2"));
+    let text_at = members[1].view().point(c"at");
+    assert_eq!((text_at.x, text_at.y, members[1].view().num(c"size")), (2., 5., 6.));
+    let bounds = block_extent(PlanRef::empty(), drawing.view(), view);
+    assert!(
+        bounds.valid
+            && bounds.lo.x <= -4.
+            && bounds.hi.x >= 12.
+            && bounds.lo.y <= 3.
+            && bounds.hi.y >= 15.
+    );
+    let missing = detail_block(c"missing", c"L2");
+    assert_eq!(block_members(drawing.view(), missing.view()).count(), 0);
+    assert!(!block_extent(PlanRef::empty(), drawing.view(), missing.view()).valid);
 }
 
 #[test]
@@ -13540,7 +13652,7 @@ mod path_tests {
     fn callout_frames_keep_outline_vertices_and_linked_sheet_text() {
         let drawing = json::Owned::from_bytes(
             br#"{"layout":{"sheets":[{"id":"sheet1"},{"id":"sheet2"}]},
-            "call":{"text":"Entry","lower":"Default","linkPage":"sheet2","shape":"bubble"}}"#,
+            "call":{"kind":"callout","text":"Entry","lower":"Default","linkPage":"sheet2","shape":"bubble"}}"#,
         )
         .unwrap();
         let p = drawing.view();

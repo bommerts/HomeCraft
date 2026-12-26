@@ -54,7 +54,7 @@ unsafe fn line(dc: *mut c_void, x: i32, y: i32, u: i32, z: i32) {
 fn printed_scale(item: PlanRef<'_>) -> std::ffi::CString {
     let index = scale_of(item);
     let mut text = scales[index].name.text().to_bytes().to_vec();
-    if index < 9 {
+    if imperial_scale(index) {
         text.extend_from_slice(b"\" = 1'-0\"")
     }
     std::ffi::CString::new(text).unwrap_or_default()
@@ -879,28 +879,78 @@ fn title_grids_align_all_six_cells_and_keep_the_minimum_notes_area() {
 
 /* Share the plan renderer. All viewport overrides are local to this draw, including the saved layer set. */
 
+fn level_index(levels: PlanRef<'_>, id: &CStr) -> Option<i32> {
+    if id.is_empty() {
+        return None;
+    }
+    let level = levels
+        .children()
+        .enumerate()
+        .filter(|(_, floor)| floor.is(c"id", id))
+        .map(|(i, _)| i)
+        .last()?;
+    i32::try_from(level).ok()
+}
+
+struct DetailViewport {
+    id: std::ffi::CString,
+    level_id: std::ffi::CString,
+    overlay: bool,
+}
+
 /// All inputs for one plan viewport are copied before changing editor
 /// layers. No text from the drawing is borrowed while the override is live.
 struct SheetViewport {
     level: i32,
+    level_id: std::ffi::CString,
     options: PlanOutputOptions,
     center: V,
     divisor: f64,
+    detail: Option<DetailViewport>,
 }
 
 impl SheetViewport {
-    fn read(levels: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
-        let level = levels
-            .children()
-            .enumerate()
-            .filter(|(_, floor)| item.is(c"levelId", floor.id()))
-            .map(|(i, _)| i)
-            .last()?;
+    fn read(drawing: PlanRef<'_>, item: PlanRef<'_>) -> Option<Self> {
+        let levels = drawing.field(c"levels");
+        let detail_id = item.text(c"detailId");
+        if !detail_id.is_empty() {
+            if drawing.field(c"cadBlockDefs").find_id(detail_id).is_null() {
+                return None;
+            }
+            let level = level_index(levels, item.text(c"levelId")).unwrap_or(0);
+            let level_id = levels.at(level).id();
+            return Some(Self {
+                level,
+                level_id: level_id.to_owned(),
+                options: PlanOutputOptions::read(item),
+                center: v(item.num(c"cx"), item.num(c"cy")),
+                divisor: divisor_of(item),
+                detail: Some(DetailViewport {
+                    id: detail_id.to_owned(),
+                    level_id: level_id.to_owned(),
+                    overlay: item.flag(c"overlay"),
+                }),
+            });
+        }
+        let saved = item
+            .flag(c"followView")
+            .then(|| SavedPlanView::read(drawing, item.text(c"layerSetId")))
+            .flatten();
+        let (level_id, center) = match saved {
+            Some(saved) => (saved.level, saved.center),
+            None => (
+                item.text(c"levelId").to_owned(),
+                v(item.num(c"cx"), item.num(c"cy")),
+            ),
+        };
+        let level = level_index(levels, &level_id)?;
         Some(Self {
-            level: i32::try_from(level).ok()?,
+            level,
+            level_id,
             options: PlanOutputOptions::read(item),
-            center: v(item.num(c"cx"), item.num(c"cy")),
+            center,
             divisor: divisor_of(item),
+            detail: None,
         })
     }
 
@@ -923,7 +973,7 @@ impl SheetViewport {
         if !saved.clip(rect) || unsafe { OffsetWindowOrgEx(dc, x, y, null_mut()) } == 0 {
             return false;
         }
-        {
+        let drawn = {
             // SAFETY: the guard restores the editor before the DC is released.
             let _output = unsafe {
                 PlanOutput::begin(
@@ -935,9 +985,14 @@ impl SheetViewport {
                     h,
                 )
             };
-            unsafe { render_plan(dc) };
-        }
-        saved.restore()
+            if let Some(detail) = &self.detail {
+                unsafe { render_detail(dc, &detail.id, &detail.level_id, detail.overlay) }
+            } else {
+                unsafe { render_plan(dc) };
+                true
+            }
+        };
+        saved.restore() && drawn
     }
 }
 
@@ -945,8 +1000,11 @@ impl SheetViewport {
 /// The DC and item must be live on the editor thread through the draw.
 /// The item may not be part of the temporary editor layer override.
 unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
-    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
-    let Some(view) = SheetViewport::read(levels, item) else {
+    let view = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        SheetViewport::read(drawing, item)
+    };
+    let Some(view) = view else {
         return false;
     };
     if !unsafe { view.draw(dc, r) } {
@@ -973,6 +1031,15 @@ unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
     true
 }
 
+fn measured_detail_extent(lib: PlanRef<'_>, drawing: PlanRef<'_>, item: PlanRef<'_>) -> Bounds {
+    let detail_id = item.text(c"detailId");
+    if detail_id.is_empty() || drawing.field(c"cadBlockDefs").find_id(detail_id).is_null() {
+        return Bounds::default();
+    }
+    let block = detail_block(detail_id, item.text(c"levelId"));
+    block_extent(lib, drawing, block.view())
+}
+
 fn wall_extent(walls: PlanRef<'_>, level: &CStr) -> Bounds {
     let mut bounds = Bounds::default();
     for all in [false, true] {
@@ -995,8 +1062,19 @@ fn wall_extent(walls: PlanRef<'_>, level: &CStr) -> Bounds {
 /// Keep the drawing current on the editor thread while measuring the view.
 /// The item must not overlap the active layer field in the drawing.
 pub(crate) unsafe fn measured_sheet_extent(item: PlanRef<'_>) -> Bounds {
-    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
-    if let Some(view) = SheetViewport::read(levels, item) {
+    let view = {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if !item.text(c"detailId").is_empty() {
+            return measured_detail_extent(
+                unsafe { PlanRef::from_raw(scene_library().data) },
+                drawing,
+                item,
+            );
+        }
+        SheetViewport::read(drawing, item)
+    };
+    let resolved_level = if let Some(view) = view {
+        let level_id = view.level_id;
         let bounds = {
             // SAFETY: this scope restores all view overrides even on failure.
             let _output = unsafe {
@@ -1014,10 +1092,16 @@ pub(crate) unsafe fn measured_sheet_extent(item: PlanRef<'_>) -> Bounds {
         if bounds.valid {
             return bounds;
         }
-    }
+        Some(level_id)
+    } else {
+        None
+    };
+    let level_id = resolved_level
+        .as_deref()
+        .unwrap_or_else(|| item.text(c"levelId"));
     wall_extent(
         unsafe { PlanRef::from_raw(plan()) }.field(c"walls"),
-        item.text(c"levelId"),
+        level_id,
     )
 }
 
@@ -1030,18 +1114,174 @@ pub unsafe extern "C" fn sheet_plan_extent(o: *mut Json) -> Bounds {
 
 #[test]
 fn sheet_viewport_owns_settings_and_uses_the_last_matching_floor() {
-    let levels = json::Owned::from_bytes(br#"[{"id":"f"},{"id":"x"},{"id":"f"}]"#).unwrap();
+    let drawing =
+        json::Owned::from_bytes(br#"{"levels":[{"id":"f"},{"id":"x"},{"id":"f"}]}"#).unwrap();
     let view = {
         let item = json::Owned::from_bytes(
             br#"{"levelId":"f","cx":1.75,"cy":-7,"scale":"1:50","layerSetId":"walls"}"#,
         )
         .unwrap();
-        SheetViewport::read(levels.view(), item.view()).unwrap()
+        SheetViewport::read(drawing.view(), item.view()).unwrap()
     };
     assert_eq!(view.level, 2);
     assert_eq!(view.divisor, 50.);
     assert_eq!((view.center.x, view.center.y), (1.75, -7.));
-    assert!(SheetViewport::read(levels.view(), PlanRef::empty()).is_none());
+    assert!(view.detail.is_none());
+    assert!(SheetViewport::read(drawing.view(), PlanRef::empty()).is_none());
+}
+
+#[test]
+fn sheet_viewport_resolves_follow_view_and_falls_back_when_detached() {
+    let drawing = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"a"},{"id":"b"}],"layerSets":[
+            {"id":"live","planPosition":{"levelId":"b","cx":42.5,"cy":-11.25,"zoom":4.0}},
+            {"id":"no_pos"},
+            {"id":"bad_floor","planPosition":{"levelId":"deleted","cx":1,"cy":2,"zoom":2}},
+            {"id":"partial","planPosition":{"levelId":"b","cx":1}}]}"#,
+    )
+    .unwrap();
+    let attached = json::Owned::from_bytes(
+        br#"{"kind":"plan","followView":true,"layerSetId":"live","levelId":"a","cx":5,"cy":6,"scale":"1/8"}"#,
+    )
+    .unwrap();
+    let view = SheetViewport::read(drawing.view(), attached.view()).unwrap();
+    assert_eq!(view.level, 1);
+    assert_eq!(view.level_id.as_c_str(), c"b");
+    assert_eq!((view.center.x, view.center.y), (42.5, -11.25));
+    assert_eq!(view.divisor, 96.);
+    assert!(view.detail.is_none());
+
+    let ordinary = json::Owned::from_bytes(
+        br#"{"kind":"plan","layerSetId":"live","levelId":"a","cx":5,"cy":6,"scale":"1/8"}"#,
+    )
+    .unwrap();
+    let view = SheetViewport::read(drawing.view(), ordinary.view()).unwrap();
+    assert_eq!(view.level, 0);
+    assert_eq!(view.level_id.as_c_str(), c"a");
+    assert_eq!((view.center.x, view.center.y), (5., 6.));
+    assert_eq!(view.divisor, 96.);
+
+    for set in [c"", c"gone", c"no_pos", c"bad_floor", c"partial"] {
+        let mut detached = json::Owned::from_bytes(
+            br#"{"kind":"plan","followView":true,"levelId":"a","cx":5,"cy":6,"scale":"1/8"}"#,
+        )
+        .unwrap();
+        detached.edit().set_text(c"layerSetId", set);
+        let view = SheetViewport::read(drawing.view(), detached.view()).unwrap();
+        assert_eq!(view.level, 0);
+        assert_eq!(view.level_id.as_c_str(), c"a");
+        assert_eq!((view.center.x, view.center.y), (5., 6.));
+        assert_eq!(view.divisor, 96.);
+    }
+
+    let missing_floor = json::Owned::from_bytes(
+        br#"{"kind":"plan","followView":true,"layerSetId":"gone","levelId":"deleted","cx":5,"cy":6}"#,
+    )
+    .unwrap();
+    assert!(SheetViewport::read(drawing.view(), missing_floor.view()).is_none());
+    assert_eq!(
+        unavailable_item_label(missing_floor.view()),
+        c"Missing floor plan"
+    );
+}
+
+#[test]
+fn sheet_viewport_and_extent_resolve_cad_details_without_floor_geometry() {
+    let drawing = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"f1"},{"id":"f2"}],
+            "walls":[{"levelId":"f1","a":{"x":1000,"y":1000},"b":{"x":2000,"y":2000}}],
+            "layerSets":[{"id":"live","planPosition":{"levelId":"f2","cx":999,"cy":888,"zoom":3}}],
+            "cadBlockDefs":[
+                {"id":"d1","name":"Eave","shapes":[{"kind":"line","pts":[{"x":-10,"y":2},{"x":30,"y":14}]}],"texts":[{"kind":"text","at":{"x":0,"y":0},"text":"Note","size":6}]},
+                {"id":"empty","shapes":[],"texts":[]}]}"#,
+    )
+    .unwrap();
+    let item = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d1","levelId":"f2","cx":10,"cy":8,"scale":"1","followView":true,"layerSetId":"live"}"#,
+    )
+    .unwrap();
+    let view = SheetViewport::read(drawing.view(), item.view()).unwrap();
+    let detail = view.detail.as_ref().unwrap();
+    assert_eq!(detail.id.as_c_str(), c"d1");
+    assert_eq!(detail.level_id.as_c_str(), c"f2");
+    assert_eq!(view.level, 1);
+    assert_eq!((view.center.x, view.center.y), (10., 8.));
+    assert_eq!(view.divisor, 12.);
+
+    let bounds = measured_detail_extent(PlanRef::empty(), drawing.view(), item.view());
+    assert!(
+        bounds.valid
+            && bounds.lo.x <= -10.
+            && bounds.hi.x >= 30.
+            && bounds.lo.y <= 2.
+            && bounds.hi.y >= 14.
+            && bounds.hi.x < 100.
+            && bounds.hi.y < 100.
+    );
+
+    let deleted_floor = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d1","levelId":"gone","scale":"1"}"#,
+    )
+    .unwrap();
+    let view = SheetViewport::read(drawing.view(), deleted_floor.view()).unwrap();
+    assert_eq!(view.level, 0);
+    assert_eq!(view.detail.as_ref().unwrap().level_id.as_c_str(), c"f1");
+
+    let missing =
+        json::Owned::from_bytes(br#"{"kind":"plan","detailId":"deleted","levelId":"f1"}"#).unwrap();
+    assert!(SheetViewport::read(drawing.view(), missing.view()).is_none());
+    assert!(!measured_detail_extent(PlanRef::empty(), drawing.view(), missing.view()).valid);
+    assert_eq!(unavailable_item_label(missing.view()), c"Missing CAD detail");
+
+    let empty =
+        json::Owned::from_bytes(br#"{"kind":"plan","detailId":"empty","levelId":"f1"}"#).unwrap();
+    assert!(SheetViewport::read(drawing.view(), empty.view()).is_some());
+    assert!(!measured_detail_extent(PlanRef::empty(), drawing.view(), empty.view()).valid);
+}
+
+#[test]
+fn detail_view_caption_includes_detail_number_only_for_details() {
+    let plan = json::Owned::from_bytes(
+        br#"{"kind":"plan","title":"First Floor","scale":"1/4","detailNumber":"9"}"#,
+    )
+    .unwrap();
+    let caption = view_caption(plan.view(), b"    ", &printed_scale(plan.view()));
+    assert_eq!(fixed_cstr(&caption), c"First Floor    1/4\" = 1'-0\"");
+
+    let detail = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d1","detailNumber":"  3  ","title":"Eave Detail","scale":"1"}"#,
+    )
+    .unwrap();
+    let caption = view_caption(detail.view(), b"    ", &printed_scale(detail.view()));
+    assert_eq!(fixed_cstr(&caption), c"3  Eave Detail    1\" = 1'-0\"");
+
+    let number_only = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d1","detailNumber":"A-1","scale":"1"}"#,
+    )
+    .unwrap();
+    let caption = view_caption(
+        number_only.view(),
+        b"    ",
+        &printed_scale(number_only.view()),
+    );
+    assert_eq!(fixed_cstr(&caption), c"A-1    1\" = 1'-0\"");
+
+    let blank_number = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d1","detailNumber":"   ","title":"Eave Detail","scale":"1"}"#,
+    )
+    .unwrap();
+    let caption = view_caption(
+        blank_number.view(),
+        b"    ",
+        &printed_scale(blank_number.view()),
+    );
+    assert_eq!(fixed_cstr(&caption), c"Eave Detail    1\" = 1'-0\"");
+
+    let other = json::Owned::from_bytes(br#"{"kind":"image"}"#).unwrap();
+    assert_eq!(
+        unavailable_item_label(other.view()),
+        c"Unavailable view or item"
+    );
 }
 
 #[test]
@@ -1209,7 +1449,8 @@ fn detail_symbol(
             );
         }
     }
-    let top = sheet_words(item.text(c"text"), layout, page);
+    let text = section_label(page_items(layout, page), item);
+    let top = sheet_words(&text, layout, page);
     let size = clamp(item.number(c"fontSize", 10.), 3., 144.);
     if item.is(c"shape", c"split") {
         let bottom = sheet_words(item.text(c"sub"), layout, page);
@@ -1514,17 +1755,39 @@ unsafe fn draw_item(
 }
 
 fn view_caption(item: PlanRef<'_>, gap: &[u8], scale: &CStr) -> [i8; 1024] {
+    let number = if is_detail(item) {
+        detail_number(item.text(c"detailNumber"))
+    } else {
+        std::ffi::CString::default()
+    };
+    let number_bytes = number.as_bytes();
+    let label = item.text(c"title").to_bytes();
+    let between: &[u8] = if !number_bytes.is_empty() && !label.is_empty() {
+        b"  "
+    } else {
+        b""
+    };
     let mut title = [0i8; 1024];
-    let bytes = item
-        .text(c"title")
-        .to_bytes()
+    let bytes = number_bytes
         .iter()
+        .chain(between)
+        .chain(label)
         .chain(gap)
         .chain(scale.to_bytes());
     for (dest, &byte) in title[..1023].iter_mut().zip(bytes) {
         *dest = byte as i8
     }
     title
+}
+
+fn unavailable_item_label(item: PlanRef<'_>) -> &'static CStr {
+    if is_detail(item) {
+        c"Missing CAD detail"
+    } else if item.is(c"kind", c"plan") {
+        c"Missing floor plan"
+    } else {
+        c"Unavailable view or item"
+    }
 }
 
 /// # Safety
@@ -1585,7 +1848,7 @@ pub(crate) unsafe fn compose_page(
             let r = unsafe { item_box(item) };
             unsafe {
                 border(dc, r);
-                sheet_label(dc, r, c"Unavailable view or item");
+                sheet_label(dc, r, unavailable_item_label(item));
             }
         }
     }

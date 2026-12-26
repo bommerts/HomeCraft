@@ -303,16 +303,20 @@ pub unsafe extern "C" fn cad_insert(
     drawing.field(c"cadBlocks").at(i).as_mut_ptr()
 }
 
-fn block_name(defs: PlanRef<'_>) -> CString {
+fn unused_name(defs: PlanRef<'_>, name: impl Fn(usize) -> String) -> CString {
     let names: std::collections::HashSet<_> =
         defs.children().map(|row| row.text(c"name")).collect();
     for index in 1..=names.len() + 1 {
-        let name = CString::new(format!("Block {index}")).unwrap();
+        let name = CString::new(name(index)).unwrap();
         if !names.contains(name.as_c_str()) {
             return name;
         }
     }
     unreachable!("more block names than definitions")
+}
+
+fn block_name(defs: PlanRef<'_>) -> CString {
+    unused_name(defs, |index| format!("Block {index}"))
 }
 
 fn allows_rows(drawing: PlanRef<'_>, key: &CStr) -> bool {
@@ -398,6 +402,17 @@ pub unsafe extern "C" fn cad_make_block() -> *mut Json {
     row
 }
 
+/// Store a placed member as an ordinary object with its own identity.
+fn append_part(drawing: &mut PlanEdit<'_>, mut item: json::Owned) -> PlacedRow {
+    let group = BlockExpansion::collection(item.view());
+    let index = drawing.view().field(group).count();
+    let mut row = drawing.append_entity(group, Some(item.view().text(c"levelId")));
+    item.edit().unset(c"id");
+    item.edit().unset(c"levelId");
+    row.merge(item);
+    PlacedRow { group, index }
+}
+
 struct BlockExpansion {
     remove: Vec<i32>,
     parts: Vec<json::Owned>,
@@ -468,13 +483,9 @@ impl BlockExpansion {
 
     fn apply(self, lib: PlanRef<'_>, mut drawing: PlanEdit<'_>) -> Vec<*mut Json> {
         let mut added = Vec::with_capacity(self.parts.len());
-        for mut item in self.parts {
-            let key = Self::collection(item.view());
-            let mut row = drawing.append_entity(key, Some(item.view().text(c"levelId")));
-            item.edit().unset(c"id");
-            item.edit().unset(c"levelId");
-            row.merge(item);
-            added.push(row.as_mut_ptr());
+        for item in self.parts {
+            let row = append_part(&mut drawing, item);
+            added.push(row.edit(drawing.reborrow()).as_mut_ptr());
         }
         for i in self.remove {
             erase_row(lib, &mut drawing, c"cadBlocks", i);
@@ -718,10 +729,7 @@ fn apply_block_edit(
     name: &CStr,
     scale: [f64; 2],
 ) {
-    drawing
-        .field(c"cadBlockDefs")
-        .at(def)
-        .set_text(c"name", name);
+    rename_definition(drawing.reborrow(), def, name);
     if draft.has(c"_displayLayer") {
         clear_row_layer(&mut drawing, c"cadBlocks", block);
     }
@@ -862,6 +870,7 @@ pub unsafe extern "C" fn cad_block_click(p: V) -> bool {
         return true;
     };
     let key = def.id().to_owned();
+    let editable = options.flag(EDITABLE_COPY);
     let floor = drawing
         .field(c"levels")
         .at(app().level.get())
@@ -873,10 +882,23 @@ pub unsafe extern "C" fn cad_block_click(p: V) -> bool {
     {
         return true;
     }
-    if target
-        .locate(unsafe { PlanRef::from_raw(plan()) })
-        .is_none()
-    {
+    let Some(source) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+        return true;
+    };
+    if editable {
+        let placed = place_copy(unsafe { PlanEdit::from_raw(plan()) }, source, &floor, q);
+        app().clear_selection();
+        if let Some(rows) = &placed {
+            unsafe { select_placed(rows) };
+        }
+        unsafe { changed(placed.is_some()) };
+        if placed.is_none() {
+            unsafe {
+                notice(wide_ptr!(
+                    "An editable copy can have up to 4,096 shapes and text notes."
+                ))
+            };
+        }
         return true;
     }
     let index = insert_block(unsafe { PlanEdit::from_raw(plan()) }, &key, &floor, q);
@@ -901,19 +923,50 @@ fn uses(drawing: PlanRef<'_>, key: &CStr) -> usize {
         .count()
 }
 
-fn definition_choices(drawing: PlanRef<'_>) -> Vec<ListChoice> {
+/// Views of a shared definition on layout sheets and the master sheet.
+pub(crate) fn sheet_detail_ids(layout: PlanRef<'_>) -> impl Iterator<Item = &CStr> {
+    std::iter::once(layout.field(c"master"))
+        .chain(
+            layout
+                .field(c"sheets")
+                .children()
+                .map(|s| s.field(c"items")),
+        )
+        .flat_map(|items| items.children())
+        .map(|item| item.text(c"detailId"))
+        .filter(|key| !key.is_empty())
+}
+
+fn sheet_uses(drawing: PlanRef<'_>, key: &CStr) -> usize {
+    sheet_detail_ids(drawing.field(c"layout"))
+        .filter(|&id| id == key)
+        .count()
+}
+
+fn unused_definition(drawing: PlanRef<'_>, key: &CStr) -> bool {
+    uses(drawing, key) == 0 && sheet_uses(drawing, key) == 0
+}
+
+fn definition_choices(drawing: PlanRef<'_>, first: i32) -> Vec<ListChoice> {
     let defs = drawing.field(c"cadBlockDefs");
+    let mut counts = std::collections::HashMap::<&CStr, (usize, usize)>::new();
+    for row in drawing.field(c"cadBlocks").children() {
+        counts.entry(row.text(c"def")).or_default().0 += 1;
+    }
+    for key in sheet_detail_ids(drawing.field(c"layout")) {
+        counts.entry(key).or_default().1 += 1;
+    }
     (0..defs.count())
         .map(|i| {
             let definition = defs.at(i);
+            let (instances, sheets) = counts.get(definition.id()).copied().unwrap_or_default();
             let detail = CString::new(format!(
-                "{} shapes, {} text notes, {} instances",
+                "{} shapes, {} text notes, {instances} instances, {sheets} sheet views",
                 definition.field(c"shapes").count(),
                 definition.field(c"texts").count(),
-                uses(drawing, definition.id())
             ))
             .expect("counts are numeric");
-            ListChoice::new(definition.text(c"name"), &detail, i, true)
+            ListChoice::new(definition.text(c"name"), &detail, first + i, true)
         })
         .collect()
 }
@@ -978,15 +1031,41 @@ fn checked_block_name(value: &CStr) -> Option<CString> {
     (!name.is_empty() && name.to_bytes().len() < 4096).then_some(name)
 }
 
-unsafe fn rename_block(mark: &PropertyMark, target: DrawingRow) {
-    let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let Some(index) = target.locate(drawing) else {
+/// Rename a definition and the sheet frames that still show its old name.
+/// A title that was typed for one frame stays as it is.
+fn rename_definition(mut drawing: PlanEdit<'_>, index: i32, name: &CStr) {
+    let def = drawing.view().field(c"cadBlockDefs").at(index);
+    let key = def.id().to_owned();
+    let old = detail_name(def).to_owned();
+    drawing
+        .field(c"cadBlockDefs")
+        .at(index)
+        .set_text(c"name", name);
+    if key.is_empty() {
         return;
+    }
+    let retitle = |mut items: PlanEdit<'_>| {
+        for i in 0..items.view().count() {
+            let mut item = items.at(i);
+            if item.view().is(c"detailId", &key) && item.view().is(c"title", &old) {
+                item.set_text(c"title", name);
+            }
+        }
     };
-    let Some(mut draft) = drawing.field(c"cadBlockDefs").at(index).duplicate() else {
-        return;
-    };
-    let mut form = PropertyForm::new(wide_str!("Rename CAD Block"));
+    let mut layout = drawing.into_field(c"layout");
+    retitle(layout.field(c"master"));
+    let mut sheets = layout.into_field(c"sheets");
+    for i in 0..sheets.view().count() {
+        retitle(sheets.at(i).into_field(c"items"));
+    }
+}
+
+/// Ask for a name without keeping any reference to the drawing. Reject
+/// the answer if the drawing or selection changed behind the dialog.
+unsafe fn ask_name(mark: &PropertyMark, title: &[u16], name: &CStr) -> Option<CString> {
+    let mut draft = json::Owned::empty_object();
+    draft.edit().set_text(c"name", name);
+    let mut form = PropertyForm::new(title);
     form.add(
         PropertyTarget::Item,
         draft.view(),
@@ -995,20 +1074,42 @@ unsafe fn rename_block(mark: &PropertyMark, target: DrawingRow) {
         LABEL,
     );
     if !unsafe { form.edit_private(draft.edit()) } || !unsafe { mark.current() } {
-        return;
+        return None;
     }
+    let name = checked_block_name(draft.view().text(c"name"));
+    if name.is_none() {
+        unsafe { notice(wide_ptr!("Enter a name.")) };
+    }
+    name
+}
+
+unsafe fn rename_block(mark: &PropertyMark, target: DrawingRow, title: &[u16]) {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return;
+    };
+    let old = drawing
+        .field(c"cadBlockDefs")
+        .at(index)
+        .text(c"name")
+        .to_owned();
+    let Some(name) = (unsafe { ask_name(mark, title, &old) }) else {
+        return;
+    };
     let Some(index) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
         return;
     };
-    let Some(name) = checked_block_name(draft.view().text(c"name")) else {
-        unsafe { notice(wide_ptr!("Enter a block name.")) };
-        return;
-    };
-    unsafe { PlanEdit::from_raw(plan()) }
-        .field(c"cadBlockDefs")
-        .at(index)
-        .set_text(c"name", &name);
+    rename_definition(unsafe { PlanEdit::from_raw(plan()) }, index, &name);
     unsafe { changed(true) };
+}
+
+unsafe fn begin_insert(key: &CStr, editable: bool) {
+    let mut options = json::Owned::empty_object();
+    options.edit().set_text(c"def", key);
+    if editable {
+        options.edit().set_flag(EDITABLE_COPY, true);
+    }
+    unsafe { begin_variant(LINE_TOOL, CAD_INSERT_BLOCK, Some(options)) };
 }
 
 unsafe fn block_manager(insert: bool) {
@@ -1016,7 +1117,7 @@ unsafe fn block_manager(insert: bool) {
         return;
     };
     let drawing = unsafe { PlanRef::from_raw(plan()) };
-    let entries = definition_choices(drawing);
+    let entries = definition_choices(drawing, 0);
     if entries.is_empty() {
         unsafe {
             notice(wide_ptr!(
@@ -1064,7 +1165,7 @@ unsafe fn block_manager(insert: bool) {
     let action = if insert {
         0
     } else {
-        let prompt = block_actions(uses(drawing, &key) == 0);
+        let prompt = block_actions(unused_definition(drawing, &key));
         unsafe { prompt.show(null_mut()) }
     };
     if action < 0 || !unsafe { mark.current() } {
@@ -1075,12 +1176,8 @@ unsafe fn block_manager(insert: bool) {
         return;
     };
     match action {
-        0 => {
-            let mut options = json::Owned::empty_object();
-            options.edit().set_text(c"def", &key);
-            unsafe { begin_variant(LINE_TOOL, CAD_INSERT_BLOCK, Some(options)) };
-        }
-        1 => unsafe { rename_block(&mark, target) },
+        0 => unsafe { begin_insert(&key, false) },
+        1 => unsafe { rename_block(&mark, target, wide_str!("Rename CAD Block")) },
         2 => {
             let library = unsafe { PlanRef::from_raw(scene_library().data) };
             let instances = block_instances(library, drawing, &key, app().level.get());
@@ -1091,13 +1188,576 @@ unsafe fn block_manager(insert: bool) {
                 redraw();
             }
         }
-        3 if uses(drawing, &key) == 0 => {
+        3 if unused_definition(drawing, &key) => {
             unsafe { PlanEdit::from_raw(plan()) }
                 .field(c"cadBlockDefs")
                 .remove(index);
             unsafe { changed(true) };
         }
         _ => {}
+    }
+}
+
+/// Marks a definition saved as a detail. It can exist without instances.
+const DETAIL: &CStr = c"detail";
+/// Insert option: place separate objects instead of a linked instance.
+const EDITABLE_COPY: &CStr = c"editable";
+const DETAIL_PARTS: usize = 4096;
+
+/// A detached copy of the selected CAD, still in plan coordinates.
+struct DetailContent {
+    parts: Vec<json::Owned>,
+    bounds: Bounds,
+}
+
+impl DetailContent {
+    /// Copy shapes, text and the members of placed blocks in drawing
+    /// order. Anything else in the selection makes it unsuitable.
+    fn read(
+        lib: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        floor: i32,
+        selection: impl Iterator<Item = *mut Json>,
+    ) -> Option<Self> {
+        let level = plan.field(c"levels").at(floor);
+        if level.is_null() {
+            return None;
+        }
+        let mut sources = std::collections::BTreeSet::new();
+        for identity in selection {
+            let (group, index) = stored_location(plan, identity)?;
+            let item = plan.field(group).at(index);
+            let rank = match group.to_bytes() {
+                b"cadShapes" => 0,
+                b"cadBlocks" if item.has(c"def") => 1,
+                b"annotations" if item.is(c"kind", c"text") => 2,
+                _ => return None,
+            };
+            if !item.is(c"levelId", level.id()) {
+                return None;
+            }
+            sources.insert((rank, index, group));
+        }
+        let mut parts = Vec::new();
+        for (rank, index, group) in sources {
+            let item = plan.field(group).at(index);
+            if rank == 1 {
+                parts.extend(block_members(plan, item).take(DETAIL_PARTS + 1 - parts.len()));
+            } else {
+                let mut part = item.duplicate()?;
+                if let Some(layer) = assigned_layer(plan, group, item, None) {
+                    part.edit().set_text(c"layer", layer);
+                }
+                parts.push(part);
+            }
+            if parts.len() > DETAIL_PARTS {
+                return None;
+            }
+        }
+        let mut bounds = Bounds::default();
+        for part in &parts {
+            member_bounds(&mut bounds, lib, plan, part.view());
+        }
+        bounds.valid.then_some(Self { parts, bounds })
+    }
+
+    fn center(&self) -> V {
+        mul(add(self.bounds.lo, self.bounds.hi), 0.5)
+    }
+
+    /// Where the local origin of an existing definition lies in this copy.
+    /// Unchanged parts reveal it, even if the entire copy was moved. If
+    /// too few are left, line up the centers instead.
+    fn origin(&self, lib: PlanRef<'_>, plan: PlanRef<'_>, def: PlanRef<'_>) -> V {
+        let old = definition_bounds(lib, plan, def);
+        let fallback = if old.valid {
+            sub(self.center(), mul(add(old.lo, old.hi), 0.5))
+        } else {
+            self.center()
+        };
+        self.matched_origin(def, fallback).unwrap_or(fallback)
+    }
+
+    fn matched_origin(&self, def: PlanRef<'_>, near: V) -> Option<V> {
+        use std::collections::HashMap;
+        let mut groups: HashMap<PartOutline, [Vec<V>; 2]> = HashMap::new();
+        let old = [c"shapes", c"texts"]
+            .into_iter()
+            .flat_map(|key| def.field(key).children());
+        let mut sizes = [0; 2];
+        for (side, part) in old
+            .map(|part| (0, part))
+            .chain(self.parts.iter().map(|part| (1, part.view())))
+        {
+            sizes[side] += 1;
+            if let Some((outline, at)) = PartOutline::read(part) {
+                groups.entry(outline).or_default()[side].push(at);
+            }
+        }
+        // Distinctive parts come first. Repeated ones, such as hatch lines,
+        // must not turn a large detail into millions of comparisons.
+        let mut groups: Vec<_> = groups
+            .into_values()
+            .filter(|[a, b]| !a.is_empty() && !b.is_empty())
+            .collect();
+        groups.sort_by_key(|[a, b]| a.len() * b.len());
+        let mut budget = 1_usize << 19;
+        let mut votes: HashMap<[i64; 2], (usize, V)> = HashMap::new();
+        for [old, new] in groups {
+            let Some(rest) = budget.checked_sub(old.len() * new.len()) else {
+                break;
+            };
+            budget = rest;
+            for &a in &old {
+                for &b in &new {
+                    let shift = sub(b, a);
+                    votes
+                        .entry([part_unit(shift.x), part_unit(shift.y)])
+                        .or_insert((0, shift))
+                        .0 += 1;
+                }
+            }
+        }
+        let (count, shift) = votes.into_values().max_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| dist(b.1, near).total_cmp(&dist(a.1, near)))
+        })?;
+        // One coincidental match should not place an unrelated drawing.
+        (count * 4 >= sizes[0].min(sizes[1])).then_some(shift)
+    }
+
+    /// Shapes and texts relative to the chosen origin. They are not rows
+    /// of the drawing, so they must not repeat the identity of a source.
+    fn local(&self, origin: V) -> Option<[json::Owned; 2]> {
+        let mut frame = json::Owned::empty_object();
+        frame.edit().set_point(c"at", mul(origin, -1.));
+        let mut lists = [json::Owned::empty_array(), json::Owned::empty_array()];
+        for part in &self.parts {
+            let text = part.view().is(c"kind", c"text");
+            let mut row = if text {
+                placed_text(frame.view(), part.view())?
+            } else {
+                placed_shape(frame.view(), part.view())?
+            };
+            row.edit().unset(c"id");
+            row.edit().unset(c"levelId");
+            lists[usize::from(text)].edit().append_owned(row);
+        }
+        Some(lists)
+    }
+}
+
+/// The offset keeps ordinary fractions away from a rounding boundary.
+fn part_unit(x: f64) -> i64 {
+    (x * 1000. + 0.3719).floor() as i64
+}
+
+/// The geometry of a part apart from its position.
+#[derive(PartialEq, Eq, Hash)]
+struct PartOutline {
+    kind: CString,
+    text: CString,
+    sizes: Vec<i64>,
+}
+
+impl PartOutline {
+    fn read(part: PlanRef<'_>) -> Option<(Self, V)> {
+        let text = part.is(c"kind", c"text");
+        let at = if text {
+            part.point(c"at")
+        } else {
+            let first = part.field(c"pts").at(0);
+            if first.is_null() {
+                return None;
+            }
+            first.xy()
+        };
+        let mut sizes: Vec<_> = [c"r", c"rx", c"ry", c"rot"]
+            .into_iter()
+            .map(|key| part_unit(part.num(key)))
+            .collect();
+        for point in part.field(c"pts").children().skip(1) {
+            let arm = sub(point.xy(), at);
+            sizes.extend([part_unit(arm.x), part_unit(arm.y)]);
+        }
+        let outline = Self {
+            kind: part.text(c"kind").to_owned(),
+            text: part.text(c"text").to_owned(),
+            sizes,
+        };
+        Some((outline, at))
+    }
+}
+
+fn add_detail(mut drawing: PlanEdit<'_>, content: &DetailContent, name: &CStr) -> Option<i32> {
+    if !allows_rows(drawing.view(), c"cadBlockDefs")
+        || drawing.view().field(c"cadBlockDefs").count() >= 4096
+    {
+        return None;
+    }
+    let [shapes, texts] = content.local(content.center())?;
+    let index = drawing.view().field(c"cadBlockDefs").count();
+    let mut def = drawing.append_entity(c"cadBlockDefs", None);
+    def.set_text(c"name", name);
+    def.set_flag(DETAIL, true);
+    def.replace(c"shapes", shapes);
+    def.replace(c"texts", texts);
+    Some(index)
+}
+
+fn duplicate_detail(mut drawing: PlanEdit<'_>, source: i32, name: &CStr) -> Option<i32> {
+    let defs = drawing.view().field(c"cadBlockDefs");
+    let index = defs.count();
+    if index >= 4096 {
+        return None;
+    }
+    let mut copy = defs.at(source).duplicate()?;
+    copy.edit().unset(c"id");
+    copy.edit().unset(c"detailKey");
+    copy.edit().set_text(c"name", name);
+    copy.edit().set_flag(DETAIL, true);
+    drawing.append_entity(c"cadBlockDefs", None).merge(copy);
+    Some(index)
+}
+
+/// Keep the name and identity, so instances and sheet views stay linked.
+fn update_detail(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    index: i32,
+    content: &DetailContent,
+) -> bool {
+    let plan = drawing.view();
+    let def = plan.field(c"cadBlockDefs").at(index);
+    if def.is_null() {
+        return false;
+    }
+    let Some([shapes, texts]) = content.local(content.origin(lib, plan, def)) else {
+        return false;
+    };
+    let mut def = drawing.field(c"cadBlockDefs").into_at(index);
+    def.set_flag(DETAIL, true);
+    def.replace(c"shapes", shapes);
+    def.replace(c"texts", texts);
+    true
+}
+
+fn editable_size(def: PlanRef<'_>) -> bool {
+    let count = def.field(c"shapes").count() as usize + def.field(c"texts").count() as usize;
+    (1..=DETAIL_PARTS).contains(&count)
+}
+
+/// Place the members of a definition as objects that are not linked to it.
+fn place_copy(
+    mut drawing: PlanEdit<'_>,
+    source: i32,
+    level: &CStr,
+    at: V,
+) -> Option<Vec<PlacedRow>> {
+    let plan = drawing.view();
+    let def = plan.field(c"cadBlockDefs").at(source);
+    if !editable_size(def) || !allows_rows(plan, c"cadShapes") || !allows_rows(plan, c"annotations")
+    {
+        return None;
+    }
+    let mut frame = json::Owned::empty_object();
+    frame.edit().set_text(c"levelId", level);
+    frame.edit().set_point(c"at", at);
+    let count = def.field(c"shapes").count() + def.field(c"texts").count();
+    let parts = (0..count)
+        .map(|i| block_member(def, frame.view(), i).filter(|part| part.view().kind() == OBJECT))
+        .collect::<Option<Vec<_>>>()?;
+    Some(
+        parts
+            .into_iter()
+            .map(|part| append_part(&mut drawing, part))
+            .collect(),
+    )
+}
+
+const NEW_DETAIL: i32 = 0;
+const DETAIL_EXAMPLES: i32 = 1;
+/// Definitions follow the commands in the manager's list.
+const FIRST_DETAIL: i32 = 2;
+
+fn detail_choices(drawing: PlanRef<'_>, selected: bool) -> Vec<ListChoice> {
+    let mut rows = vec![
+        ListChoice::new(
+            c"New detail from selection",
+            if selected {
+                c"Save a copy of the selected CAD and text. The originals stay in place."
+            } else {
+                c"Select CAD objects or text notes on this floor first, up to 4,096 in total."
+            },
+            NEW_DETAIL,
+            selected,
+        ),
+        ListChoice::new(
+            c"Load construction detail examples",
+            c"Add the built-in example details to this plan.",
+            DETAIL_EXAMPLES,
+            true,
+        ),
+    ];
+    rows.extend(definition_choices(drawing, FIRST_DETAIL));
+    rows
+}
+
+const INSERT_DETAIL: i32 = 0;
+const EDIT_DETAIL: i32 = 1;
+const UPDATE_DETAIL: i32 = 2;
+const RENAME_DETAIL: i32 = 3;
+const DUPLICATE_DETAIL: i32 = 4;
+const DELETE_DETAIL: i32 = 5;
+
+fn detail_actions(selected: bool, editable: bool, unused: bool) -> Vec<ListChoice> {
+    let mut actions = vec![
+        ListChoice::new(
+            c"Insert",
+            c"Place a linked instance that follows changes to this detail.",
+            INSERT_DETAIL,
+            true,
+        ),
+        ListChoice::new(
+            c"Place editable copy",
+            if editable {
+                c"Place separate CAD objects and text. Change them, then update the detail from the selection."
+            } else {
+                c"An editable copy can have up to 4,096 shapes and text notes."
+            },
+            EDIT_DETAIL,
+            editable,
+        ),
+        ListChoice::new(
+            c"Update from selection",
+            if selected {
+                c"Replace this detail with the selected CAD and text."
+            } else {
+                c"Select CAD objects or text notes on this floor first, up to 4,096 in total."
+            },
+            UPDATE_DETAIL,
+            selected,
+        ),
+        ListChoice::new(
+            c"Rename",
+            c"Change the name for all instances and sheet views.",
+            RENAME_DETAIL,
+            true,
+        ),
+        ListChoice::new(
+            c"Duplicate",
+            c"Save a separate copy of this detail under another name.",
+            DUPLICATE_DETAIL,
+            true,
+        ),
+    ];
+    if unused {
+        actions.push(ListChoice::new(
+            c"Delete unused detail",
+            c"Remove this detail. No plan instance or sheet uses it.",
+            DELETE_DETAIL,
+            true,
+        ));
+    }
+    actions
+}
+
+unsafe fn confirm_detail_update(mark: &PropertyMark, key: &CStr) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let mut message: Vec<u16> = format!(
+        "Replace this detail with the current selection?\n\nPlan instances that will change: {}\nSheet views that will change: {}",
+        uses(drawing, key),
+        sheet_uses(drawing, key)
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    // SAFETY: the message and title outlive the synchronous prompt.
+    let answer = unsafe {
+        native_prompt(
+            app().main.get(),
+            message.as_mut_ptr(),
+            wide_ptr!("Update CAD Detail"),
+            4 | 48 | 256,
+        )
+    };
+    answer == 6 && unsafe { mark.current() }
+}
+
+/// What the manager does after a command: close, or list the details
+/// again with this definition selected.
+enum DetailStep {
+    Close,
+    List(i32),
+}
+
+unsafe fn create_detail(mark: &PropertyMark, content: &DetailContent) -> DetailStep {
+    let name = unused_name(
+        unsafe { PlanRef::from_raw(plan()) }.field(c"cadBlockDefs"),
+        |index| format!("Detail {index}"),
+    );
+    let Some(name) = (unsafe { ask_name(mark, wide_str!("New CAD Detail"), &name) }) else {
+        return DetailStep::Close;
+    };
+    let added = add_detail(unsafe { PlanEdit::from_raw(plan()) }, content, &name);
+    let Some(index) = added else {
+        return DetailStep::Close;
+    };
+    unsafe { changed(true) };
+    DetailStep::List(index)
+}
+
+unsafe fn detail_action(
+    mark: &PropertyMark,
+    identity: *mut Json,
+    pick: i32,
+    content: Option<&DetailContent>,
+) -> DetailStep {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(target) = DrawingRow::capture(drawing, c"cadBlockDefs", identity) else {
+        return DetailStep::Close;
+    };
+    if target.locate(drawing) != Some(pick) {
+        return DetailStep::Close;
+    }
+    let def = drawing.field(c"cadBlockDefs").at(pick);
+    let key = def.id().to_owned();
+    let prompt = ChoicePrompt::new(
+        wide_str!("Manage CAD Detail"),
+        detail_actions(
+            content.is_some(),
+            editable_size(def),
+            unused_definition(drawing, &key),
+        ),
+        0,
+        wide_str!("Apply"),
+    );
+    let action = unsafe { prompt.show(null_mut()) };
+    if !unsafe { mark.current() } {
+        return DetailStep::Close;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = target.locate(drawing) else {
+        return DetailStep::Close;
+    };
+    match action {
+        INSERT_DETAIL | EDIT_DETAIL => {
+            unsafe { begin_insert(&key, action == EDIT_DETAIL) };
+            return DetailStep::Close;
+        }
+        UPDATE_DETAIL => {
+            let Some(content) = content else {
+                return DetailStep::Close;
+            };
+            if !unsafe { confirm_detail_update(mark, &key) } {
+                return DetailStep::Close;
+            }
+            let Some(index) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+                return DetailStep::Close;
+            };
+            let library = unsafe { PlanRef::from_raw(scene_library().data) };
+            let drawing = unsafe { PlanEdit::from_raw(plan()) };
+            if !update_detail(library, drawing, index, content) {
+                return DetailStep::Close;
+            }
+            unsafe { changed(true) };
+        }
+        RENAME_DETAIL => unsafe { rename_block(mark, target, wide_str!("Rename CAD Detail")) },
+        DUPLICATE_DETAIL => {
+            let defs = drawing.field(c"cadBlockDefs");
+            let old = defs.at(index).text(c"name").to_string_lossy();
+            let name = unused_name(defs, |i| match i {
+                1 => format!("{old} copy"),
+                _ => format!("{old} copy {i}"),
+            });
+            let title = wide_str!("Duplicate CAD Detail");
+            let Some(name) = (unsafe { ask_name(mark, title, &name) }) else {
+                return DetailStep::Close;
+            };
+            let Some(index) = target.locate(unsafe { PlanRef::from_raw(plan()) }) else {
+                return DetailStep::Close;
+            };
+            let copy = duplicate_detail(unsafe { PlanEdit::from_raw(plan()) }, index, &name);
+            let Some(copy) = copy else {
+                return DetailStep::Close;
+            };
+            unsafe { changed(true) };
+            return DetailStep::List(copy);
+        }
+        DELETE_DETAIL if unused_definition(drawing, &key) => {
+            unsafe { PlanEdit::from_raw(plan()) }
+                .field(c"cadBlockDefs")
+                .remove(index);
+            unsafe { changed(true) };
+        }
+        _ => {}
+    }
+    DetailStep::List(index)
+}
+
+/// Manage the reusable details of the active plan. Details share their
+/// definitions with CAD blocks, so instances and sheet views stay live.
+///
+/// # Safety
+/// Run on the editor thread with a live drawing and catalog. No borrow of
+/// the drawing may span this call, which opens dialogs and edits the plan.
+pub(crate) unsafe fn manage_details() {
+    if visiting_specs() || !on_editor_thread() {
+        return;
+    }
+    let mut selected = None;
+    loop {
+        let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+            return;
+        };
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let selection = (0..selection_count()).map(|i| selected_at(i));
+        let content = DetailContent::read(library, drawing, app().level.get(), selection);
+        // Addresses are only compared, as in the block manager.
+        let identities: Vec<_> = drawing
+            .field(c"cadBlockDefs")
+            .children()
+            .map(|row| row.as_ptr().cast_mut())
+            .collect();
+        let entries = detail_choices(drawing, content.is_some());
+        let focus = selected.map_or_else(
+            || match (&content, identities.is_empty()) {
+                (Some(_), _) => NEW_DETAIL,
+                (None, true) => DETAIL_EXAMPLES,
+                (None, false) => FIRST_DETAIL,
+            },
+            |index: i32| (index + FIRST_DETAIL).min(entries.len() as i32 - 1),
+        );
+        let prompt = ChoicePrompt::new(
+            wide_str!("CAD Detail Management"),
+            entries,
+            focus,
+            wide_str!("Manage"),
+        );
+        let pick = unsafe { prompt.show(null_mut()) };
+        if pick < 0 || !unsafe { mark.current() } {
+            return;
+        }
+        let step = match (pick, &content) {
+            (NEW_DETAIL, Some(content)) => unsafe { create_detail(&mark, content) },
+            (NEW_DETAIL, None) => return,
+            (DETAIL_EXAMPLES, _) => {
+                let _ = unsafe { crate::details::install_examples() };
+                DetailStep::List(identities.len() as i32)
+            }
+            _ => {
+                let index = pick - FIRST_DETAIL;
+                let Some(&identity) = identities.get(index as usize) else {
+                    return;
+                };
+                unsafe { detail_action(&mark, identity, index, content.as_ref()) }
+            }
+        };
+        match step {
+            DetailStep::Close => return,
+            DetailStep::List(index) => selected = Some(index),
+        }
     }
 }
 
@@ -1217,5 +1877,161 @@ mod tests {
         assert_eq!(def.text(c"name"), c"Block 2");
         assert_eq!(def.field(c"shapes").at(0).text(c"layer"), c"user:details");
         assert_eq!(drawing.view().field(c"annotations").count(), 2);
+    }
+
+    fn select(plan: PlanRef<'_>, rows: &[(&CStr, i32)]) -> Option<DetailContent> {
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|&(group, i)| plan.field(group).at(i).as_ptr().cast_mut())
+            .collect();
+        DetailContent::read(PlanRef::empty(), plan, 0, ids.into_iter())
+    }
+
+    #[test]
+    fn details_copy_the_selection_without_changing_it() {
+        let mut plan = json::Owned::from_bytes(br#"{"levels":[{"id":"floor"},{"id":"up"}],"objectLayers":{"cadShapes:s":"user:details"},"walls":[{"id":"w","levelId":"floor"}],"cadShapes":[{"id":"s","levelId":"floor","kind":"line","pts":[{"x":10,"y":4},{"x":14,"y":4}]},{"id":"t","levelId":"up","kind":"line","pts":[{"x":0,"y":0},{"x":4,"y":0}]}]}"#).unwrap();
+        assert!(select(plan.view(), &[]).is_none());
+        assert!(select(plan.view(), &[(c"cadShapes", 1)]).is_none());
+        assert!(select(plan.view(), &[(c"cadShapes", 0), (c"walls", 0)]).is_none());
+        let content = select(plan.view(), &[(c"cadShapes", 0)]).unwrap();
+        let shapes = plan.view().field(c"cadShapes").stamp(0);
+        assert_eq!(add_detail(plan.edit(), &content, c"Sill"), Some(0));
+        assert_eq!(plan.view().field(c"cadShapes").stamp(0), shapes);
+        assert!(!plan.view().has(c"cadBlocks"));
+        let def = plan.view().field(c"cadBlockDefs").at(0);
+        let part = def.field(c"shapes").at(0);
+        assert_eq!(def.text(c"name"), c"Sill");
+        assert_eq!(part.text(c"layer"), c"user:details");
+        assert_eq!(part.field(c"pts").at(0).num(c"x"), -2.);
+        assert!(!part.has(c"id") && !part.has(c"levelId"));
+        assert!(def.flag(c"detail"));
+    }
+
+    #[test]
+    fn duplicates_are_independent_and_names_do_not_repeat() {
+        let mut plan = drawing();
+        plan.edit().field(c"cadBlockDefs").at(0).set_text(c"detailKey", c"example");
+        assert_eq!(duplicate_detail(plan.edit(), 0, c"Other"), Some(1));
+        assert_eq!(duplicate_detail(plan.edit(), 9, c"Other"), None);
+        let defs = plan.view().field(c"cadBlockDefs");
+        assert_eq!(defs.count(), 2);
+        assert_eq!(defs.at(1).text(c"name"), c"Other");
+        assert!(!defs.at(1).has(c"detailKey"));
+        assert!(!defs.at(1).id().is_empty() && defs.at(1).id() != defs.at(0).id());
+        assert!(defs
+            .at(0)
+            .field(c"shapes")
+            .same_value(defs.at(1).field(c"shapes")));
+        assert_eq!(uses(plan.view(), defs.at(1).id()), 0);
+        assert_eq!(block_name(defs), c"Block 2");
+    }
+
+    #[test]
+    fn moved_and_edited_copies_keep_the_original_origin() {
+        let mut plan = json::Owned::from_bytes(br#"{"levels":[{"id":"floor"}],"cadBlockDefs":[{"id":"d","name":"D","shapes":[{"kind":"line","pts":[{"x":2,"y":1},{"x":5,"y":1}]},{"kind":"line","pts":[{"x":2,"y":3},{"x":5,"y":3}]},{"kind":"circle","r":2,"pts":[{"x":9,"y":9}]}],"texts":[]}]}"#).unwrap();
+        let rows = place_copy(plan.edit(), 0, c"floor", v(100.3, 50.7)).unwrap();
+        assert_eq!(rows.len(), 3);
+        let id = plan.view().field(c"cadBlockDefs").at(0).id().to_owned();
+        // Extend the detail far to one side, so its center moves.
+        let mut added = plan.edit().into_new_entity(c"cadShapes", Some(c"floor"));
+        added.set_text(c"kind", c"line");
+        added.replace(c"pts", owned_ring([v(100.3, 50.7), v(400.3, 50.7)]));
+        let all: Vec<_> = (0..4).map(|i| (c"cadShapes", i)).collect();
+        let content = select(plan.view(), &all).unwrap();
+        assert!(update_detail(PlanRef::empty(), plan.edit(), 0, &content));
+        let def = plan.view().field(c"cadBlockDefs").at(0);
+        assert_eq!(def.id(), id.as_c_str());
+        assert_eq!(def.text(c"name"), c"D");
+        let shapes = def.field(c"shapes");
+        assert_eq!(shapes.count(), 4);
+        for (i, want) in [v(2., 1.), v(2., 3.), v(9., 9.), v(0., 0.)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(dist(shapes.at(i as i32).field(c"pts").at(0).xy(), want) < 1e-9);
+        }
+        assert_eq!(plan.view().field(c"cadShapes").count(), 4);
+    }
+
+    #[test]
+    fn unrelated_updates_keep_the_center_of_the_detail() {
+        let mut plan = json::Owned::from_bytes(br#"{"levels":[{"id":"floor"}],"cadShapes":[{"id":"s","levelId":"floor","kind":"circle","r":3,"pts":[{"x":70,"y":80}]}],"cadBlockDefs":[{"id":"d","shapes":[{"kind":"line","pts":[{"x":2,"y":1},{"x":6,"y":1}]}]}]}"#).unwrap();
+        let content = select(plan.view(), &[(c"cadShapes", 0)]).unwrap();
+        assert!(update_detail(PlanRef::empty(), plan.edit(), 0, &content));
+        assert!(!update_detail(PlanRef::empty(), plan.edit(), 5, &content));
+        let shape = plan
+            .view()
+            .field(c"cadBlockDefs")
+            .at(0)
+            .field(c"shapes")
+            .at(0);
+        assert!(dist(shape.field(c"pts").at(0).xy(), v(4., 1.)) < 1e-9);
+    }
+
+    #[test]
+    fn details_flatten_selected_instances() {
+        let plan = drawing();
+        let content = select(plan.view(), &[(c"cadBlocks", 1), (c"cadBlocks", 1)]).unwrap();
+        assert_eq!(content.parts.len(), 2);
+        let def = plan.view().field(c"cadBlockDefs").at(0);
+        let origin = content.origin(PlanRef::empty(), plan.view(), def);
+        assert!(dist(origin, v(11., 12.)) < 1e-9);
+    }
+
+    #[test]
+    fn editable_copies_are_unlinked_and_bounded() {
+        let mut plan = drawing();
+        let rows = place_copy(plan.edit(), 0, c"floor", v(10., 20.)).unwrap();
+        assert_eq!(rows.len(), 2);
+        let shape = rows[0].view(plan.view());
+        let text = rows[1].view(plan.view());
+        assert_eq!(shape.field(c"pts").at(0).num(c"x"), 12.);
+        assert_eq!(text.point(c"at").y, 22.);
+        assert!(shape.is(c"levelId", c"floor") && !shape.id().is_empty());
+        assert_eq!(uses(plan.view(), c"d"), 2);
+        let mut def = plan.edit().into_field(c"cadBlockDefs").into_at(0);
+        let mut shapes = def.field(c"shapes");
+        for _ in 0..DETAIL_PARTS {
+            shapes.append_owned(json::Owned::empty_object());
+        }
+        let before = plan.view().stamp(0);
+        assert!(place_copy(plan.edit(), 0, c"floor", v(0., 0.)).is_none());
+        assert!(place_copy(plan.edit(), 7, c"floor", v(0., 0.)).is_none());
+        assert_eq!(plan.view().stamp(0), before);
+    }
+
+    #[test]
+    fn sheet_views_protect_a_definition() {
+        let mut plan = json::Owned::from_bytes(br#"{"cadBlockDefs":[{"id":"a"},{"id":"b"},{"id":"c"},{}],"layout":{"master":[{"detailId":"a"}],"sheets":[{"items":[{"detailId":"a"},{"kind":"text"}]},{"items":[{"detailId":"b"}]}]}}"#).unwrap();
+        let view = plan.view();
+        assert_eq!(sheet_uses(view, c"a"), 2);
+        assert_eq!(sheet_uses(view, c"b"), 1);
+        assert_eq!(sheet_uses(view, c""), 0);
+        assert!(!unused_definition(view, c"a") && !unused_definition(view, c"b"));
+        assert!(unused_definition(view, c"c"));
+        plan.edit().unset(c"layout");
+        assert!(unused_definition(plan.view(), c"a"));
+    }
+
+    #[test]
+    fn renaming_updates_only_untouched_titles_of_its_own_views() {
+        let mut plan = json::Owned::from_bytes(br#"{"cadBlockDefs":[{"id":"a","name":"Sill"},{"id":"b","name":"Sill"}],"layout":{"master":[{"detailId":"a","title":"Sill"}],"sheets":[{"items":[{"detailId":"a","title":"Sill"},{"detailId":"a","title":"Sill at porch"},{"detailId":"b","title":"Sill"},{"title":"Sill"},{"detailId":"a"}]},{"items":[{"detailId":"a","title":"Sill"}]}]}}"#).unwrap();
+        rename_definition(plan.edit(), 0, c"Eave");
+        let layout = plan.view().field(c"layout");
+        let defs = plan.view().field(c"cadBlockDefs");
+        assert_eq!(defs.at(0).text(c"name"), c"Eave");
+        assert_eq!(defs.at(1).text(c"name"), c"Sill");
+        assert_eq!(layout.field(c"master").at(0).text(c"title"), c"Eave");
+        let sheets = layout.field(c"sheets");
+        let titles: Vec<_> = sheets
+            .at(0)
+            .field(c"items")
+            .children()
+            .map(|item| item.text(c"title"))
+            .collect();
+        assert_eq!(titles, [c"Eave", c"Sill at porch", c"Sill", c"Sill", c""]);
+        assert!(!sheets.at(0).field(c"items").at(4).has(c"title"));
+        let other = sheets.at(1).field(c"items").at(0);
+        assert_eq!(other.text(c"title"), c"Eave");
     }
 }

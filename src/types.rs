@@ -721,7 +721,14 @@ pub const EXIT_CAMERA: i32 = 5541;
 pub const CAM_ISO_PREV: i32 = 5542;
 pub const CAM_ISO_NEXT: i32 = 5543;
 pub const CAM_LOWER: i32 = 5544;
-pub const LIBRARY_ITEM: i32 = 6000;
+pub const CAD_DETAILS: i32 = 5545;
+pub const PROJECT_STANDARDS: i32 = 5546;
+pub const STYLE_PALETTES: i32 = 5547;
+pub const DETAIL_DESIGNATIONS: i32 = 5548;
+pub const DETAIL_SHEET: i32 = 5549;
+// Keep all 16,384 possible catalog rows clear of the layout commands
+// (8001+), main toolbar (8700+) and edit toolbar (10000+).
+pub const LIBRARY_ITEM: i32 = 12000;
 #[repr(C)]
 #[derive(Copy, Clone, Default, PartialEq)]
 pub struct WallPreset {

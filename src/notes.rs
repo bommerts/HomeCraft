@@ -382,6 +382,26 @@ fn macro_token(s: &[u8]) -> Option<usize> {
     (end != 1 && s.get(end) == Some(&b'%')).then_some(end - 1)
 }
 
+/// Text of a custom macro on particular floors, stored in its own row and
+/// keyed by floor ID. Renaming or copying the macro carries it along.
+pub(crate) const FLOOR_TEXT: &CStr = c"floorText";
+
+/// The literal text that replaces a macro's default value on one floor.
+pub(crate) fn floor_text<'a>(custom: PlanRef<'a>, level: &CStr) -> Option<&'a CStr> {
+    if level.is_empty() {
+        return None;
+    }
+    let text = custom.field(FLOOR_TEXT).text(level);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether text contains a complete `%name%` reference, known or not.
+pub(crate) fn has_macro_token(text: &[u8]) -> bool {
+    text.iter()
+        .enumerate()
+        .any(|(i, &c)| c == b'%' && macro_token(&text[i..]).is_some())
+}
+
 fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: &[u8], depth: i32) {
     let macros = out.macros;
     while !s.is_empty() && out.text.len() < EXPAND_LIMIT {
@@ -404,7 +424,10 @@ fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: 
             .find(|m| m.text(c"name").to_bytes() == name)
         {
             let value = custom.text(c"value").to_bytes();
-            if depth < 4 {
+            if let Some(text) = floor_text(custom, level) {
+                // Floor text is literal. It cannot refer to other macros.
+                append_text(&mut out.text, text.to_bytes());
+            } else if depth < 4 {
                 expand_part(out, plan, level, value, depth + 1);
             } else {
                 append_text(&mut out.text, value);
@@ -1942,6 +1965,39 @@ mod tests {
             output.as_bytes(),
             format!("{}%x%%x%%x%", "Q".repeat(count)).as_bytes()
         );
+    }
+
+    #[test]
+    fn floor_text_replaces_defaults_in_direct_and_nested_uses() {
+        let plan = json::Owned::from_bytes(
+            br#"{"settings":{"textMacros":[
+            {"name":"trim","value":"%wood% trim"},
+            {"name":"wood","value":"Oak","floorText":{"up":"100% %trim%","blank":""}}]},
+            "annotations":[{"id":"n","kind":"note","levelId":"up","text":"Use %trim%"}]}"#,
+        )
+        .unwrap();
+        let p = plan.view();
+        let text = |level: &CStr| expanded_text(p, level, c"%wood%/%trim%");
+        assert_eq!(text(c"up").as_c_str(), c"100% %trim%/100% %trim% trim");
+        for level in [c"", c"main", c"UP", c"blank"] {
+            assert_eq!(text(level).as_c_str(), c"Oak/Oak trim");
+        }
+        assert_eq!(
+            note_content(PlanRef::empty(), p, p.field(c"annotations").at(0)).as_c_str(),
+            c"Use 100% %trim% trim"
+        );
+        let rows = annotation_rows(p, PlanRef::empty(), PlanRef::empty());
+        assert_eq!(rows.view().at(0).text(c"text"), c"Use 100% %trim% trim");
+    }
+
+    #[test]
+    fn macro_references_are_told_apart_from_percentages() {
+        for text in ["%a%", "5%x.1%", "%%name%", "é %_b%"] {
+            assert!(has_macro_token(text.as_bytes()), "{text}");
+        }
+        for text in ["", "%", "100%", "5% of 10%", "%9%", "%%"] {
+            assert!(!has_macro_token(text.as_bytes()), "{text}");
+        }
     }
 
     #[test]

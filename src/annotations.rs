@@ -604,6 +604,173 @@ pub unsafe extern "C" fn note_inline(o: *mut Json) -> bool {
     true
 }
 
+// The same detail may be on several sheets. Link to the placed frame's
+// stable ID so renumbering, reordering and relinking keep the callout live.
+enum Destination<'a> {
+    Sheet(usize, PlanRef<'a>, Option<PlanRef<'a>>),
+    View(PlanRef<'a>),
+    Missing,
+}
+
+fn destination<'a>(drawing: PlanRef<'a>, note: PlanRef<'_>) -> Option<Destination<'a>> {
+    if !note.is(c"kind", c"callout") {
+        return None;
+    }
+    let view = note.text(c"linkView");
+    if !view.is_empty() {
+        let row = drawing.field(c"layerSets").find_id(view);
+        return Some(if row.is_null() {
+            Destination::Missing
+        } else {
+            Destination::View(row)
+        });
+    }
+    let frame = note.text(c"linkFrame");
+    let page = note.text(c"linkPage");
+    if frame.is_empty() && page.is_empty() {
+        return None;
+    }
+    for (i, sheet) in drawing.property(c"layout.sheets").children().enumerate() {
+        if !frame.is_empty() {
+            let item = sheet.field(c"items").find_id(frame);
+            if is_detail(item) {
+                return Some(Destination::Sheet(i, sheet, Some(item)));
+            }
+        } else if sheet.id() == page {
+            return Some(Destination::Sheet(i, sheet, None));
+        }
+    }
+    Some(Destination::Missing)
+}
+
+fn page_label(index: usize, sheet: PlanRef<'_>) -> CString {
+    let number = sheet.text(c"number");
+    if number.is_empty() {
+        CString::new((index + 1).to_string()).unwrap_or_default()
+    } else {
+        number.to_owned()
+    }
+}
+
+pub(crate) fn callout_reference(
+    drawing: PlanRef<'_>,
+    note: PlanRef<'_>,
+) -> Option<(CString, CString)> {
+    match destination(drawing, note)? {
+        Destination::Sheet(i, sheet, item) => {
+            let number = item.map_or_else(CString::default, |row| {
+                detail_number(row.text(c"detailNumber"))
+            });
+            Some((number, page_label(i, sheet)))
+        }
+        Destination::View(_) => None,
+        Destination::Missing => Some((CString::default(), c"?".to_owned())),
+    }
+}
+
+/// # Safety
+/// Run after picking on the editor thread. Only owned IDs cross a view switch.
+pub(crate) unsafe fn follow_callout() -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let note = drawing.field(c"annotations").resolve_child(app().sel.get());
+    match destination(drawing, note) {
+        Some(Destination::Sheet(_, sheet, _)) => {
+            let key = sheet.id().to_owned();
+            unsafe { open_sheet_key(&key) }
+        }
+        Some(Destination::View(row)) => {
+            let key = row.id().to_owned();
+            unsafe { crate::browsers::activate_layer_set(&key) };
+            true
+        }
+        _ => false,
+    }
+}
+
+fn callout_choices(
+    drawing: PlanRef<'_>,
+    note: PlanRef<'_>,
+    mut draft: PlanEdit<'_>,
+) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    rows.edit().append_owned(named_choice(c"", c"No link"));
+    let mut selected = CString::default();
+    let mut add = |field: &CStr, id: &CStr, label: &CStr| {
+        if id.is_empty() {
+            return;
+        }
+        let key = bounded_label(&[field, c"/", id], 1024);
+        if key.count_bytes() != field.count_bytes() + 1 + id.count_bytes() {
+            return;
+        }
+        if note.is(field, id) {
+            selected = key.clone();
+        }
+        rows.edit().append_owned(named_choice(&key, label));
+    };
+    for view in drawing.field(c"layerSets").children() {
+        add(
+            c"linkView",
+            view.id(),
+            &bounded_label(&[c"Plan   ", view.text(c"name")], 240),
+        );
+    }
+    for (i, sheet) in drawing.property(c"layout.sheets").children().enumerate() {
+        let number = page_label(i, sheet);
+        add(
+            c"linkPage",
+            sheet.id(),
+            &bounded_label(&[&number, c"   ", sheet.text(c"name")], 240),
+        );
+        for item in sheet
+            .field(c"items")
+            .children()
+            .filter(|&row| is_detail(row))
+        {
+            let label = bounded_label(
+                &[
+                    c"Detail   ",
+                    item.text(c"detailNumber"),
+                    c" / ",
+                    &number,
+                    c"   ",
+                    item.text(c"title"),
+                ],
+                240,
+            );
+            add(c"linkFrame", item.id(), &label);
+        }
+    }
+    if matches!(destination(drawing, note), Some(Destination::Missing)) {
+        selected = c"missing".to_owned();
+        rows.edit()
+            .append_owned(named_choice(&selected, c"Missing destination"));
+    }
+    draft.set_text(c"_destination", &selected);
+    rows
+}
+
+fn save_destination(mut draft: PlanEdit<'_>) {
+    if !draft.view().has(c"_destination") {
+        return;
+    }
+    let selected = draft.view().text(c"_destination").to_owned();
+    draft.unset(c"_destination");
+    if selected.as_c_str() == c"missing" {
+        return;
+    }
+    for field in [c"linkPage", c"linkFrame", c"linkView"] {
+        let value = selected
+            .to_bytes()
+            .strip_prefix(field.to_bytes())
+            .and_then(|v| v.strip_prefix(b"/"))
+            .and_then(|id| CString::new(id).ok());
+        if value.is_some() || draft.view().has(field) {
+            draft.set_text(field, &value.unwrap_or_default());
+        }
+    }
+}
+
 /// The controls only refer to the private draft and detached choice lists.
 /// The caller can release every borrow of the drawing before Windows opens.
 fn note_fields(
@@ -825,19 +992,7 @@ fn note_fields(
             .range(48., 0.1, 12000.);
     }
     if callout {
-        let mut pages = json::Owned::empty_array();
-        pages
-            .edit()
-            .append_object()
-            .set_text(c"label", c"No linked sheet");
-        for (i, sheet) in drawing.property(c"layout.sheets").children().enumerate() {
-            let prefix = CString::new(format!("{}  ", i + 1)).unwrap_or_default();
-            let text = bounded_label(&[&prefix, sheet.text(c"name")], 199);
-            let mut list = pages.edit();
-            let mut page = list.append_object();
-            page.set_text(c"label", &text);
-            page.set_text(c"id", sheet.id());
-        }
+        let pages = callout_choices(drawing, o, draft.reborrow());
         fields
             .add(wide_str!("Symbol"), c"shape", wide_str!("Shape"), CHOICE)
             .options(SHAPES);
@@ -859,8 +1014,8 @@ fn note_fields(
         fields
             .add(
                 wide_str!("Symbol"),
-                c"linkPage",
-                wide_str!("Link lower text to sheet"),
+                c"_destination",
+                wide_str!("Link to plan, sheet or detail"),
                 CHOICE,
             )
             .items(pages);
@@ -959,7 +1114,9 @@ fn note_inputs(drawing: PlanRef<'_>, kind: &CStr) -> u64 {
         b"text" => settings
             .field(c"textDefaults")
             .stamp(settings.field(c"textStyles").stamp(0)),
-        b"callout" => drawing.property(c"layout.sheets").stamp(0),
+        b"callout" => drawing
+            .property(c"layout.sheets")
+            .stamp(drawing.field(c"layerSets").stamp(0)),
         b"note" | b"note-schedule" => settings.field(c"noteTypes").stamp(0),
         _ => 0,
     }
@@ -983,6 +1140,7 @@ fn commit_note(
             );
         }
         b"callout" => {
+            save_destination(draft.edit());
             if !draft.view().option(c"_showHat", !o.field(c"hat").is_null()) {
                 draft.edit().unset(c"hat");
                 drawing.field(c"annotations").at(index).unset(c"hat");
@@ -1211,6 +1369,58 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
 }
 
 const MAX_MACROS: i32 = 1024;
+
+// Stage only the text fields. One flat list lets rename_references check
+// the entire size budget before changing either plan or detail notes.
+fn annotation_stamp(drawing: PlanRef<'_>) -> u64 {
+    let mut hash = drawing.field(c"annotations").stamp(0);
+    for def in drawing.field(c"cadBlockDefs").children() {
+        hash = def.field(c"texts").stamp(hash);
+    }
+    hash
+}
+
+fn annotation_draft(drawing: PlanRef<'_>) -> (u64, json::Owned) {
+    let mut rows = json::Owned::empty_array();
+    let groups = std::iter::once(drawing.field(c"annotations")).chain(
+        drawing
+            .field(c"cadBlockDefs")
+            .children()
+            .map(|d| d.field(c"texts")),
+    );
+    for source in groups.flat_map(|g| g.children()) {
+        let mut list = rows.edit();
+        let mut row = list.append_object();
+        for key in MACRO_FIELDS {
+            if !source.text(key).is_empty() {
+                row.set_text(key, source.text(key));
+            }
+        }
+    }
+    (annotation_stamp(drawing), rows)
+}
+
+fn commit_annotation_draft(mut drawing: PlanEdit<'_>, updated: PlanRef<'_>) {
+    let mut index = 0;
+    let mut apply = |mut notes: PlanEdit<'_>| {
+        for i in 0..notes.view().count() {
+            let src = updated.at(index);
+            index += 1;
+            let mut dest = notes.at(i);
+            for key in MACRO_FIELDS {
+                if src.has(key) && src.text(key) != dest.view().text(key) {
+                    dest.set_text(key, src.text(key));
+                }
+            }
+        }
+    };
+    apply(drawing.field(c"annotations"));
+    let mut defs = drawing.field(c"cadBlockDefs");
+    for i in 0..defs.view().count() {
+        apply(defs.at(i).into_field(c"texts"));
+    }
+}
+
 struct MacroBook {
     macros: json::Owned,
     original: u64,
@@ -1304,13 +1514,9 @@ impl MacroBook {
             let previous = self.macros.edit().exchange(index, entry)?;
             let old = previous.view().text(c"name");
             if old != name && valid_macro_name(old.to_bytes()) {
-                let (_, notes) = self.annotations.get_or_insert_with(|| {
-                    let source = drawing.field(c"annotations");
-                    (
-                        source.stamp(0),
-                        source.duplicate().unwrap_or_else(json::Owned::empty_array),
-                    )
-                });
+                let (_, notes) = self
+                    .annotations
+                    .get_or_insert_with(|| annotation_draft(drawing));
                 if !rename_references(notes.edit(), self.macros.edit(), old, name) {
                     // No fields have been applied. Restore the original row
                     // and keep the edit dialog open for a shorter name.
@@ -1338,11 +1544,10 @@ impl MacroBook {
         {
             return false;
         }
-        let old = drawing.view().field(c"annotations");
         if self
             .annotations
             .as_ref()
-            .is_some_and(|(stamp, _)| old.stamp(0) != *stamp)
+            .is_some_and(|(stamp, _)| annotation_stamp(drawing.view()) != *stamp)
         {
             return false;
         }
@@ -1355,15 +1560,7 @@ impl MacroBook {
         if let Some((_, updated)) = self.annotations {
             // Keep annotation identities and selection intact. Only fields
             // containing renamed references can differ in this draft.
-            let mut notes = drawing.field(c"annotations");
-            for (i, src) in updated.view().children().enumerate() {
-                let mut dest = notes.at(i as i32);
-                for key in MACRO_FIELDS {
-                    if !src.field(key).is_null() && src.text(key) != dest.view().text(key) {
-                        dest.set_text(key, src.text(key));
-                    }
-                }
-            }
+            commit_annotation_draft(drawing, updated.view());
         }
         true
     }
@@ -3793,6 +3990,73 @@ mod inline_tests {
         let book = MacroBook::read(PlanRef::empty()).unwrap();
         assert!(book.known(None, c"degree"));
         assert!(!book.known(None, c"Degree"));
+    }
+
+    #[test]
+    fn detail_references_follow_the_placed_frame_and_display_sheet_numbers() {
+        let mut p = json::Owned::from_bytes(br#"{
+            "layout":{"sheets":[
+                {"id":"a","number":"D-1","items":[{"kind":"plan","id":"x","detailId":"d","detailNumber":"1"}]},
+                {"id":"b","number":"D-4","items":[{"kind":"plan","id":"y","detailId":"d","detailNumber":"7"}]}]},
+            "layerSets":[{"id":"walls","name":"Walls"}],
+            "note":{"kind":"callout","linkFrame":"y"}
+        }"#).unwrap();
+        let mut note = p.view().field(c"note").duplicate().unwrap();
+        let reference =
+            |p: &json::Owned| callout_reference(p.view(), p.view().field(c"note")).unwrap();
+        let choices = callout_choices(p.view(), p.view().field(c"note"), note.edit());
+        assert_eq!(choices.view().count(), 6);
+        assert_eq!(note.view().text(c"_destination"), c"linkFrame/y");
+        assert_eq!(reference(&p), (c"7".to_owned(), c"D-4".to_owned()));
+        let mut page = p
+            .edit()
+            .into_field(c"layout")
+            .into_field(c"sheets")
+            .into_at(1);
+        page.set_text(c"number", c"S-42");
+        page.field(c"items").at(0).set_text(c"detailNumber", c"8");
+        assert_eq!(reference(&p), (c"8".to_owned(), c"S-42".to_owned()));
+        p.edit().field(c"layout").field(c"sheets").remove(1);
+        assert_eq!(reference(&p).1.as_c_str(), c"?");
+        note.edit().set_text(c"_destination", c"linkView/walls");
+        save_destination(note.edit());
+        assert!(matches!(
+            destination(p.view(), note.view()),
+            Some(Destination::View(_))
+        ));
+        assert!(note.view().text(c"linkFrame").is_empty());
+        note.edit().set_text(c"_destination", c"");
+        save_destination(note.edit());
+        assert!(destination(p.view(), note.view()).is_none());
+    }
+
+    #[test]
+    fn renaming_a_shared_designation_updates_each_definition_without_touching_geometry() {
+        let mut p = json::Owned::from_bytes(
+            br#"{
+            "settings":{"textMacros":[{"name":"sill","value":"Oak"}]},
+            "annotations":[{"text":"%sill%"}],
+            "cadBlockDefs":[{"texts":[{"text":"%sill% trim","at":{"x":4}}]},
+                            {"texts":[{"text":"Other"},{"text":"%sill%"}]}]
+        }"#,
+        )
+        .unwrap();
+        let mut book = MacroBook::read(p.view()).unwrap();
+        let draft = book.draft(16, Some(0)).unwrap();
+        assert_eq!(book.save(p.view(), &draft, c"trim", c"Maple"), Some(0));
+        assert!(book.commit(p.edit()));
+        let defs = p.view().field(c"cadBlockDefs");
+        let first = defs.at(0).field(c"texts").at(0);
+        assert_eq!(first.point(c"at").x, 4.);
+        assert_eq!(
+            expanded_text(p.view(), c"", first.text(c"text")).as_c_str(),
+            c"Maple trim"
+        );
+        assert_eq!(defs.at(1).field(c"texts").at(1).text(c"text"), c"%trim%");
+        assert_eq!(
+            p.view().field(c"annotations").at(0).text(c"text"),
+            c"%trim%"
+        );
     }
 
     #[test]

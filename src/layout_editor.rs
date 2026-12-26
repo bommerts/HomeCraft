@@ -1449,7 +1449,14 @@ impl SheetEditor {
                 .find(|a| command_for(library, a.id().to_bytes()) == self.tool)
                 .map_or(basic, |a| a.text(c"hint"))
         } else {
-            basic
+            let item = self.item_view();
+            if is_detail(item) {
+                c"This frame shows a live CAD detail. Alt+drag pans it. Use Properties to change its number."
+            } else if follows_plan(item) {
+                c"This view follows its layer set. Alt+drag or centering it ends the link."
+            } else {
+                basic
+            }
         };
         let dimensions = format!(
             "    {:.2} x {:.2} in    {:.0}%    {} selected\n",
@@ -1560,7 +1567,11 @@ impl SheetEditor {
             .map(|(i, scale)| {
                 sheet_caption(&[
                     scale.name.text().to_bytes(),
-                    if i < 9 { b" in per ft" } else { b"" },
+                    if imperial_scale(i) {
+                        b" in per ft"
+                    } else {
+                        b""
+                    },
                 ])
             })
             .collect()
@@ -2422,14 +2433,50 @@ fn sheet_item_fields(
                     .initial(f64::from(choices.selected))
                     .items(rows);
             }
-            if kind == b"plan" {
+            let linked = follows_plan(item);
+            if is_detail(item) {
+                fields
+                    .add(
+                        wide_str!("Item"),
+                        c"detailId",
+                        wide_str!("CAD detail"),
+                        CHOICE,
+                    )
+                    .items(DrawingSources::read(drawing, item).rows);
+                fields.add(
+                    wide_str!("Item"),
+                    c"detailNumber",
+                    wide_str!("Detail number"),
+                    LABEL,
+                );
+                fields.add(
+                    wide_str!("Item"),
+                    c"overlay",
+                    wide_str!("Transparent background"),
+                    CHECK_BOX,
+                );
+            } else if kind == b"plan" && (linked || has_saved_views(drawing)) {
+                fields.add(
+                    wide_str!("Item"),
+                    c"followView",
+                    wide_str!("Follow the layer set's saved view"),
+                    CHECK_BOX,
+                );
+            }
+            if kind == b"plan" && !linked {
                 let levels = drawing
                     .field(c"levels")
                     .duplicate()
                     .unwrap_or_else(json::Owned::empty_array);
                 fields
-                    .add(wide_str!("Item"), c"levelId", wide_str!("Floor"), CHOICE)
+                    .add(wide_str!("Item"), c"levelId", if is_detail(item) {
+                        wide_str!("Floor for designations")
+                    } else {
+                        wide_str!("Floor")
+                    }, CHOICE)
                     .items(levels);
+            }
+            if kind == b"plan" {
                 fields
                     .add(
                         wide_str!("Item"),
@@ -2449,19 +2496,21 @@ fn sheet_item_fields(
                 fields
                     .add(wide_str!("Item"), c"scale", wide_str!("Scale"), CHOICE)
                     .initial(4.0)
-                    .options(VIEW_SCALES);
-                fields.add(
-                    wide_str!("Item"),
-                    c"cx",
-                    wide_str!("View center X"),
-                    DISTANCE,
-                );
-                fields.add(
-                    wide_str!("Item"),
-                    c"cy",
-                    wide_str!("View center Y"),
-                    DISTANCE,
-                );
+                    .options(ITEM_SCALES);
+                if !linked {
+                    fields.add(
+                        wide_str!("Item"),
+                        c"cx",
+                        wide_str!("View center X"),
+                        DISTANCE,
+                    );
+                    fields.add(
+                        wide_str!("Item"),
+                        c"cy",
+                        wide_str!("View center Y"),
+                        DISTANCE,
+                    );
+                }
             } else {
                 fields
                     .add(
@@ -2516,7 +2565,12 @@ fn sheet_item_fields(
             fields
                 .add(wide_str!("Item"), c"shape", wide_str!("Shape"), CHOICE)
                 .options(c"circle=Circle|split=Split circle|box=Box|hexagon=Hexagon");
-            fields.add(wide_str!("Item"), c"text", wide_str!("Main text"), LABEL);
+            let label = if item.text(c"linkFrame").is_empty() {
+                wide_str!("Main text").as_slice()
+            } else {
+                wide_str!("Detail number (edit to unlink)").as_slice()
+            };
+            fields.add(wide_str!("Item"), c"text", label, LABEL);
             fields.add(wide_str!("Item"), c"sub", wide_str!("Lower text"), LABEL);
             fields
                 .add(
@@ -2528,7 +2582,7 @@ fn sheet_item_fields(
                 .range(0.35, 0.05, 4.0);
         }
         b"dim" => {
-            fields.add(wide_str!("Item"),c"measure",wide_str!("Measure at scale"),CHOICE).options(c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20");
+            fields.add(wide_str!("Item"),c"measure",wide_str!("Measure at scale"),CHOICE).options(c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20|1-1/2=1-1/2 in per foot|3=3 in per foot|6=6 in per foot|12=12 in per foot (full size)|1:10|1:5|1:2|1:1=1:1 (full size)");
             fields
                 .add(
                     wide_str!("Item"),
@@ -2652,6 +2706,11 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
     let Some(mut draft) = e.item_view().duplicate() else {
         return;
     };
+    let linked_number = (!draft.view().text(c"linkFrame").is_empty())
+        .then(|| section_label(e.items(), draft.view()));
+    if let Some(number) = &linked_number {
+        draft.edit().set_text(c"text", number);
+    }
     let Some(document) = (unsafe { DocumentMark::capture() }) else {
         return;
     };
@@ -2662,6 +2721,8 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
         b"text" if cmd == LY_EDIT => unsafe { edit_note_text(e.owner, draft.as_mut_ptr(), false) },
         _ => {
             let previous = draft.view().text(c"levelId").to_owned();
+            sync_plan_view(&mut draft.edit(), unsafe { PlanRef::from_raw(plan()) });
+            let before = e.item_view().duplicate();
             let (mut fields, sources) =
                 sheet_item_fields(unsafe { PlanRef::from_raw(plan()) }, draft.view());
             let options = Inspector {
@@ -2688,7 +2749,24 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
                 }
                 draft.edit().unset(c"_sourceView");
             }
-            if draft.view().is(c"kind", c"plan") {
+            let before = before
+                .as_ref()
+                .map_or_else(PlanRef::empty, json::Owned::view);
+            if is_detail(before) {
+                let drawing = unsafe { PlanRef::from_raw(plan()) };
+                finish_detail(draft.edit(), before, drawing);
+            } else if draft.view().is(c"kind", c"plan") {
+                if !finish_plan_link(draft.edit(), before, unsafe { PlanRef::from_raw(plan()) }) {
+                    unsafe {
+                        warning(
+                            e.owner,
+                            wide_ptr!("This layer set has no saved view to follow. The other changes were kept."),
+                        )
+                    };
+                    if !valid() {
+                        return;
+                    }
+                }
                 let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
                 if levels.find_id(&previous).is_null() || !draft.view().is(c"levelId", &previous) {
                     update_floor_title(draft.edit(), levels, &previous, true);
@@ -2698,6 +2776,9 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
         }
     };
     if accepted && valid() {
+        if linked_number.is_some_and(|number| !draft.view().is(c"text", &number)) {
+            draft.edit().unset(c"linkFrame");
+        }
         e.items_edit().at(index).replace_contents(draft);
     }
 }
@@ -2808,12 +2889,11 @@ impl SheetEditor {
         }
         choose_one(self, -1);
         let prefix = if self.page < 0 { b'm' } else { b'i' };
-        for (slot, mut row) in items.edit().take_rows().into_iter().enumerate() {
+        rekey_sheet_items(items.edit(), prefix);
+        for (slot, row) in items.edit().take_rows().into_iter().enumerate() {
             let index = count + slot as i32;
-            row.edit().unset(c"id");
             let mut list = self.items_edit();
             let mut added = list.append_object();
-            added.set_text(c"id", &entity_name(prefix));
             added.merge(row);
             let position = add(added.view().xy(), delta);
             added.set_xy(position);
@@ -3075,6 +3155,9 @@ fn camera_index(key: &CStr) -> Option<i32> {
 const LIVE_STYLES: &CStr =
     c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines";
 const VIEW_SCALES:&CStr=c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20";
+/// Every scale, for placed views and dimensions.
+const ITEM_SCALES:&CStr=c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20|1-1/2=1-1/2 in per foot|3=3 in per foot|6=6 in per foot|12=12 in per foot (full size)|1:10|1:5|1:2|1:1=1:1 (full size)";
+const DETAIL_SCALES:&CStr=c"auto=Fit to sheet|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20|1-1/2=1-1/2 in per foot|3=3 in per foot|6=6 in per foot|12=12 in per foot (full size)|1:10|1:5|1:2|1:1=1:1 (full size)";
 const AUTO_SCALES:&CStr=c"auto=Fit to sheet|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3083,6 +3166,77 @@ enum SendSource {
     Elevation,
     View,
     Camera { ortho: bool },
+}
+
+const SAVED_VIEW: &[u8] = b"set:";
+const DETAIL_VIEW: &[u8] = b"detail:";
+
+fn prefixed(prefix: &[u8], text: &CStr) -> CString {
+    CString::new([prefix, text.to_bytes()].concat()).unwrap()
+}
+
+fn has_saved_views(drawing: PlanRef<'_>) -> bool {
+    drawing
+        .field(c"layerSets")
+        .children()
+        .any(|set| SavedPlanView::read(drawing, set.id()).is_some())
+}
+
+/// Layer sets whose saved position still names a floor.
+fn saved_view_choices(mut rows: PlanEdit<'_>, drawing: PlanRef<'_>) {
+    for set in drawing.field(c"layerSets").children() {
+        if SavedPlanView::read(drawing, set.id()).is_some() {
+            rows.append_owned(named_choice(
+                &prefixed(SAVED_VIEW, set.id()),
+                &prefixed(b"Linked view: ", set.text(c"name")),
+            ));
+        }
+    }
+}
+
+/// The plan forms use one list for an ordinary floor, a linked view or a
+/// CAD detail. It is left out when only a floor can be sent.
+fn plan_choices(drawing: PlanRef<'_>) -> json::Owned {
+    let mut rows = json::Owned::empty_array();
+    rows.edit()
+        .append_owned(named_choice(c"floor", c"Floor plan (chosen below)"));
+    saved_view_choices(rows.edit(), drawing);
+    for def in drawing.field(c"cadBlockDefs").children() {
+        rows.edit().append_owned(named_choice(
+            &prefixed(DETAIL_VIEW, def.id()),
+            &prefixed(b"CAD detail: ", detail_name(def)),
+        ));
+    }
+    rows
+}
+
+/// Turn the chosen plan row into the fields used to build its frame.
+/// False means its source has been removed.
+fn resolve_plan_choice(mut options: PlanEdit<'_>, drawing: PlanRef<'_>) -> bool {
+    let key = options.view().text(c"view").to_owned();
+    options.unset(c"followView");
+    options.unset(c"detailId");
+    if let Some(set) = key.to_bytes().strip_prefix(SAVED_VIEW) {
+        let set = CString::new(set).unwrap();
+        let Some(saved) = SavedPlanView::read(drawing, &set) else {
+            return false;
+        };
+        options.set_flag(c"followView", true);
+        options.set_text(c"layerSetId", &set);
+        options.set_text(c"levelId", &saved.level);
+    } else if let Some(def) = key.to_bytes().strip_prefix(DETAIL_VIEW) {
+        let def = CString::new(def).unwrap();
+        if drawing.field(c"cadBlockDefs").find_id(&def).is_null() {
+            return false;
+        }
+        options.set_text(c"detailId", &def);
+        // Details have their own scale choice, since floor scales are too small.
+        if options.view().has(c"detailScale") {
+            let scale = options.view().text(c"detailScale").to_owned();
+            options.set_text(c"scale", &scale);
+        }
+    }
+    true
 }
 
 impl SendSource {
@@ -3107,7 +3261,9 @@ impl SendSource {
     }
     fn remember(self, values: PlanRef<'_>) {
         let mut last = LAST_SEND.get();
-        if matches!(self, Self::Plan | Self::Camera { ortho: true }) {
+        // The next floor plan should not start at a detail's scale.
+        let detail = values.has(c"detailId");
+        if !detail && matches!(self, Self::Plan | Self::Camera { ortho: true }) {
             last.scale = fixed_text(values.text(c"scale"));
         }
         if let Self::Camera { ortho } = self {
@@ -3182,12 +3338,37 @@ fn send_fields(
                     .duplicate()
                     .unwrap_or_else(json::Owned::empty_array)
             };
+            let views = plan_choices(drawing);
+            if views.view().count() > 1 {
+                options.set_text(c"view", c"floor");
+                fields
+                    .add(group, c"view", wide_str!("Plan or detail"), CHOICE)
+                    .items(views);
+            }
             fields
                 .add(group, c"levelId", wide_str!("Floor"), CHOICE)
                 .items(rows(c"levels"));
             fields
                 .add(group, c"layerSetId", wide_str!("Layer set"), CHOICE)
                 .items(rows(c"layerSets"));
+            if drawing.field(c"cadBlockDefs").count() > 0 {
+                options.set_text(c"detailNumber", &next_detail_number(layout));
+                fields.add(
+                    group,
+                    c"detailNumber",
+                    wide_str!("Detail number (CAD details)"),
+                    LABEL,
+                );
+                options.set_text(c"detailScale", c"auto");
+                fields
+                    .add(
+                        group,
+                        c"detailScale",
+                        wide_str!("Detail scale (CAD details)"),
+                        CHOICE,
+                    )
+                    .options(DETAIL_SCALES);
+            }
         }
         SendSource::Camera { .. } => {
             let label: &[u16] = if ortho {
@@ -3306,6 +3487,7 @@ fn send_page(
     }
     let mut sheet = layout.field(c"sheets").into_at(index);
     match cmd {
+        LY_PLAN if options.has(c"detailId") => sheet.set_text(c"name", c"Details"),
         LY_PLAN => sheet.set_text(c"name", &floor_title(source.text(c"name"))),
         LY_ELEVATION => sheet.set_text(c"name", c"Elevations"),
         _ => sheet.set_text(c"name", c"3D Views"),
@@ -3393,6 +3575,12 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32, editing: Option<&mut Sh
     let (fields, mut draft) = send_fields(drawing, app().level.get(), layout.view(), mode, current);
     let valid = || editing.as_ref().is_none_or(|e| e.current()) && unsafe { start.current() };
     if !unsafe { inspect_sheet_fields(owner, title, fields, &mut draft) } || !valid() {
+        return;
+    }
+    if mode == SendSource::Plan
+        && !resolve_plan_choice(draft.edit(), unsafe { PlanRef::from_raw(plan()) })
+    {
+        unsafe { warning(owner, wide_ptr!("The chosen view is no longer available.")) };
         return;
     }
     let options = draft.view();
@@ -3546,6 +3734,181 @@ fn sending_an_orthographic_camera_uses_an_elevation_only_for_lines() {
     assert_eq!(SendSource::read(LY_3D, camera.view()), SendSource::View);
 }
 
+#[cfg(test)]
+fn linked_sources() -> json::Owned {
+    json::Owned::from_bytes(
+        br#"{"activeLayerSet":"s","levels":[{"id":"a","name":"Floor 1"},{"id":"b","name":"Floor 2"}],
+            "layerSets":[{"id":"n","name":"Plain"},{"id":"s","name":"Kitchen","planPosition":{"levelId":"b","cx":100,"cy":50,"zoom":1}}],
+            "cadBlockDefs":[{"id":"d","name":"Eave"},{"id":"e","name":"Sill"},{"id":"f"}]}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn plan_forms_offer_linked_views_and_details_only_when_they_exist() {
+    let drawing = linked_sources();
+    let has = |fields: &InspectorFields, key: &CStr| fields.paths().any(|path| path == key);
+    let form = |drawing: PlanRef<'_>| {
+        send_fields(
+            drawing,
+            0,
+            PlanRef::empty(),
+            SendSource::Plan,
+            PlanRef::empty(),
+        )
+    };
+    let (fields, options) = form(drawing.view());
+    assert!(has(&fields, c"view") && has(&fields, c"detailNumber"));
+    assert!(options.view().is(c"view", c"floor") && options.view().is(c"detailNumber", c"1"));
+    let mut plain = drawing.view().duplicate().unwrap();
+    plain.edit().unset(c"cadBlockDefs");
+    plain.edit().field(c"layerSets").remove(1);
+    let (fields, options) = form(plain.view());
+    assert!(!has(&fields, c"view") && !has(&fields, c"detailNumber"));
+    assert!(!options.view().has(c"view") && !options.view().has(c"detailNumber"));
+
+    let rows = plan_choices(drawing.view());
+    let ids: Vec<_> = rows.view().children().map(|row| row.id()).collect();
+    assert_eq!(
+        ids,
+        [c"floor", c"set:s", c"detail:d", c"detail:e", c"detail:f"]
+    );
+    assert_eq!(rows.view().at(4).text(c"label"), c"CAD detail: Detail");
+
+    let item = |text: &str| json::Owned::from_bytes(text.as_bytes()).unwrap();
+    let fields = |item: &json::Owned| sheet_item_fields(drawing.view(), item.view()).0;
+    let floor = fields(&item(r#"{"kind":"plan","levelId":"a"}"#));
+    assert!(has(&floor, c"levelId") && has(&floor, c"cx") && has(&floor, c"followView"));
+    let linked = fields(&item(
+        r#"{"kind":"plan","followView":true,"layerSetId":"s"}"#,
+    ));
+    assert!(has(&linked, c"followView") && has(&linked, c"scale"));
+    assert!(!has(&linked, c"levelId") && !has(&linked, c"cx"));
+    let detail = fields(&item(r#"{"kind":"plan","detailId":"d","levelId":"a"}"#));
+    for key in [c"detailId", c"detailNumber", c"scale", c"cx", c"cy"] {
+        assert!(has(&detail, key));
+    }
+    assert!(has(&detail, c"levelId") && !has(&detail, c"followView"));
+}
+
+#[test]
+fn plan_choices_resolve_to_a_floor_a_link_or_a_detail() {
+    let drawing = linked_sources();
+    let resolve = |view: &CStr| {
+        let mut options =
+            json::Owned::from_bytes(br#"{"levelId":"a","layerSetId":"n","page":"new"}"#).unwrap();
+        options.edit().set_text(c"view", view);
+        let found = resolve_plan_choice(options.edit(), drawing.view());
+        (found, options)
+    };
+    let (found, floor) = resolve(c"floor");
+    assert!(found && !floor.view().flag(c"followView") && !floor.view().has(c"detailId"));
+    let (found, linked) = resolve(c"set:s");
+    assert!(found && linked.view().flag(c"followView"));
+    assert!(linked.view().is(c"levelId", c"b") && linked.view().is(c"layerSetId", c"s"));
+    let (found, detail) = resolve(c"detail:e");
+    assert!(found && detail.view().is(c"detailId", c"e") && detail.view().is(c"levelId", c"a"));
+    assert!(!detail.view().flag(c"followView"));
+    for key in [c"set:n", c"set:x", c"detail:x"] {
+        assert!(!resolve(key).0);
+    }
+}
+
+#[test]
+fn detail_scales_are_chosen_and_remembered_apart_from_floors() {
+    let drawing = linked_sources();
+    let saved = LAST_SEND.get();
+    let send = |view: &CStr| {
+        let mut options =
+            json::Owned::from_bytes(br#"{"scale":"1/8","detailScale":"12"}"#).unwrap();
+        options.edit().set_text(c"view", view);
+        assert!(resolve_plan_choice(options.edit(), drawing.view()));
+        SendSource::Plan.remember(options.view());
+        options
+    };
+    assert!(send(c"floor").view().is(c"scale", c"1/8"));
+    assert!(send(c"detail:d").view().is(c"scale", c"12"));
+    assert_eq!(fixed_cstr(&LAST_SEND.get().scale), c"1/8");
+    LAST_SEND.set(saved);
+
+    // Each list names every scale it offers exactly as drawings store it.
+    let ids = |list: &'static CStr| -> Vec<&'static str> {
+        list.to_str()
+            .unwrap()
+            .split('|')
+            .map(|row| row.split('=').next().unwrap())
+            .collect()
+    };
+    let names: Vec<_> = scales
+        .iter()
+        .map(|scale| scale.name.text().to_str().unwrap())
+        .collect();
+    assert_eq!(ids(ITEM_SCALES), names);
+    assert_eq!(ids(DETAIL_SCALES)[1..], names);
+    assert_eq!(ids(VIEW_SCALES), names[..13]);
+}
+
+#[test]
+fn relinking_details_keeps_the_frame_alignment_and_custom_titles() {
+    let drawing = linked_sources();
+    let mut item = json::Owned::from_bytes(
+        br#"{"kind":"plan","detailId":"d","detailNumber":"3","title":"Eave","levelId":"a","scale":"1","x":2,"y":3,"w":4,"h":5,"cx":6,"cy":7}"#,
+    )
+    .unwrap();
+    let before = item.view().duplicate().unwrap();
+    assert!(change_detail(item.edit(), drawing.view(), c"e"));
+    assert!(item.view().is(c"detailId", c"e") && item.view().is(c"title", c"Sill"));
+    for key in [c"x", c"y", c"w", c"h", c"cx", c"cy"] {
+        assert_eq!(item.view().num(key), before.view().num(key));
+    }
+    assert!(item.view().is(c"scale", c"1") && item.view().is(c"detailNumber", c"3"));
+    assert!(!change_detail(item.edit(), drawing.view(), c"gone"));
+    item.edit().set_text(c"title", c"Typical sill");
+    let before = item.view().duplicate().unwrap();
+    item.edit().set_text(c"detailId", c"d");
+    item.edit().set_text(c"detailNumber", c" 4 ");
+    finish_detail(item.edit(), before.view(), drawing.view());
+    assert!(item.view().is(c"detailId", c"d") && item.view().is(c"title", c"Typical sill"));
+    assert!(item.view().is(c"detailNumber", c"4"));
+    item.edit().set_text(c"detailId", c"gone");
+    let sources = DrawingSources::read(drawing.view(), item.view());
+    let row = sources.rows.view().at(sources.selected);
+    assert_eq!(row.text(c"label"), c"Deleted CAD detail");
+}
+
+#[test]
+fn plan_links_change_between_floors_and_saved_views() {
+    let drawing = linked_sources();
+    let mut item = json::Owned::from_bytes(
+        br#"{"kind":"plan","levelId":"a","layerSetId":"n","title":"First Floor Plan","scale":"1/8"}"#,
+    )
+    .unwrap();
+    assert!(!change_plan_source(item.edit(), drawing.view(), c"set:s"));
+    assert!(follows_plan(item.view()) && item.view().is(c"scale", c"1/8"));
+    assert!(item.view().is(c"title", c"Second Floor Plan") && item.view().num(c"cx") == 100.);
+    let sources = DrawingSources::read(drawing.view(), item.view());
+    assert_eq!(sources.rows.view().at(sources.selected).id(), c"set:s");
+
+    // Another layer set without a position cannot be followed.
+    let before = item.view().duplicate().unwrap();
+    item.edit().set_text(c"layerSetId", c"n");
+    assert!(!finish_plan_link(
+        item.edit(),
+        before.view(),
+        drawing.view()
+    ));
+    assert!(!item.view().has(c"followView") && item.view().num(c"cx") == 100.);
+
+    // An existing link survives while its saved position is missing.
+    let mut empty = drawing.view().duplicate().unwrap();
+    empty.edit().unset(c"layerSets");
+    let mut kept = before.view().duplicate().unwrap();
+    assert!(finish_plan_link(kept.edit(), before.view(), empty.view()));
+    assert!(follows_plan(kept.view()));
+    assert!(change_plan_source(kept.edit(), drawing.view(), c"a"));
+    assert!(!kept.view().has(c"followView") && kept.view().is(c"title", c"First Floor Plan"));
+}
+
 struct DrawingSources {
     rows: json::Owned,
     selected: i32,
@@ -3554,12 +3917,32 @@ struct DrawingSources {
 impl DrawingSources {
     fn read(drawing: PlanRef<'_>, item: PlanRef<'_>) -> Self {
         let mut rows = json::Owned::empty_array();
+        if is_detail(item) {
+            for def in drawing.field(c"cadBlockDefs").children() {
+                rows.edit()
+                    .append_owned(named_choice(def.id(), detail_name(def)));
+            }
+            let id = item.text(c"detailId");
+            let selected = rows.view().id_index(id).unwrap_or_else(|| {
+                rows.edit()
+                    .append_owned(named_choice(id, c"Deleted CAD detail"));
+                rows.view().count() - 1
+            });
+            return Self { rows, selected };
+        }
         if item.is(c"kind", c"plan") {
             for level in drawing.field(c"levels").children() {
                 rows.edit()
                     .append_owned(named_choice(level.id(), level.text(c"name")));
             }
-            let selected = rows.view().id_index(item.text(c"levelId")).unwrap_or(-1);
+            saved_view_choices(rows.edit(), drawing);
+            let selected = if follows_plan(item) {
+                let set = prefixed(SAVED_VIEW, item.text(c"layerSetId"));
+                rows.view().id_index(&set)
+            } else {
+                rows.view().id_index(item.text(c"levelId"))
+            }
+            .unwrap_or(-1);
             return Self { rows, selected };
         }
 
@@ -3675,6 +4058,75 @@ unsafe fn select_drawing_view(item: PlanEdit<'_>, key: &CStr) {
     change_drawing_view(item, unsafe { PlanRef::from_raw(plan()) }, key, pose)
 }
 
+/// Point a detail at another definition. Its frame, scale and offset from
+/// the block origin stay as they are. A custom title is kept.
+fn change_detail(mut item: PlanEdit<'_>, drawing: PlanRef<'_>, id: &CStr) -> bool {
+    let defs = drawing.field(c"cadBlockDefs");
+    let def = defs.find_id(id);
+    if def.is_null() {
+        return false;
+    }
+    let title = item.view().text(c"title");
+    let old = defs.find_id(item.view().text(c"detailId"));
+    let automatic = title.is_empty()
+        || title
+            .to_bytes()
+            .eq_ignore_ascii_case(detail_name(old).to_bytes());
+    item.set_text(c"detailId", id);
+    if automatic {
+        item.set_text(c"title", detail_name(def));
+    }
+    true
+}
+
+/// Apply a properties form to a detail. The new title wins when both the
+/// title and the definition were edited.
+fn finish_detail(mut item: PlanEdit<'_>, before: PlanRef<'_>, drawing: PlanRef<'_>) {
+    let number = detail_number(item.view().text(c"detailNumber"));
+    item.set_text(c"detailNumber", &number);
+    let id = item.view().text(c"detailId").to_owned();
+    if before.is(c"detailId", &id) {
+        return;
+    }
+    item.set_text(c"detailId", before.text(c"detailId"));
+    change_detail(item, drawing, &id);
+}
+
+/// Apply the link choice of a plan form. False means it was turned on, or
+/// moved to another layer set, with no saved view to follow.
+fn finish_plan_link(mut item: PlanEdit<'_>, before: PlanRef<'_>, drawing: PlanRef<'_>) -> bool {
+    if !follows_plan(item.view()) {
+        item.unset(c"followView");
+        return true;
+    }
+    // A link whose saved view went missing keeps showing its last copy.
+    if sync_plan_view(&mut item, drawing)
+        || (follows_plan(before) && before.is(c"layerSetId", item.view().text(c"layerSetId")))
+    {
+        return true;
+    }
+    item.unset(c"followView");
+    false
+}
+
+/// Link a plan frame to a floor or a saved view. Only a floor needs the
+/// drawing fitted again. A linked frame keeps its own paper scale.
+fn change_plan_source(mut item: PlanEdit<'_>, drawing: PlanRef<'_>, key: &CStr) -> bool {
+    let previous = item.view().text(c"levelId").to_owned();
+    let levels = drawing.field(c"levels");
+    let fit = !levels.find_id(key).is_null();
+    if fit {
+        item.unset(c"followView");
+        item.set_text(c"levelId", key);
+    } else if let Some(set) = key.to_bytes().strip_prefix(SAVED_VIEW) {
+        item.set_text(c"layerSetId", &CString::new(set).unwrap());
+        item.set_flag(c"followView", true);
+        sync_plan_view(&mut item, drawing);
+    }
+    update_floor_title(item, levels, &previous, false);
+    fit
+}
+
 fn update_floor_title(
     mut item: PlanEdit<'_>,
     levels: PlanRef<'_>,
@@ -3727,15 +4179,21 @@ unsafe fn relink_view(e: &mut SheetEditor) {
     {
         return;
     }
-    if floor {
-        let previous = draft.view().text(c"levelId").to_owned();
-        draft.edit().set_text(c"levelId", choice.id());
-        let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
-        update_floor_title(draft.edit(), levels, &previous, false);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let fit = if is_detail(draft.view()) {
+        if !change_detail(draft.edit(), drawing, choice.id()) {
+            return;
+        }
+        false
+    } else if floor {
+        change_plan_source(draft.edit(), drawing, choice.id())
     } else {
         unsafe { select_drawing_view(draft.edit(), choice.id()) };
+        true
+    };
+    if fit {
+        unsafe { refit_sheet_item(draft.edit()) };
     }
-    unsafe { refit_sheet_item(draft.edit()) };
     let index = e.item;
     if e.current() {
         e.items_edit().at(index).replace_contents(draft);
@@ -4229,7 +4687,14 @@ unsafe fn action(e: &mut SheetEditor, cmd: i32) {
             if e.item_index(index).is_none() {
                 return;
             }
-            let item = e.item_view();
+            // Moving the drawing by hand ends its link to a saved view.
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let Some(mut copy) = e.item_view().duplicate() else {
+                return;
+            };
+            sync_plan_view(&mut copy.edit(), drawing);
+            let level = copy.view().text(c"levelId");
+            let item = copy.view();
             let bounds = if item.is(c"kind", c"plan") {
                 unsafe { measured_sheet_extent(item) }
             } else {
@@ -4238,6 +4703,10 @@ unsafe fn action(e: &mut SheetEditor, cmd: i32) {
             if bounds.valid && e.current() {
                 let center = mul(add(bounds.lo, bounds.hi), 0.5);
                 let mut row = e.items_edit().into_at(index);
+                if follows_plan(row.view()) {
+                    row.unset(c"followView");
+                    row.set_text(c"levelId", level);
+                }
                 row.set_number(c"cx", center.x);
                 row.set_number(c"cy", center.y);
             }
@@ -4812,15 +5281,25 @@ impl SheetEditor {
     }
 }
 
-fn pan_viewport(mut item: PlanEdit<'_>, original: PlanRef<'_>, delta: V) {
+/// Panning a linked frame starts at its live position and ends the link.
+fn pan_viewport(mut item: PlanEdit<'_>, original: PlanRef<'_>, drawing: PlanRef<'_>, delta: V) {
+    let mut start = v(original.num(c"cx"), original.num(c"cy"));
+    if follows_plan(original) {
+        if let Some(saved) = SavedPlanView::read(drawing, original.text(c"layerSetId")) {
+            start = saved.center;
+        }
+        if follows_plan(item.view()) {
+            unlink_plan_view(&mut item, drawing);
+        }
+    }
     let d = mul(delta, divisor_of(original));
     let dy = if original.is(c"kind", c"elevation") {
         d.y
     } else {
         -d.y
     };
-    item.set_number(c"cx", original.num(c"cx") - d.x);
-    item.set_number(c"cy", original.num(c"cy") + dy);
+    item.set_number(c"cx", start.x - d.x);
+    item.set_number(c"cy", start.y + dy);
 }
 
 fn constrained_resize(original: PlanRef<'_>, handle: i32, to: V, shift: bool) -> (V, bool) {
@@ -4876,7 +5355,9 @@ unsafe fn drag_update(e: &mut SheetEditor, px: V) {
         match e.gesture {
             PAN_VIEWPORT => {
                 let Some(rows) = &e.original else { return };
-                pan_viewport(slot.edit(e.layout.edit()), rows.view().at(e.item), d);
+                let old = rows.view().at(e.item);
+                let drawing = unsafe { PlanRef::from_raw(plan()) };
+                pan_viewport(slot.edit(e.layout.edit()), old, drawing, d);
             }
             MOVE_ITEMS => {
                 let lock_x = shift && fabs(d.x) < fabs(d.y);
@@ -5182,11 +5663,30 @@ fn sheet_pan_restarts_from_the_saved_camera_and_reverses_elevation_height() {
         let mut source = json::Owned::from_bytes(br#"{"cx":5,"cy":7,"scale":"1/4"}"#).unwrap();
         source.edit().set_text(c"kind", kind);
         let mut row = source.view().duplicate().unwrap();
-        pan_viewport(row.edit(), source.view(), v(2., 1.));
-        pan_viewport(row.edit(), source.view(), v(1., 0.5));
+        pan_viewport(row.edit(), source.view(), PlanRef::empty(), v(2., 1.));
+        pan_viewport(row.edit(), source.view(), PlanRef::empty(), v(1., 0.5));
         assert_eq!(row.view().num(c"cx"), 5. - 48.);
         assert_eq!(row.view().num(c"cy"), 7. + invert * 24.);
         assert_eq!(source.view().num(c"cx"), 5.);
+    }
+}
+
+#[test]
+fn panning_a_linked_view_starts_at_the_live_position_and_ends_the_link() {
+    let drawing = json::Owned::from_bytes(
+        br#"{"levels":[{"id":"a"},{"id":"b"}],"layerSets":[{"id":"s","planPosition":{"levelId":"b","cx":100,"cy":50,"zoom":1}}]}"#,
+    )
+    .unwrap();
+    let source = json::Owned::from_bytes(
+        br#"{"kind":"plan","followView":true,"layerSetId":"s","levelId":"a","cx":5,"cy":7,"scale":"1/4"}"#,
+    )
+    .unwrap();
+    let mut row = source.view().duplicate().unwrap();
+    for _ in 0..2 {
+        pan_viewport(row.edit(), source.view(), drawing.view(), v(1., 0.5));
+        let row = row.view();
+        assert!(!follows_plan(row) && row.is(c"levelId", c"b"));
+        assert_eq!((row.num(c"cx"), row.num(c"cy")), (52., 26.));
     }
 }
 
@@ -6042,7 +6542,18 @@ fn sheet_session_excludes_nested_edits_and_owns_cancelled_drags() {
     .unwrap();
     let saved = ACTIVE_SHEET.get();
     let host = SheetHost::new(SheetEditor::new(layout, SHEETS, 0));
-    assert_eq!(SheetEditor::scale_labels().len(), 13);
+    assert_eq!(SheetEditor::scale_labels().len(), 21);
+    for (i, label) in [
+        (12, wide_str!("1:20").as_slice()),
+        (13, wide_str!("1-1/2 in per ft").as_slice()),
+        (16, wide_str!("12 in per ft").as_slice()),
+        (20, wide_str!("1:1").as_slice()),
+    ] {
+        assert_eq!(
+            wide_content(&SheetEditor::scale_labels()[i]),
+            wide_content(label)
+        );
+    }
     assert_eq!(
         wide_content(&SheetEditor::scale_labels()[0]),
         wide_content(wide_str!("1/16 in per ft"))

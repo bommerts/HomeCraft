@@ -129,11 +129,17 @@ pub(crate) fn repair_plants(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) {
     for i in 0..objects.view().count() {
         let row = objects.at(i);
         let key = row.view().text(c"catalogId");
-        if key.to_bytes().starts_with(b"plant-") {
-            let species = items.field(key).field(c"plant");
+        let species = items.field(key).field(c"plant");
+        if !species.is_null() {
             defaults.apply(row, species);
         }
     }
+}
+
+pub(crate) fn catalog_plant(owner: PlanRef<'_>) -> bool {
+    // The active scene keeps its catalog alive for the entire draw or export.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    library.field(c"items").field(owner.text(c"catalogId")).has(c"plant")
 }
 
 /// # Safety

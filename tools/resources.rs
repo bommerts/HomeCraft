@@ -36,6 +36,116 @@ mod files {
 #[path = "../src/json.rs"]
 mod json;
 
+#[path = "assemblies.rs"]
+mod assemblies;
+#[path = "casework.rs"]
+mod casework;
+#[path = "components.rs"]
+mod components;
+#[path = "finishes.rs"]
+mod finishes;
+#[path = "landscaping.rs"]
+mod landscaping;
+
+// Only the build process writes the model bank. Offsets of existing meshes
+// stay valid and generated geometry never goes into the source directory.
+thread_local! {
+    static MODELS: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(fs::read("native/models.bin").unwrap());
+}
+
+fn append_mesh(bytes: &[u8]) -> usize {
+    assert!(!bytes.is_empty() && bytes.len() % 2 == 0);
+    MODELS.with_borrow_mut(|bank| {
+        let offset = bank.len();
+        bank.extend_from_slice(bytes);
+        offset
+    })
+}
+
+// Reject a broken model at build time, before it can silently disappear in
+// the browser preview or a customer's drawing. Plants use the live generator.
+fn verify_additions(root: json::PlanRef<'_>, bank: &[u8], first: usize) {
+    let mut seen = HashSet::new();
+    let items = root.field(c"items");
+    let objects = items.count();
+    let styles = root.field(c"styles").count();
+    let finishes = root.field(c"materials").count();
+    let profiles = root.property(c"trim.profiles").count();
+    let plants = items.children().filter(|item| item.has(c"plant")).count();
+    // Keep every built-in entry reachable within the bounded browser.
+    assert!(objects + styles + finishes <= 16_384, "Library browser capacity exceeded");
+    println!("Catalog: {objects} objects ({plants} plants), {styles} styles, {finishes} materials, {profiles} trim profiles");
+    let materials: HashSet<_> = root
+        .field(c"materials")
+        .children()
+        .filter_map(|m| m.key())
+        .collect();
+    for (index, item) in items.children().enumerate() {
+        let id = item.id();
+        assert!(
+            !id.is_empty() && item.key() == Some(id) && seen.insert(id),
+            "Invalid or repeated ID {id:?}"
+        );
+        if index < first {
+            continue;
+        }
+        assert!(
+            !item.text(c"name").is_empty() && !item.text(c"category").is_empty(),
+            "Missing name or folder for {id:?}"
+        );
+        for key in [c"width", c"depth", c"height"] {
+            let size = item.num(key);
+            assert!(size.is_finite() && size > 0., "Invalid {key:?} for {id:?}");
+        }
+        if item.has(c"plant") {
+            continue;
+        }
+        assert!(
+            item.field(c"symbol").count() > 0,
+            "Missing symbol for {id:?}"
+        );
+        if root.property(c"cabinets.types").has(id) && !item.has(c"mesh") {
+            continue;
+        }
+        let mesh = item.field(c"mesh");
+        let scale = mesh.num(c"scale");
+        assert!(scale.is_finite() && scale > 0., "Invalid scale for {id:?}");
+        let n = mesh.num(c"count") as usize;
+        let triangles = mesh.num(c"triangles") as usize;
+        let offset = mesh.num(c"offset") as usize;
+        let slots = mesh.field(c"slots");
+        assert!(
+            (3..=65536).contains(&n) && (1..=20000).contains(&triangles),
+            "Invalid mesh size for {id:?}"
+        );
+        for name in slots.children().map(|slot| slot.as_text()) {
+            let slot = match name.to_bytes() {
+                b"flame-glow" => c"flame",
+                b"flameCore-glow" => c"flameCore",
+                _ => name,
+            };
+            let material = item.field(c"slots").text(slot);
+            assert!(
+                materials.contains(material),
+                "Missing {material:?} for {id:?} slot {name:?}"
+            );
+        }
+        assert!(
+            mesh.has(c"offset") && offset % 2 == 0 && offset + n * 6 + triangles * 8 <= bank.len(),
+            "Bad mesh range for {id:?}"
+        );
+        let start = offset + n * 6;
+        for face in bank[start..start + triangles * 8].chunks_exact(8) {
+            let value = |i: usize| u16::from_le_bytes([face[i], face[i + 1]]) as usize;
+            assert!(
+                value(0) < n && value(2) < n && value(4) < n && value(6) < slots.count() as usize,
+                "Bad triangle for {id:?}"
+            );
+        }
+    }
+}
+
 #[link(name = "cabinet")]
 extern "system" {
     fn CreateCompressor(algorithm: u32, alloc: *const c_void, handle: *mut *mut c_void) -> i32;
@@ -169,6 +279,17 @@ unsafe fn merge(pack: &Compressor, out: &Path) -> *mut Json {
         json::copy(sources),
     );
     json::drop(stock);
+    let mut catalog = json::PlanEdit::from_raw(root);
+    let first = catalog.view().field(c"items").count() as usize;
+    finishes::extend(catalog.reborrow());
+    casework::extend(catalog.reborrow());
+    assemblies::extend(catalog.reborrow());
+    components::extend(catalog.reborrow());
+    landscaping::extend(catalog.reborrow());
+    MODELS.with_borrow(|bank| {
+        verify_additions(catalog.view(), bank, first);
+        fs::write(out.join("catalog-models.bin"), bank).unwrap();
+    });
     root
 }
 
@@ -219,6 +340,12 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
         i += 1;
     }
     let mut catalog = Vec::new();
+    assert!(
+        queue.len() <= 1_000_000 && pool.len() <= 32 * 1024 * 1024,
+        "Catalog exceeds loader limits ({} nodes, {} string bytes)",
+        queue.len(),
+        pool.len()
+    );
     word(&mut catalog, queue.len());
     word(&mut catalog, index_entries);
     word(&mut catalog, pool.len());
@@ -241,6 +368,15 @@ pub fn build(out: &Path) {
     }
     println!("cargo:rerun-if-changed=src/json.rs");
     println!("cargo:rerun-if-changed=tools/resources.rs");
+    for module in [
+        "assemblies",
+        "casework",
+        "components",
+        "finishes",
+        "landscaping",
+    ] {
+        println!("cargo:rerun-if-changed=tools/{module}.rs");
+    }
     println!("cargo:rerun-if-env-changed=RC");
     let pack = Compressor::new();
     unsafe {

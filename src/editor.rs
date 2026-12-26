@@ -2125,7 +2125,10 @@ unsafe fn run_edit_command(command: i32) -> Option<bool> {
                     return None;
                 }
                 editor.clear_selection();
-                Some(true)
+                let switched = PlanViewSwitch::capture(PlanRef::from_raw(p));
+                changed(true);
+                switched.finish();
+                None
             }
             _ if (WALL_TYPES..LAYER_SETS).contains(&command) => Some(assign_wall_type(
                 PlanRef::from_raw(scene_library().data),
@@ -6250,6 +6253,153 @@ pub unsafe fn switch_editor_floor(index: i32) {
     }
 }
 
+/// The floor, pan and zoom that a saved plan view can return to. The zoom
+/// is stored for 96 dots per inch, so the view looks the same on another
+/// display.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlanPosition {
+    pub(crate) level: CString,
+    pub(crate) center: [f64; 2],
+    pub(crate) zoom: f64,
+}
+
+impl PlanPosition {
+    /// The position of the plan now, or none if it has no floor yet.
+    pub(crate) fn capture(editor: &App, drawing: PlanRef<'_>) -> Option<Self> {
+        let floor = drawing.field(c"levels").at(editor.level.get());
+        Self {
+            level: floor.id().to_owned(),
+            center: [editor.center.get().x, editor.center.get().y],
+            zoom: editor.zoom.get() * 96.0 / f64::from(ui_dpi()),
+        }
+        .checked()
+    }
+
+    /// The position stored with a layer set. A set without one, or with a
+    /// damaged one, only changes the layers.
+    pub(crate) fn read(set: PlanRef<'_>) -> Option<Self> {
+        let saved = set.field(c"planPosition");
+        let number = |key| saved.number(key, f64::NAN);
+        Self {
+            level: saved.text(c"levelId").to_owned(),
+            center: [number(c"cx"), number(c"cy")],
+            zoom: number(c"zoom"),
+        }
+        .checked()
+    }
+
+    fn checked(self) -> Option<Self> {
+        let usable = !self.level.is_empty()
+            && self.center.iter().all(|c| c.abs() <= 1e9)
+            && self.zoom.is_finite()
+            && self.zoom > 0.0;
+        usable.then_some(self)
+    }
+
+    pub(crate) fn store(&self, mut set: PlanEdit<'_>) {
+        set.replace_object(c"planPosition");
+        let mut saved = set.field(c"planPosition");
+        saved.set_text(c"levelId", &self.level);
+        saved.set_number(c"cx", self.center[0]);
+        saved.set_number(c"cy", self.center[1]);
+        saved.set_number(c"zoom", self.zoom);
+    }
+}
+
+/// A switch to another saved plan view. It is captured once the drawing
+/// names the new view, and finished after that edit is published.
+pub(crate) struct PlanViewSwitch {
+    instance: u32,
+    key: CString,
+}
+
+impl PlanViewSwitch {
+    pub(crate) fn capture(drawing: PlanRef<'_>) -> Self {
+        Self {
+            instance: app().doc.get().instance,
+            key: drawing.text(c"activeLayerSet").to_owned(),
+        }
+    }
+
+    /// False if the edit was rejected, or if another drawing was opened or
+    /// another view chosen since.
+    fn current(&self, drawing: PlanRef<'_>) -> bool {
+        on_editor_thread()
+            && !drawing.is_null()
+            && app().doc.get().instance == self.instance
+            && drawing.is(c"activeLayerSet", &self.key)
+    }
+
+    /// Where the view is stored, and the row of its floor if that exists.
+    fn target(&self, drawing: PlanRef<'_>) -> Option<(PlanPosition, Option<i32>)> {
+        if !self.current(drawing) {
+            return None;
+        }
+        let set = drawing.field(c"layerSets").find_id(&self.key);
+        let position = PlanPosition::read(set)?;
+        let floor = drawing.field(c"levels").id_index(&position.level);
+        Some((position, floor))
+    }
+
+    /// Show the floor, pan and zoom stored with the view. Zoom Back returns
+    /// to the earlier pan and zoom. The layers stay switched without moving
+    /// the plan if the floor is gone.
+    ///
+    /// # Safety
+    /// Run on the editor thread with nothing borrowed from the drawing.
+    #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+    pub(crate) unsafe fn finish(self) {
+        // SAFETY: the open drawing is live, and only owned values and a
+        // row number leave each of these reads.
+        let target = || self.target(unsafe { PlanRef::from_raw(plan()) });
+        let Some((_, floor)) = target() else {
+            return;
+        };
+        if floor.is_none() {
+            // SAFETY: the text is static and nothing is borrowed.
+            unsafe {
+                notice(wide_ptr!(
+                    "The floor saved with this plan view no longer exists. The layers were switched, but the plan was not moved. Use Manage Saved Views to update or detach the saved position."
+                ))
+            };
+            return;
+        }
+        let editor = app();
+        let showing_plan = || editor.view.get() == PLAN_VIEW && view_active() == 0;
+        if !showing_plan() {
+            // SAFETY: the view changes with nothing borrowed.
+            unsafe { show_view(PLAN_VIEW) };
+        }
+        // A view change can run other commands, so find the floor again.
+        let Some((_, Some(index))) = target() else {
+            return;
+        };
+        if !showing_plan() {
+            return;
+        }
+        if index != editor.level.get() {
+            // SAFETY: the floor changes with nothing borrowed.
+            unsafe { switch_editor_floor(index) };
+        }
+        let Some((position, Some(index))) = target() else {
+            return;
+        };
+        if !showing_plan() || index != editor.level.get() {
+            return;
+        }
+        // SAFETY: the zoom history and its menu belong to this thread.
+        unsafe { remember_zoom() };
+        editor.center.set(v(position.center[0], position.center[1]));
+        editor.zoom.set(clamp(
+            position.zoom * f64::from(ui_dpi()) / 96.0,
+            0.002,
+            80.0,
+        ));
+        // SAFETY: only invalidates the live views of this editor.
+        unsafe { redraw() };
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PointerDispatch {
     tool_generation: u64,
@@ -7672,6 +7822,9 @@ unsafe fn open_double_click(editor: &App) {
             editor.mouse.get(),
             pick(editor.mouse.get()),
         ));
+        if follow_callout() {
+            return;
+        }
         if with_selected(|row| row.is(c"kind", c"text")) && note_inline(editor.sel.get()) {
             return;
         }
@@ -9182,6 +9335,88 @@ mod handler_tests {
         assert!(plan.view().is(c"activeLayerSet", c"framing"));
         assert!(!activate_layer_set(plan.edit(), 2));
         assert!(plan.view().is(c"activeLayerSet", c"framing"));
+    }
+
+    const VIEWS: &[u8] = br#"{"levels":[{"id":"L1"},{"id":"L2"}],"activeLayerSet":"placed",
+        "layerSets":[{"id":"plain"},
+        {"id":"placed","planPosition":{"levelId":"L2","cx":40,"cy":-7.5,"zoom":2}},
+        {"id":"lost","planPosition":{"levelId":"gone","cx":1,"cy":1,"zoom":1}},
+        {"id":"damaged","planPosition":{"levelId":"L2","cx":1,"zoom":0}}]}"#;
+
+    #[test]
+    fn a_plan_position_ignores_the_display_scale_and_rejects_damage() {
+        let mut plan = json::Owned::from_bytes(VIEWS).unwrap();
+        let editor = fresh_editor(SELECT_TOOL);
+        editor.dpi.set(192);
+        editor.level.set(1);
+        editor.zoom.set(5.0);
+        editor.center.set(v(3.0, 4.0));
+        let position = PlanPosition::capture(&editor, plan.view()).unwrap();
+        assert_eq!((position.level.as_c_str(), position.zoom), (c"L2", 2.5));
+        position.store(plan.edit().field(c"layerSets").at(0));
+        let sets = plan.view().field(c"layerSets");
+        assert_eq!(PlanPosition::read(sets.at(0)), Some(position));
+        assert!(PlanPosition::read(sets.at(3)).is_none());
+        editor.level.set(9);
+        assert!(PlanPosition::capture(&editor, plan.view()).is_none());
+        editor.dpi.set(96);
+        editor.level.set(0);
+    }
+
+    #[test]
+    fn switching_a_connected_view_restores_it_and_records_the_old_zoom() {
+        with_test_editor(|| {
+            let mut plan = json::Owned::from_bytes(VIEWS).unwrap();
+            let editor = fresh_editor(SELECT_TOOL);
+            let doc = Document {
+                plan: plan.as_mut_ptr(),
+                ..editor.doc.get()
+            };
+            let _document = TemporaryCell::new(&editor.doc, doc);
+            let camera = || (pair(editor.center.get()), editor.zoom.get());
+            let switch = |plan: &mut json::Owned, index| {
+                assert!(activate_layer_set(plan.edit(), index));
+                PlanViewSwitch::capture(plan.view())
+            };
+
+            // A plain or damaged set leaves the view alone.
+            for index in [0, 3] {
+                // SAFETY: this thread owns the document and no view is held.
+                unsafe { switch(&mut plan, index).finish() };
+                assert_eq!((camera(), editor.level.get()), (((0.0, 0.0), 1.0), 0));
+            }
+
+            let placed = switch(&mut plan, 1);
+            // SAFETY: as above.
+            unsafe { placed.finish() };
+            assert_eq!((camera(), editor.level.get()), (((40.0, -7.5), 2.0), 1));
+            assert_eq!(editor.zoom_entries().len(), 1);
+            assert!(editor.previous_zoom());
+            assert_eq!(camera(), ((0.0, 0.0), 1.0));
+
+            // Another drawing or another view retires the switch.
+            let stale = switch(&mut plan, 1);
+            editor.doc.set(Document {
+                instance: doc.instance + 1,
+                ..doc
+            });
+            // SAFETY: as above.
+            unsafe { stale.finish() };
+            editor.doc.set(doc);
+            let stale = switch(&mut plan, 1);
+            switch(&mut plan, 0);
+            // SAFETY: as above.
+            unsafe { stale.finish() };
+            assert_eq!(camera(), ((0.0, 0.0), 1.0));
+
+            // A missing floor has a position but no row to show.
+            let lost = switch(&mut plan, 2);
+            assert!(matches!(lost.target(plan.view()), Some((_, None))));
+        });
+        // The floor change made the temporary rooms of this plan current.
+        // SAFETY: this thread's editor has no reader of them.
+        unsafe { replace_editor_faces(&app(), None) };
+        app().level.set(0);
     }
 
     #[test]

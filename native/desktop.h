@@ -732,7 +732,7 @@ enum Command {
     CAM_ISO_PREV,
     CAM_ISO_NEXT,
     CAM_LOWER,
-    LIBRARY_ITEM = 6000
+    LIBRARY_ITEM = 12000
 };
 typedef struct {
     double width, height;

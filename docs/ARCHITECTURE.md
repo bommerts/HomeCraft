@@ -120,10 +120,18 @@ the editor releases its resources. Check the thread ownership rules in
 ## Offline resources
 
 `build.rs` invokes `tools/resources.rs` to combine the 365 original catalog
-items with 1,510 stock items and their credits. It shares the editor's JSON
-parser, stores repeated strings once and compresses the stock meshes
-individually. The Windows resource compiler embeds the resulting data,
-original model bank, icons and dialogs in the EXE using `native/resources.rc`.
+items with 1,510 stock items and their credits. The generators in `tools/`
+add 1,433 meshes, 162 configurable cabinet presets, 72 plant species,
+2,652 materials and 365 trim profiles. They append geometry to a build
+copy of the model bank, preserving the original offsets. Plans store
+catalog IDs. The build checks IDs, material references and triangle
+indices before embedding the catalog.
+
+The resource builder shares the editor's JSON parser, stores repeated
+strings once and compresses the stock meshes individually. The Windows
+resource compiler embeds the data, combined model bank, icons and dialogs
+in the EXE using `native/resources.rc`. The browser accepts up to 16,384
+entries and renders thumbnails on demand into a 256-entry cache.
 
 `src/files.rs` unpacks stock geometry on demand. Each thread caches up to
 64 meshes or 1 MiB of mesh data, whichever limit comes first. A reference

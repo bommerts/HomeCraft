@@ -1210,6 +1210,8 @@ enum PlanViewAction {
     Rename,
     Reset,
     Delete,
+    Connect,
+    Detach,
     Switch(i32),
 }
 
@@ -1220,7 +1222,9 @@ impl PlanViewAction {
             1 => Some(Self::Rename),
             2 => Some(Self::Reset),
             3 => Some(Self::Delete),
-            4.. => Some(Self::Switch(index - 4)),
+            4 => Some(Self::Connect),
+            5 => Some(Self::Detach),
+            6.. => Some(Self::Switch(index - 6)),
             _ => None,
         }
     }
@@ -1244,11 +1248,13 @@ impl PlanViewAction {
     }
 
     /// Return the undo description and whether this changes the selection.
+    /// Only a new or connected view stores the position.
     fn apply(
         self,
         mut drawing: PlanEdit<'_>,
         index: i32,
         name: &CStr,
+        position: Option<&PlanPosition>,
     ) -> Option<(&'static CStr, bool)> {
         let sets = drawing.view().field(c"layerSets");
         let row = sets.at(index);
@@ -1272,6 +1278,9 @@ impl PlanViewAction {
                 fresh.replace(c"overrides", layers);
                 let key = fresh.view().id().to_owned();
                 fresh.set_text(c"name", name);
+                if let Some(position) = position {
+                    position.store(fresh);
+                }
                 drawing.set_text(c"activeLayerSet", &key);
                 (c"New plan view", false)
             }
@@ -1293,7 +1302,10 @@ impl PlanViewAction {
                 (c"Reset layer visibility", false)
             }
             Self::Delete => {
-                if sets.count() < 2 {
+                if sets.count() < 2
+                    || linked_plan_frames(drawing.view(), row.id()) != 0
+                    || linked_plan_callouts(drawing.view(), row.id()) != 0
+                {
                     return None;
                 }
                 let current = drawing.view().is(c"activeLayerSet", row.id());
@@ -1303,6 +1315,18 @@ impl PlanViewAction {
                     drawing.set_text(c"activeLayerSet", &first);
                 }
                 (c"Delete plan view", current)
+            }
+            Self::Connect => {
+                position?.store(drawing.field(c"layerSets").at(index));
+                (c"Save plan view position", false)
+            }
+            Self::Detach => {
+                // A linked frame would fall back to its own older position.
+                if !row.has(c"planPosition") || linked_plan_frames(drawing.view(), row.id()) != 0 {
+                    return None;
+                }
+                drawing.field(c"layerSets").at(index).unset(c"planPosition");
+                (c"Detach plan view position", false)
             }
             Self::Switch(i) => {
                 let target = sets.at(i);
@@ -1318,11 +1342,41 @@ impl PlanViewAction {
     }
 }
 
-fn view_choices(sets: PlanRef<'_>) -> ChoicePrompt {
+/// Count the layout frames that follow a saved plan view, on every page
+/// and on the master page.
+fn linked_plan_frames(drawing: PlanRef<'_>, key: &CStr) -> usize {
+    let layout = drawing.field(c"layout");
+    layout
+        .field(c"sheets")
+        .children()
+        .map(|sheet| sheet.field(c"items"))
+        .chain([layout.field(c"master")])
+        .flat_map(|items| items.children())
+        .filter(|item| {
+            item.is(c"kind", c"plan") && item.flag(c"followView") && item.is(c"layerSetId", key)
+        })
+        .count()
+}
+
+/// Count the callouts in the plan that open a saved plan view.
+fn linked_plan_callouts(drawing: PlanRef<'_>, key: &CStr) -> usize {
+    drawing
+        .field(c"annotations")
+        .children()
+        .filter(|note| !key.is_empty() && note.is(c"linkView", key))
+        .count()
+}
+
+fn view_choices(drawing: PlanRef<'_>) -> ChoicePrompt {
+    let sets = drawing.field(c"layerSets");
+    let connected = sets
+        .find_id(drawing.text(c"activeLayerSet"))
+        .has(c"planPosition");
     let mut choices = Vec::new();
-    let mut add = |name: &CStr, hint: &CStr| {
-        choices.push(ListChoice::new(name, hint, choices.len() as i32, true));
+    let mut add_if = |name: &CStr, hint: &CStr, enabled: bool| {
+        choices.push(ListChoice::new(name, hint, choices.len() as i32, enabled));
     };
+    let mut add = |name: &CStr, hint: &CStr| add_if(name, hint, true);
     add(
         c"Copy the active layer set...",
         c"Start a new saved plan view with the current visibility.",
@@ -1339,8 +1393,29 @@ fn view_choices(sets: PlanRef<'_>) -> ChoicePrompt {
         c"Delete the active layer set...",
         c"Keep at least one saved plan view.",
     );
+    if connected {
+        add(
+            c"Update floor, pan and zoom",
+            c"Replace the saved position with the current floor, pan and zoom.",
+        );
+    } else {
+        add(
+            c"Save floor, pan and zoom",
+            c"Return to the current floor, pan and zoom when switching to the active plan view.",
+        );
+    }
+    add_if(
+        c"Detach floor, pan and zoom",
+        c"Keep the active plan view, but stop moving to its saved position.",
+        connected,
+    );
     for set in sets.children() {
-        add(set.text(c"name"), c"Switch to this saved plan view.");
+        let hint = if set.has(c"planPosition") {
+            c"Switch to this saved plan view and its floor, pan and zoom."
+        } else {
+            c"Switch to this saved plan view."
+        };
+        add_if(set.text(c"name"), hint, true);
     }
     ChoicePrompt::new(
         wide_str!("Saved Plan Views"),
@@ -1357,7 +1432,7 @@ unsafe fn layer_presets() {
     let Some(mark) = (unsafe { PropertyMark::capture() }) else {
         return;
     };
-    let prompt = view_choices(unsafe { PlanRef::from_raw(plan()) }.field(c"layerSets"));
+    let prompt = view_choices(unsafe { PlanRef::from_raw(plan()) });
     let choice = unsafe { prompt.show(null_mut()) };
     if let Some(action) = PlanViewAction::choice(choice) {
         if unsafe { mark.current() } {
@@ -1395,13 +1470,48 @@ unsafe fn change_set(action: PlanViewAction, key: &CStr) {
             draft.edit().set_text(c"name", &action.initial_name(&name));
             let mut fields = InspectorFields::default();
             fields.add(wide_str!("View"), c"name", wide_str!("Name"), LABEL);
+            if matches!(action, PlanViewAction::Copy { .. }) {
+                fields.add(
+                    wide_str!("View"),
+                    c"connect",
+                    wide_str!("Save floor, pan and zoom"),
+                    CHECK_BOX,
+                );
+            }
             if !unsafe { fields.edit(wide_str!("Saved Plan View"), &mut draft) } {
                 return;
             }
         }
+        PlanViewAction::Detach if linked_plan_frames(drawing, key) != 0 => {
+            // SAFETY: the text is static. Nothing read from the drawing
+            // is used after the message.
+            unsafe {
+                notice(wide_ptr!(
+                    "Linked layout frames follow this saved position. Unlink those frames first so each one keeps its latest position, then detach the view."
+                ))
+            };
+            return;
+        }
         PlanViewAction::Delete => {
             if count < 2 {
                 unsafe { notice(wide_ptr!("Keep at least one plan view.")) };
+                return;
+            }
+            let link = if linked_plan_frames(drawing, key) != 0 {
+                Some(wide_ptr!(
+                    "Linked layout frames use this saved plan view. Unlink or delete those frames before deleting the view."
+                ))
+            } else if linked_plan_callouts(drawing, key) != 0 {
+                Some(wide_ptr!(
+                    "Callouts in the plan link to this saved plan view. Change or remove those links before deleting the view."
+                ))
+            } else {
+                None
+            };
+            if let Some(message) = link {
+                // SAFETY: the text is static. Nothing read from the
+                // drawing is used after the message.
+                unsafe { notice(message) };
                 return;
             }
             let mut title = [0; 320];
@@ -1432,18 +1542,40 @@ unsafe fn change_set(action: PlanViewAction, key: &CStr) {
     let Some(index) = owner.locate(unsafe { PlanRef::from_raw(plan()) }) else {
         return;
     };
+    let wanted = matches!(action, PlanViewAction::Connect) || draft.view().flag(c"connect");
+    let position = if wanted {
+        let position = PlanPosition::capture(&app(), unsafe { PlanRef::from_raw(plan()) });
+        if position.is_none() {
+            unsafe {
+                notice(wide_ptr!(
+                    "The current floor, pan and zoom could not be saved."
+                ))
+            };
+            return;
+        }
+        position
+    } else {
+        None
+    };
     let Some((label, clear)) = action.apply(
         unsafe { PlanEdit::from_raw(plan()) },
         index,
         draft.view().text(c"name"),
+        position.as_ref(),
     ) else {
         return;
     };
+    let switched = matches!(action, PlanViewAction::Switch(_))
+        .then(|| PlanViewSwitch::capture(unsafe { PlanRef::from_raw(plan()) }));
     if clear {
         app().clear_selection();
     }
     app().action.set(fixed_text(label));
     unsafe { changed(true) };
+    if let Some(switched) = switched {
+        // SAFETY: the edit is published and nothing is borrowed.
+        unsafe { switched.finish() };
+    }
 }
 
 /// # Safety
@@ -1484,23 +1616,148 @@ fn saved_view_copies_own_their_overrides_and_deleting_the_last_view_is_rejected(
     let copy = PlanViewAction::Copy { suggest_name: true };
     assert_eq!(copy.initial_name(c"Main").as_c_str(), c"Main Copy");
     assert_eq!(
-        copy.apply(plan.edit(), 0, c"Another"),
+        copy.apply(plan.edit(), 0, c"Another", None),
         Some((c"New plan view", false))
     );
-    assert!(PlanViewAction::Reset.apply(plan.edit(), 1, c"").is_some());
+    assert!(PlanViewAction::Reset
+        .apply(plan.edit(), 1, c"", None)
+        .is_some());
     let sets = plan.view().field(c"layerSets");
     assert!(sets.at(0).field(c"overrides").flag(c"walls"));
     assert_eq!(sets.at(1).field(c"overrides").count(), 0);
     assert_eq!(plan.view().text(c"activeLayerSet"), sets.at(1).id());
     assert!(PlanViewAction::Switch(2)
-        .apply(plan.edit(), 1, c"")
+        .apply(plan.edit(), 1, c"", None)
         .is_none());
     assert_eq!(
-        PlanViewAction::Delete.apply(plan.edit(), 1, c""),
+        PlanViewAction::Delete.apply(plan.edit(), 1, c"", None),
         Some((c"Delete plan view", true))
     );
     assert!(plan.view().is(c"activeLayerSet", c"a"));
-    assert!(PlanViewAction::Delete.apply(plan.edit(), 0, c"").is_none());
+    assert!(PlanViewAction::Delete
+        .apply(plan.edit(), 0, c"", None)
+        .is_none());
+}
+
+#[test]
+fn a_saved_position_is_stored_only_when_asked_and_can_be_detached() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{"activeLayerSet":"a","layerSets":[{"id":"a","name":"Main","overrides":{}}]}"#,
+    )
+    .unwrap();
+    let position = |floor: &CStr, x| PlanPosition {
+        level: floor.to_owned(),
+        center: [x, -2.5],
+        zoom: 3.,
+    };
+    let copy = PlanViewAction::Copy { suggest_name: true };
+    let before = plan.view().field(c"layerSets").at(0).stamp(0);
+    assert!(copy.apply(plan.edit(), 0, c"Plain", None).is_some());
+    assert!(copy
+        .apply(plan.edit(), 0, c"Placed", Some(&position(c"L1", 1.)))
+        .is_some());
+    let sets = plan.view().field(c"layerSets");
+    assert_eq!(sets.at(0).stamp(0), before);
+    assert!(!sets.at(1).has(c"planPosition"));
+    let saved = sets.at(2).field(c"planPosition");
+    assert_eq!((saved.count(), saved.text(c"levelId")), (4, c"L1"));
+    assert_eq!(
+        [c"cx", c"cy", c"zoom"].map(|key| saved.num(key)),
+        [1., -2.5, 3.]
+    );
+    // A copy of a connected view starts out unconnected.
+    assert!(copy.apply(plan.edit(), 2, c"Again", None).is_some());
+    let sets = plan.view().field(c"layerSets");
+    assert!(!sets.at(3).has(c"planPosition"));
+
+    let connect = PlanViewAction::Connect;
+    assert!(connect.apply(plan.edit(), 2, c"", None).is_none());
+    assert_eq!(
+        connect.apply(plan.edit(), 2, c"", Some(&position(c"L2", 9.))),
+        Some((c"Save plan view position", false))
+    );
+    let row = plan.view().field(c"layerSets").at(2);
+    assert_eq!(PlanPosition::read(row), Some(position(c"L2", 9.)));
+    let detach = PlanViewAction::Detach;
+    assert!(detach.apply(plan.edit(), 2, c"", None).is_some());
+    assert!(detach.apply(plan.edit(), 2, c"", None).is_none());
+    let row = plan.view().field(c"layerSets").at(2);
+    assert!(!row.has(c"planPosition") && row.is(c"name", c"Placed"));
+    assert!(matches!(
+        PlanViewAction::choice(6),
+        Some(PlanViewAction::Switch(0))
+    ));
+}
+
+#[test]
+fn a_saved_view_opened_by_a_callout_cannot_be_deleted() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{"activeLayerSet":"a","layerSets":[{"id":"a"},{"id":"b"},{"id":"c"}],
+        "annotations":[{"id":"n","linkView":"b"},{"id":"m","linkPage":"c"},{"id":"o"}]}"#,
+    )
+    .unwrap();
+    let used = [c"a", c"b", c"c", c""].map(|key| linked_plan_callouts(plan.view(), key));
+    assert_eq!(used, [0, 1, 0, 0]);
+    let delete = PlanViewAction::Delete;
+    assert!(delete.apply(plan.edit(), 1, c"", None).is_none());
+    assert_eq!(plan.view().field(c"layerSets").count(), 3);
+    assert!(delete.apply(plan.edit(), 2, c"", None).is_some());
+    plan.edit().field(c"annotations").at(0).unset(c"linkView");
+    assert!(delete.apply(plan.edit(), 1, c"", None).is_some());
+}
+
+#[test]
+fn a_position_followed_by_a_linked_frame_cannot_be_detached() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{"activeLayerSet":"a","layerSets":[
+        {"id":"a","planPosition":{"levelId":"L1","cx":1,"cy":2,"zoom":3}}],
+        "annotations":[{"id":"n","linkView":"a"}],
+        "layout":{"sheets":[{"items":[{"kind":"plan","followView":true,"layerSetId":"a"}]}]}}"#,
+    )
+    .unwrap();
+    let detach = PlanViewAction::Detach;
+    let before = plan.view().stamp(0);
+    assert!(detach.apply(plan.edit(), 0, c"", None).is_none());
+    assert_eq!(plan.view().stamp(0), before);
+    // A callout only opens the view, so it does not hold the position.
+    plan.edit()
+        .field(c"layout")
+        .field(c"sheets")
+        .at(0)
+        .field(c"items")
+        .at(0)
+        .set_flag(c"followView", false);
+    assert!(detach.apply(plan.edit(), 0, c"", None).is_some());
+    assert!(!plan.view().field(c"layerSets").at(0).has(c"planPosition"));
+}
+
+#[test]
+fn a_saved_view_used_by_a_linked_frame_cannot_be_deleted() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{"activeLayerSet":"a","layerSets":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}],
+        "layout":{"master":[{"kind":"plan","followView":true,"layerSetId":"c"}],
+        "sheets":[{"items":[]},{"items":[
+            {"kind":"plan","layerSetId":"a"},
+            {"kind":"plan","followView":false,"layerSetId":"a"},
+            {"kind":"view3d","followView":true,"layerSetId":"a"},
+            {"kind":"plan","followView":true,"layerSetId":"b"},
+            {"kind":"plan","followView":true,"layerSetId":"b"}]}]}}"#,
+    )
+    .unwrap();
+    let used = [c"a", c"b", c"c", c"d"].map(|key| linked_plan_frames(plan.view(), key));
+    assert_eq!(used, [0, 2, 1, 0]);
+    let delete = PlanViewAction::Delete;
+    let before = plan.view().stamp(0);
+    assert!(delete.apply(plan.edit(), 1, c"", None).is_none());
+    assert!(delete.apply(plan.edit(), 2, c"", None).is_none());
+    assert_eq!(plan.view().stamp(0), before);
+    assert!(delete.apply(plan.edit(), 0, c"", None).is_some());
+    plan.edit()
+        .field(c"layout")
+        .field(c"master")
+        .at(0)
+        .set_flag(c"followView", false);
+    assert!(delete.apply(plan.edit(), 1, c"", None).is_some());
 }
 
 #[test]

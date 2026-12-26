@@ -285,6 +285,11 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cad.arcMode.tangent", CAD_ARC_TANGENT),
     (c"cad.arcMode.about", CAD_ARC_ABOUT),
     (c"cad.blockManagement", CAD_BLOCKS),
+    (c"cad.detailManagement", CAD_DETAILS),
+    (c"cad.detailDesignations", DETAIL_DESIGNATIONS),
+    (c"cad.detailSheet", DETAIL_SHEET),
+    (c"tools.projectStandards", PROJECT_STANDARDS),
+    (c"tools.stylePalettes", STYLE_PALETTES),
     (c"cad-line-arrow", CAD_ARROW),
     (c"cad-polyline", CAD_POLY),
     (c"cad-construction", CAD_GUIDE),
@@ -2889,6 +2894,29 @@ pub unsafe extern "C" fn start_variant(base: i32, cmd: i32, options: *mut Json) 
 
 #[no_mangle]
 pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
+    match cmd {
+        CAD_DETAILS => {
+            unsafe { crate::blocks::manage_details() };
+            return true;
+        }
+        DETAIL_DESIGNATIONS => {
+            unsafe { crate::designations::manage_designations() };
+            return true;
+        }
+        DETAIL_SHEET => {
+            unsafe { crate::detail_sheets::create_detail_sheet() };
+            return true;
+        }
+        PROJECT_STANDARDS => {
+            unsafe { crate::standards::manage_standards() };
+            return true;
+        }
+        STYLE_PALETTES => {
+            unsafe { crate::palettes::manage_palettes() };
+            return true;
+        }
+        _ => {}
+    }
     if layer_command(cmd) {
         return true;
     }

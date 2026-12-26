@@ -45,7 +45,9 @@ Bounds measure_output(void);
 #define ORIENTATION_CHOICES "landscape=Landscape|portrait=Portrait"
 #define SCALE_CHOICES                                                                                          \
     "1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per "    \
-    "foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20"
+    "foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|"       \
+    "1:20|1-1/2=1-1/2 in per foot|3=3 in per foot|6=6 in per foot|12=12 in per foot (full size)|"              \
+    "1:10|1:5|1:2|1:1=1:1 (full size)"
 #define MASTER_ID "__master__"
 #define SHEET_GRID 0.0625
 typedef struct {
@@ -60,7 +62,7 @@ typedef struct {
     double w, h, m, right, bottom, pad;
 } PaperFrame;
 extern const PaperSize paper[10];
-extern const DrawingScale scales[13];
+extern const DrawingScale scales[21];
 int scale_index(Json *o);
 PaperFrame sheet_frame(Json *layout, Json *s);
 void fit_item(Json *layout, Json *s, Json *o);

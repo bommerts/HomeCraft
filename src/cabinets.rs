@@ -186,7 +186,8 @@ impl ObjectDimensions {
         }
         let mut size = Self::read(spec);
         let kind = spec.text(c"type");
-        if kind == c"linen"
+        if spec.flag(c"preset")
+            || kind == c"linen"
             || matches!(
                 spec.text(c"family").to_bytes(),
                 b"vanity" | b"partition" | b"shelf"
@@ -726,14 +727,14 @@ impl<'a> CabinetUnit<'a> {
                 .windows(6)
                 .any(|s| s == b"fridge")
         };
-        let appliance = fridge(self.item);
+        let appliance = self.spec.is_null() && fridge(self.item);
         for item in self.neighbors() {
-            if appliance && item.is(c"catalogId", c"cab-fridge")
-                || self.kind == c"fridge" && fridge(item)
+            let other = Self::read(self.lookup, item);
+            if appliance && other.kind == c"fridge"
+                || self.kind == c"fridge" && other.spec.is_null() && fridge(item)
             {
                 continue;
             }
-            let other = Self::read(self.lookup, item);
             if tier_matches(c, other.body) {
                 let align = !other.spec.is_null() && fabs(cross(c.u, other.body.u)) < 0.01;
                 blocks.push(Contact::measure(
@@ -1303,7 +1304,8 @@ impl PlacementContext<'_> {
         }
         let mut angle = self.angle;
         let mut point = cursor;
-        if !wall.is_null() && !edit.view().is(c"catalogId", c"cab-island") && !self.free {
+        let kind = cabinet_spec(self.lookup.loaded, item).text(c"type");
+        if !wall.is_null() && kind != c"island" && !self.free {
             let mut normal = perp(unit(wall.direction()));
             let on = closest(cursor, wall.point(c"a"), wall.point(c"b"));
             if dot(normal, sub(cursor, on)) < 0. {
@@ -1332,8 +1334,8 @@ impl PlacementContext<'_> {
         };
         if fits
             && matches!(
-                edit.view().text(c"catalogId").to_bytes(),
-                b"cab-corner-base" | b"cab-wall-corner" | b"cab-end-base" | b"cab-shelf-end"
+                kind.to_bytes(),
+                b"corner" | b"wall-corner" | b"end" | b"shelf-end"
             )
         {
             let unit = CabinetUnit::read(self.lookup, edit.view());
@@ -3343,6 +3345,7 @@ fn same_setting(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
         NUMBER => fabs(a.scalar_number() - b.scalar_number()) < 1e-6,
         STRING => a.as_text() == b.as_text(),
         J_BOOL => a.scalar_number() == b.scalar_number(),
+        ARRAY | OBJECT => a.same_value(b),
         _ => false,
     }
 }
@@ -3359,6 +3362,10 @@ fn change_type(mut item: PlanEdit<'_>, library: PlanRef<'_>, next: PlanRef<'_>, 
             props.unset(key);
         }
     }
+    // Drop an incompatible face before applying the new preset's own front.
+    if !next.is(c"type", old.text(c"type")) {
+        props.unset(c"face");
+    }
     for d in next.field(c"defaultProps").children() {
         let Some(key) = d.key() else { continue };
         if !props.view().has(key) {
@@ -3366,9 +3373,6 @@ fn change_type(mut item: PlanEdit<'_>, library: PlanRef<'_>, next: PlanRef<'_>, 
                 props.replace(key, value);
             }
         }
-    }
-    if !next.is(c"type", old.text(c"type")) {
-        props.unset(c"face");
     }
     item.set_text(c"catalogId", next.id());
     if keep_size {
@@ -5283,6 +5287,25 @@ mod cabinet_code_tests {
         let stamp = plan.view().stamp(0);
         repair_cabinets(PlanRef::empty(), plan.edit());
         assert_eq!(plan.view().stamp(0), stamp);
+    }
+
+    #[test]
+    fn cabinet_presets_replace_stock_fronts_and_keep_custom_ones() {
+        let lib = json::Owned::from_bytes(br#"{"cabinets":{"types":{
+            "a":{"id":"a","type":"base","defaultProps":{"face":[{"doors":1}],"mat":{"door":"oak"}}},
+            "b":{"id":"b","type":"base","defaultProps":{"face":[{"doors":2}],"mat":{"door":"ash"}}},
+            "c":{"id":"c","type":"drawer","defaultProps":{"face":[{"drawers":4}]}}
+        }}}"#).unwrap();
+        let mut row = json::Owned::from_bytes(br#"{"catalogId":"a","props":{"face":[{"doors":1}],"mat":{"door":"oak"}}}"#).unwrap();
+        let types = lib.view().property(c"cabinets.types");
+        change_type(row.edit(), lib.view(), types.field(c"b"), true);
+        assert_eq!(row.view().property(c"props.face").at(0).num(c"doors"), 2.);
+        assert_eq!(row.view().property(c"props.mat").text(c"door"), c"ash");
+        row.edit().field(c"props").field(c"face").at(0).set_number(c"doors", 3.);
+        change_type(row.edit(), lib.view(), types.field(c"a"), true);
+        assert_eq!(row.view().property(c"props.face").at(0).num(c"doors"), 3.);
+        change_type(row.edit(), lib.view(), types.field(c"c"), true);
+        assert_eq!(row.view().property(c"props.face").at(0).num(c"drawers"), 4.);
     }
 
     #[test]

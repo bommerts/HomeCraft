@@ -135,19 +135,69 @@ from the Microsoft C/C++ extension.
   points and lines, hills, valleys, retaining walls, driveways, pads, contour
   lines and plants.
 
-### Stock objects
+### Connected plan views and construction details
 
-Press **Ctrl+L** to search 1,875 objects in the Library Browser. Try
+1. Frame a floor in plan view. In **Tools > Layer Settings > Manage Saved
+   Views**, copy the active layer set, name it and check **Save floor, pan
+   and zoom**. Open that view again in the Project Browser to return to
+   the same spot. Existing layer sets still work without a saved position.
+2. Choose **File > Send to Layout**. Under **Plan or detail**, pick the
+   linked view. Its sheet frame follows the floor, center and visible layers.
+   Set the print scale on the sheet. To change the saved position, use
+   **Update floor, pan and zoom** in Manage Saved Views. Panning the frame
+   directly on the sheet detaches it.
+3. Press **Shift+V** for **CAD > CAD Detail Management**. Load construction
+   detail examples or save a selection of CAD shapes and text. **Insert**
+   places a linked instance. To change the source, place an editable copy,
+   edit and select its parts, then choose **Update from selection** on the
+   original detail. Duplicate it first for an independent variation.
+4. Send a CAD detail to layout and give it a number. **Link to a different
+   view** on the frame's shortcut menu swaps the detail while keeping its
+   box, scale and alignment. Use **CAD > Text > Callout**, then **Ctrl+E**
+   on the callout to link it to a plan view, sheet or placed detail.
+   Double-click the callout to follow it. A question mark flags a broken link.
+5. Edit shared wording in **CAD > Text > Text Macro Management**. A detail
+   note containing `%trim%` uses the value of the `trim` macro. Set floor
+   overrides in **CAD > Detail Designations**. On a sheet, the detail
+   frame's floor chooses which wording appears.
+6. Use **CAD > Create Detail Sheet** for a numbered 4 by 4 grid or a
+   stacked wall section. For a first section, load all 70 example details
+   and symbols, choose **Stacked wall section**, and accept the defaults.
+   To make your own stackable section, use construction points at the
+   local origin and where the next section starts. Choose the same scale
+   for the whole stack. Individual details can use scales up to full size.
+
+Details and saved views live in the `.house` file. **Tools > Project
+Standards and Analysis** can copy details and default wording from another
+plan, add schedules and view presets, and report areas by floor and room
+type. Review the example details and adapt them to the project before use.
+
+**Tools > Style and Rendering Presets** includes ten architectural palettes
+for selected doors, windows, stairs, railings, cabinets and fixtures. Locked
+items stay unchanged. Its fourteen rendering presets can change a 3D view
+or set the plan defaults. Choose **Details** to review the settings first.
+
+### Objects and finishes
+
+Press **Ctrl+L** to search 3,542 objects, 3,028 materials and 46 opening
+styles in the Library Browser. Try `kitchen island`, `shower`, `fireplace`,
 `rocking chair`, `desk lamp` or `quaking aspen`. If a folder filter is active,
 use **Show All Folders** to search across the catalog. Select an object to
 preview it, then place it in the plan. The library works offline. Saved plans
 reference the embedded models by ID.
 
+Under **Cabinets > Configurable**, the 162 presets use the cabinet editor.
+Other new objects include closets, shelves, bath assemblies, fireplaces,
+garden structures, window accessories, railings, stair parts and mechanical,
+electrical and plumbing fixtures. A freestanding model can be resized
+and painted. For functional stairs or openings, use the building tools.
+Room trim has a separate selection of 385 molding profiles.
+
 The library includes 1,510 models adapted from the eight free
 [Sweet Home 3D collections](https://www.sweethome3d.com/import-models/)
 in release 1.9.3. These include 52 lights with editable light sources and
 25 tree models under **Exteriors > Plants > Trees > 3D Models**. Fixed plant
-models follow terrain. For seasonal appearance and growth, use the 98 species
+models follow terrain. For seasonal appearance and growth, use the 170 species
 in **Plant Chooser**. Doors, windows, stairs and cabinets labeled **(Model)**
 are freestanding objects. Use the dedicated building tools for wall openings,
 stairwells and configurable cabinets.

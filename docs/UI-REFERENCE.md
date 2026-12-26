@@ -500,13 +500,19 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |
 | CAD Block Management | → `cad.blockManagement` (rename, insert); the Edit Toolbar has Make CAD Block `cad.makeBlock` and Explode CAD Block `cad.explodeBlock` |
-| CAD Detail · CAD Detail From View · CAD Detail Management · CAD Blocks ▸ Add Insertion Point · Patterns ▸ · Current CAD Layer · Auto Detail | MISSING (skip) |
+| CAD Detail Management | `cad.detailManagement` creates, loads, edits, duplicates and places shared details |
+| Detail Designations | `cad.detailDesignations` sets floor-specific wording for shared annotations |
+| Create Detail Sheet | `cad.detailSheet` arranges details on a grid or in a section |
+| CAD Detail From View · CAD Blocks ▸ Add Insertion Point · Patterns ▸ · Current CAD Layer · Auto Detail | MISSING (skip) |
 
 ### 2.6 Tools
 
 | Item | Hotkey | Mapping |
 |---|---|---|
 | **Space Planning ▸** Space Planning · Build House | | MISSING (skip) |
+| Layer Settings ▸ Manage Saved Views | | Save or update the floor, pan and zoom for a layer set. Choose a linked view in Send to Layout to follow that position. |
+| Project Standards and Analysis | | `tools.projectStandards` reports areas, adds view presets and schedules, and transfers details and wording between plans |
+| Style and Rendering Presets | | `tools.stylePalettes` styles selected objects or changes rendering settings |
 | ——— **Active View ▸** Edit Active View… | | MISSING (cheap: Plan View Specification: GENERAL / SELECTED DEFAULTS / REFERENCE DISPLAY [M p.179]) |
 | Active View ▸ Save Active View | | MISSING (cheap) |
 | Active View ▸ Save Active View As… | | → `cameras.save` |
@@ -1103,7 +1109,7 @@ every view unless a view is named.
 | **Alt+L** | Leader Line | plan | tool `leader-line` |
 | **Shift+A** | Auto Exterior Dimensions | plan | `annotate.autoExterior` |
 | **V** | CAD Block Management | | `cad.blockManagement` |
-| **Shift+V** | CAD Detail Management | | MISSING (`cad.detailManagement`) |
+| **Shift+V** | CAD Detail Management | | `cad.detailManagement` |
 
 **Tools**
 

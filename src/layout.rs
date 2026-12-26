@@ -37,7 +37,9 @@ const PAPERS: [(&CStr, f64, f64); 10] = [
 ];
 const DEFAULT_PAPER: usize = 4;
 
-const SCALES: [(&CStr, f64); 13] = [
+/// Files store the name and the native editor uses the position. Keep the
+/// existing order and add new scales at the end.
+const SCALES: [(&CStr, f64); 21] = [
     (c"1/16", 192.0),
     (c"3/32", 128.0),
     (c"1/8", 96.0),
@@ -51,9 +53,21 @@ const SCALES: [(&CStr, f64); 13] = [
     (c"1:100", 100.0),
     (c"1:50", 50.0),
     (c"1:20", 20.0),
+    (c"1-1/2", 8.0),
+    (c"3", 4.0),
+    (c"6", 2.0),
+    (c"12", 1.0),
+    (c"1:10", 10.0),
+    (c"1:5", 5.0),
+    (c"1:2", 2.0),
+    (c"1:1", 1.0),
 ];
 const DEFAULT_SCALE: usize = 4;
 const FIRST_METRIC: usize = 9;
+const LAST_METRIC: usize = 12;
+/// Enlarged detail scales, each ending with full size.
+const LARGE_IMPERIAL: RangeInclusive<usize> = 13..=16;
+const LARGE_METRIC: RangeInclusive<usize> = 17..=20;
 
 /// Drawing kinds with their display names and layout layers.
 const KINDS: [(&CStr, &CStr, &CStr); 13] = [
@@ -93,11 +107,11 @@ pub static paper: [PaperSize; 10] = {
     out
 };
 #[no_mangle]
-pub static scales: [DrawingScale; 13] = {
+pub static scales: [DrawingScale; SCALES.len()] = {
     let mut out = [DrawingScale {
         name: StaticText::new(c""),
         divisor: 0.0,
-    }; 13];
+    }; SCALES.len()];
     let mut i = 0;
     while i < out.len() {
         let (name, divisor) = SCALES[i];
@@ -127,6 +141,38 @@ fn require_kind(target: &mut PlanEdit<'_>, name: &CStr, kind: i32) {
 
 fn new_key(item: &mut PlanEdit<'_>) {
     item.set_text(c"id", &entity_name(b'i'))
+}
+
+/// Keep a copied section's number bubbles attached to the copied frames.
+pub(crate) fn rekey_sheet_items(mut items: PlanEdit<'_>, prefix: u8) {
+    let mut moved = HashMap::new();
+    for index in 0..items.view().count() {
+        let mut item = items.at(index);
+        let id = entity_name(prefix);
+        if is_detail(item.view()) && !item.view().id().is_empty() {
+            moved.insert(item.view().id().to_owned(), id.clone());
+        }
+        item.set_text(c"id", &id);
+    }
+    for index in 0..items.view().count() {
+        let mut item = items.at(index);
+        if let Some(id) = moved.get(item.view().text(c"linkFrame")) {
+            item.set_text(c"linkFrame", id);
+        }
+    }
+}
+
+pub(crate) fn section_label(items: PlanRef<'_>, bubble: PlanRef<'_>) -> CString {
+    let id = bubble.text(c"linkFrame");
+    if id.is_empty() {
+        return bubble.text(c"text").to_owned();
+    }
+    let frame = items.find_id(id);
+    if is_detail(frame) {
+        detail_number(frame.text(c"detailNumber"))
+    } else {
+        c"?".to_owned()
+    }
 }
 
 /// Copy text and its terminator into a native buffer, cutting it to fit.
@@ -223,6 +269,11 @@ pub(crate) fn divisor_of(o: PlanRef<'_>) -> f64 {
     SCALES[scale_of(o)].1
 }
 
+/// Scales written as inches per foot. The others are metric ratios.
+pub(crate) fn imperial_scale(index: usize) -> bool {
+    index < FIRST_METRIC || LARGE_IMPERIAL.contains(&index)
+}
+
 /// A fixed scale, or none for "auto".
 fn chosen_scale(o: PlanRef<'_>) -> Option<usize> {
     (!o.is(c"scale", c"auto")).then(|| scale_of(o))
@@ -290,8 +341,158 @@ pub unsafe extern "C" fn sheet_frame(layout: *mut Json, sheet: *mut Json) -> Pap
     frame_of(PlanRef::from_raw(layout), PlanRef::from_raw(sheet))
 }
 
-fn floor_box(b: Bounds) -> V {
-    v(fmax(12.0, b.hi.x - b.lo.x), fmax(12.0, b.hi.y - b.lo.y))
+/// The plan position kept by a layer set, copied out of the drawing.
+pub(crate) struct SavedPlanView {
+    pub(crate) level: CString,
+    pub(crate) center: V,
+}
+
+impl SavedPlanView {
+    /// None when the set or its floor is gone, or no position was saved.
+    pub(crate) fn read(drawing: PlanRef<'_>, set: &CStr) -> Option<Self> {
+        if set.is_empty() {
+            return None;
+        }
+        let position = PlanPosition::read(drawing.field(c"layerSets").find_id(set))?;
+        if drawing.field(c"levels").find_id(&position.level).is_null() {
+            return None;
+        }
+        Some(Self {
+            level: position.level,
+            center: v(position.center[0], position.center[1]),
+        })
+    }
+}
+
+pub(crate) fn is_detail(o: PlanRef<'_>) -> bool {
+    o.is(c"kind", c"plan") && !o.text(c"detailId").is_empty()
+}
+
+pub(crate) fn follows_plan(o: PlanRef<'_>) -> bool {
+    o.is(c"kind", c"plan") && o.flag(c"followView") && !is_detail(o)
+}
+
+/// Copy the current saved position into a linked frame. The copy is what
+/// the frame shows if its layer set is later removed.
+pub(crate) fn sync_plan_view(o: &mut PlanEdit<'_>, drawing: PlanRef<'_>) -> bool {
+    if !follows_plan(o.view()) {
+        return false;
+    }
+    let Some(saved) = SavedPlanView::read(drawing, o.view().text(c"layerSetId")) else {
+        return false;
+    };
+    o.set_text(c"levelId", &saved.level);
+    o.set_number(c"cx", saved.center.x);
+    o.set_number(c"cy", saved.center.y);
+    true
+}
+
+/// Stop following the layer set without moving what the frame shows.
+pub(crate) fn unlink_plan_view(o: &mut PlanEdit<'_>, drawing: PlanRef<'_>) {
+    sync_plan_view(o, drawing);
+    o.unset(c"followView");
+}
+
+/// Bounds with this middle which contain all of the drawing.
+fn extent_about(b: Bounds, center: V) -> Bounds {
+    let reach = if b.valid {
+        v(
+            fmax(fabs(b.lo.x - center.x), fabs(b.hi.x - center.x)),
+            fmax(fabs(b.lo.y - center.y), fabs(b.hi.y - center.y)),
+        )
+    } else {
+        v(0.0, 0.0)
+    };
+    Bounds {
+        lo: sub(center, reach),
+        hi: add(center, reach),
+        valid: true,
+    }
+}
+
+pub(crate) fn detail_name(def: PlanRef<'_>) -> &CStr {
+    let name = def.text(c"name");
+    if name.is_empty() {
+        c"Detail"
+    } else {
+        name
+    }
+}
+
+/// Keep a detail number short enough for its title and callouts.
+pub(crate) fn detail_number(text: &CStr) -> CString {
+    let text = after_space(text.to_bytes());
+    let end = text
+        .iter()
+        .rposition(|&b| !is_space(b))
+        .map_or(0, |i| i + 1);
+    join_text(&[&text[..end.min(12)]])
+}
+
+/// One past the highest numbered detail in the layout.
+pub(crate) fn next_detail_number(layout: PlanRef<'_>) -> CString {
+    let last = once(layout.field(c"master"))
+        .chain(
+            layout
+                .field(c"sheets")
+                .children()
+                .map(|s| s.field(c"items")),
+        )
+        .flat_map(|items| items.children())
+        .filter(|&o| is_detail(o))
+        .filter_map(|o| o.text(c"detailNumber").to_str().ok()?.parse::<u32>().ok())
+        .filter(|&n| n < 99_999)
+        .max()
+        .unwrap_or(0);
+    c_string((last + 1).to_string().into_bytes())
+}
+
+/// Details do not draw a floor, but their frames still name one. Point a
+/// frame at the first floor when its own has been deleted.
+pub(crate) fn repair_detail_floors(drawing: &mut PlanEdit<'_>) {
+    let levels: Vec<CString> = drawing
+        .view()
+        .field(c"levels")
+        .children()
+        .map(|level| level.id().to_owned())
+        .collect();
+    let Some(first) = levels.first() else { return };
+    let repair = |mut items: PlanEdit<'_>| {
+        for i in 0..items.view().count() {
+            let row = items.view().at(i);
+            let level = row.text(c"levelId");
+            if is_detail(row) && !levels.iter().any(|id| id.as_c_str() == level) {
+                items.at(i).set_text(c"levelId", first);
+            }
+        }
+    };
+    let mut layout = drawing.field(c"layout");
+    repair(layout.field(c"master"));
+    let mut sheets = layout.field(c"sheets");
+    for i in 0..sheets.view().count() {
+        repair(sheets.at(i).into_field(c"items"));
+    }
+}
+
+/// The least drawing size to make room for. It is a foot, or one inch of
+/// paper at the enlarged scales so small details keep small frames.
+fn least_extent(divisor: f64) -> f64 {
+    fmin(12.0, divisor)
+}
+
+fn floor_box(b: Bounds, divisor: f64) -> V {
+    let least = least_extent(divisor);
+    v(fmax(least, b.hi.x - b.lo.x), fmax(least, b.hi.y - b.lo.y))
+}
+
+/// The paper needed for a drawing and the space around it.
+fn plan_paper(b: Bounds, divisor: f64) -> V {
+    let ext = floor_box(b, divisor);
+    v(ext.x / divisor + 0.6, ext.y / divisor + 0.6)
+}
+
+fn fits_within(size: V, room: V) -> bool {
+    size.x <= room.x + 1e-9 && size.y <= room.y + 1e-9
 }
 
 fn floor_space(b: PaperFrame, title: bool) -> V {
@@ -313,22 +514,19 @@ fn position_plan(
     let title = o.view().flag(c"showTitle");
     let room = floor_space(frame, title);
     let center = middle(drawn);
-    let ext = floor_box(drawn);
     o.set_number(c"cx", center.x);
     o.set_number(c"cy", center.y);
     let scale = scale.unwrap_or_else(|| {
         let range = if metric { FIRST_METRIC..=11 } else { 0..=4 };
         last_fit(range, |divisor| {
-            ext.x / divisor + 0.6 <= room.x + 1e-9 && ext.y / divisor + 0.6 <= room.y + 1e-9
+            fits_within(plan_paper(drawn, divisor), room)
         })
     });
     let (name, divisor) = SCALES[scale];
     o.set_text(c"scale", name);
     let size = if title {
-        v(
-            fmin(room.x, ext.x / divisor + 0.6),
-            fmin(room.y, ext.y / divisor + 0.6),
-        )
+        let size = plan_paper(drawn, divisor);
+        v(fmin(room.x, size.x), fmin(room.y, size.y))
     } else {
         room
     };
@@ -341,8 +539,66 @@ fn position_plan(
 /// The editor thread owns the drawing. Measure the detached item with
 /// the active layer overrides scoped to the measurement.
 unsafe fn place_plan(mut item: PlanEdit<'_>, frame: PaperFrame, scale: Option<usize>) {
+    sync_plan_view(&mut item, unsafe { PlanRef::from_raw(plan()) });
     let drawn = unsafe { measured_sheet_extent(item.view()) };
-    position_plan(&mut item, frame, drawn, metric_plan(), scale);
+    place_measured(&mut item, frame, drawn, metric_plan(), scale);
+}
+
+/// Details choose from more scales than floors. A linked frame is sized
+/// around the saved center, which it must keep.
+fn place_measured(
+    item: &mut PlanEdit<'_>,
+    frame: PaperFrame,
+    drawn: Bounds,
+    metric: bool,
+    scale: Option<usize>,
+) {
+    if is_detail(item.view()) {
+        let scale = scale.unwrap_or_else(|| {
+            let room = floor_space(frame, item.view().flag(c"showTitle"));
+            detail_fit(drawn, room, metric)
+        });
+        position_plan(item, frame, drawn, metric, Some(scale));
+    } else if follows_plan(item.view()) {
+        let center = v(item.view().num(c"cx"), item.view().num(c"cy"));
+        position_plan(item, frame, extent_about(drawn, center), metric, scale);
+        item.set_number(c"cx", center.x);
+        item.set_number(c"cy", center.y);
+    } else {
+        position_plan(item, frame, drawn, metric, scale);
+    }
+}
+
+/// The scales up to one inch per foot or 1:20.
+fn standard_scales(metric: bool) -> RangeInclusive<usize> {
+    if metric {
+        FIRST_METRIC..=LAST_METRIC
+    } else {
+        0..=FIRST_METRIC - 1
+    }
+}
+
+/// The largest enlarged scale that fits. Full size is left for the user
+/// to choose.
+fn enlarged_fit(metric: bool, fits: impl Fn(f64) -> bool) -> Option<usize> {
+    let large = if metric { LARGE_METRIC } else { LARGE_IMPERIAL };
+    large
+        .rev()
+        .find(|&i| SCALES[i].1 > 1.0 && fits(SCALES[i].1))
+}
+
+/// Enlarge a new detail only while it takes up to a third of the sheet each
+/// way, which leaves room to stack others beside it.
+fn detail_fit(drawn: Bounds, room: V, metric: bool) -> usize {
+    let share = mul(room, 1.0 / 3.0);
+    enlarged_fit(metric, |divisor| {
+        fits_within(plan_paper(drawn, divisor), share)
+    })
+    .unwrap_or_else(|| {
+        last_fit(standard_scales(metric), |divisor| {
+            fits_within(plan_paper(drawn, divisor), room)
+        })
+    })
 }
 
 /// # Safety
@@ -793,6 +1049,7 @@ fn clean_drawing_sheets(drawing: &mut PlanEdit<'_>, library: Option<PlanRef<'_>>
     let facts = library.map(|lib| PlanFacts::new(lib, drawing.view(), layout));
     let used = clean_layout(&mut drawing.field(c"layout"), facts.as_ref());
     remove_unused_pictures(&mut drawing.field(c"layoutImages"), &used);
+    repair_detail_floors(drawing);
 }
 
 /// # Safety
@@ -981,10 +1238,7 @@ impl PageSeed {
         let mut sheets = layout.field(c"sheets");
         let mut sheet = sheets.at(index);
         sheet.merge(self.0);
-        let mut items = sheet.field(c"items");
-        for i in 0..items.view().count() {
-            new_key(&mut items.at(i))
-        }
+        rekey_sheet_items(sheet.field(c"items"), b'i');
         sheets.move_slot(index, at);
         renumber_sheets(&mut sheets);
         true
@@ -1151,6 +1405,12 @@ pub unsafe extern "C" fn sheet_hidden(layout: *mut Json, o: *mut Json) -> bool {
 
 /// An unknown kind returns its own text, which belongs to the drawing.
 pub(crate) fn sheet_item_label(item: PlanRef<'_>) -> &CStr {
+    if is_detail(item) {
+        return c"CAD Detail";
+    }
+    if follows_plan(item) {
+        return c"Linked Plan View";
+    }
     let kind = item.text(c"kind");
     KINDS.iter().find(|k| k.0 == kind).map_or(kind, |k| k.1)
 }
@@ -1506,7 +1766,8 @@ fn resize_item(o: &mut PlanEdit<'_>, original: PlanRef<'_>, handle: i32, mut to:
         }
     }
     set_box(o, fixed, to);
-    if kind_is(o.view(), &[c"plan", c"elevation"]) {
+    // A linked frame stays centered on its saved position.
+    if kind_is(o.view(), &[c"plan", c"elevation"]) && !follows_plan(original) {
         let center = add(o.view().xy(), mul(span(o.view()), 0.5));
         let mut shift = mul(sub(center, add(pos, mul(size, 0.5))), divisor_of(original));
         if o.view().is(c"kind", c"elevation") {
@@ -1601,18 +1862,19 @@ pub unsafe extern "C" fn resize_sheet_item(
     }
 }
 
-/// The scale a dimension measures at, or 1 on paper. By default it follows
-/// the nearest scaled view, with the top one first.
-fn dimension_scale(items: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
+/// The scale a dimension measures at, or none on paper. By default it follows
+/// the nearest scaled view, with the top one first. Full size is a scale, so
+/// it still uses the drawing's length format.
+fn dimension_scale(items: PlanRef<'_>, o: PlanRef<'_>) -> Option<f64> {
     let measure = o.text(c"measure");
     if !measure.is_empty() && measure != c"auto" {
         return SCALES
             .iter()
             .find(|scale| scale.0 == measure)
-            .map_or(1.0, |scale| scale.1);
+            .map(|scale| scale.1);
     }
     let pos = add(o.xy(), mul(span(o), 0.5));
-    let mut divisor = 1.0;
+    let mut divisor = None;
     let mut best = 1.000001;
     for i in (0..items.count()).rev() {
         let view = items.at(i);
@@ -1625,7 +1887,7 @@ fn dimension_scale(items: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
         let d = dist(pos, nearest);
         if d < best {
             best = d;
-            divisor = divisor_of(view);
+            divisor = Some(divisor_of(view));
         }
         if d == 0.0 {
             break;
@@ -1640,11 +1902,9 @@ pub(crate) fn dimension_label(
     format: LengthFormat,
 ) -> std::borrow::Cow<'static, str> {
     let len = length(span(item));
-    let divisor = dimension_scale(items, item);
-    if divisor == 1. {
-        measurement_text(len, INCHES, 16, -1)
-    } else {
-        format.text(len * divisor)
+    match dimension_scale(items, item) {
+        Some(divisor) => format.text(len * divisor),
+        None => measurement_text(len, INCHES, 16, -1),
     }
 }
 
@@ -1854,7 +2114,7 @@ pub(crate) fn sheet_guide(drawing: PlanRef<'_>, level: &CStr) -> Option<(Bounds,
     let scale = scale_of(sheet);
     let frame = frame_of(layout.view(), sheet);
     let (outside, printable) = paper_outline(frame, center, SCALES[scale].1);
-    let suffix: &[u8] = if scale < FIRST_METRIC {
+    let suffix: &[u8] = if imperial_scale(scale) {
         b"\" = 1'-0\""
     } else {
         b""
@@ -1907,7 +2167,7 @@ pub unsafe extern "C" fn drawing_outline(
 pub(crate) unsafe fn print_scale_fits(drawing: PlanRef<'_>, sheet: PlanRef<'_>) -> bool {
     let space = floor_space(frame_of(print_defaults(drawing, sheet).view(), sheet), true);
     let scale = divisor_of(sheet);
-    let size = floor_box(unsafe { measured_sheet_extent(sheet) });
+    let size = floor_box(unsafe { measured_sheet_extent(sheet) }, scale);
     size.x / scale <= space.x - 0.6 && size.y / scale <= space.y - 0.6
 }
 
@@ -2697,21 +2957,32 @@ pub(crate) fn number_pages(mut sheets: PlanEdit<'_>) {
 }
 
 fn refit_plan(o: &mut PlanEdit<'_>, drawn: Bounds) {
-    let (center, ext) = if drawn.valid {
+    let linked = follows_plan(o.view());
+    let (center, ext) = if linked {
+        let center = v(o.view().num(c"cx"), o.view().num(c"cy"));
+        (center, extent(extent_about(drawn, center)))
+    } else if drawn.valid {
         (middle(drawn), extent(drawn))
     } else {
         (v(0.0, 0.0), v(600.0, 420.0))
     };
     let space = span(o.view());
-    let range = if scale_of(o.view()) >= FIRST_METRIC {
-        FIRST_METRIC..=12
-    } else {
-        0..=8
+    let current = scale_of(o.view());
+    let metric = !imperial_scale(current);
+    let fits = |divisor| {
+        let least = least_extent(divisor);
+        fmax(least, ext.x) <= (space.x - 0.4) * divisor
+            && fmax(least, ext.y) <= (space.y - 0.4) * divisor
     };
-    let best = last_fit(range, |divisor| {
-        fmax(12.0, ext.x) <= (space.x - 0.4) * divisor
-            && fmax(12.0, ext.y) <= (space.y - 0.4) * divisor
-    });
+    let large = if !is_detail(o.view()) {
+        None
+    } else if SCALES[current].1 == 1.0 && fits(1.0) {
+        // Keep full size once it has been chosen and still fits.
+        Some(current)
+    } else {
+        enlarged_fit(metric, fits)
+    };
+    let best = large.unwrap_or_else(|| last_fit(standard_scales(metric), fits));
     o.set_text(c"scale", SCALES[best].0);
     o.set_number(c"cx", center.x);
     o.set_number(c"cy", center.y);
@@ -2726,6 +2997,7 @@ pub(crate) unsafe fn refit_sheet_item(mut item: PlanEdit<'_>) {
         let drawn = unsafe { sheet_view_extent(item.view()) };
         fit_elevation(&mut item, drawn, size, metric_plan());
     } else if item.view().is(c"kind", c"plan") {
+        sync_plan_view(&mut item, unsafe { PlanRef::from_raw(plan()) });
         let drawn = unsafe { measured_sheet_extent(item.view()) };
         refit_plan(&mut item, drawn)
     }
@@ -3443,16 +3715,38 @@ pub(crate) unsafe fn place_sheet_view(
     };
     match cmd {
         LY_PLAN if !source.is_null() => {
+            let detail = options.text(c"detailId");
+            let def = unsafe { PlanRef::from_raw(plan()) }
+                .field(c"cadBlockDefs")
+                .find_id(detail);
+            if !detail.is_empty() && def.is_null() {
+                return None;
+            }
             let slot = SheetItem::append(layout.reborrow(), page.page, c"plan", None)?;
-            unsafe {
-                floor_view(
-                    slot.edit(layout),
-                    page.frame,
-                    source,
-                    options.text(c"layerSetId"),
-                    scale,
-                )
-            };
+            if !def.is_null() {
+                let mut item = slot.edit(layout);
+                item.set_text(c"detailId", detail);
+                item.set_text(
+                    c"detailNumber",
+                    &detail_number(options.text(c"detailNumber")),
+                );
+                unsafe {
+                    floor_view(
+                        item.reborrow(),
+                        page.frame,
+                        source,
+                        options.text(c"layerSetId"),
+                        scale,
+                    )
+                };
+                item.set_text(c"title", detail_name(def));
+                return Some(slot);
+            }
+            let mut item = slot.edit(layout.reborrow());
+            if options.flag(c"followView") {
+                item.set_flag(c"followView", true);
+            }
+            unsafe { floor_view(item, page.frame, source, options.text(c"layerSetId"), scale) };
             Some(slot)
         }
         LY_ELEVATION => {
@@ -4113,6 +4407,30 @@ mod tests {
             assert_eq!(scale.name.text(), name);
             assert_eq!(scale.divisor, divisor);
         }
+        let names = SCALES.map(|scale| scale.0);
+        assert_eq!(
+            names[..13],
+            [
+                c"1/16", c"3/32", c"1/8", c"3/16", c"1/4", c"3/8", c"1/2", c"3/4", c"1", c"1:200",
+                c"1:100", c"1:50", c"1:20"
+            ]
+        );
+        for (i, (name, divisor)) in SCALES.into_iter().enumerate() {
+            let text = name.to_str().unwrap();
+            assert_eq!(imperial_scale(i), !text.contains(':'));
+            if let Some(ratio) = text.strip_prefix("1:") {
+                assert_eq!(ratio.parse::<f64>().unwrap(), divisor);
+            }
+            let mut item = tree("{}");
+            item.edit().set_text(c"scale", name);
+            assert_eq!(scale_of(item.view()), i);
+        }
+        for (name, divisor) in [(c"1-1/2", 8.), (c"3", 4.), (c"6", 2.), (c"12", 1.)] {
+            assert!(SCALES[LARGE_IMPERIAL].contains(&(name, divisor)));
+        }
+        for unknown in ["{}", r#"{"scale":"9"}"#] {
+            assert_eq!(scale_of(tree(unknown).view()), DEFAULT_SCALE);
+        }
         for (size, &(id, w, h)) in paper.iter().zip(PAPERS.iter()) {
             assert_eq!(size.id.text(), id);
             assert_eq!((size.w, size.h), (w, h));
@@ -4155,6 +4473,137 @@ mod tests {
             v(item.view().num(c"cx"), item.view().num(c"cy")),
             v(240.0, 180.0),
         );
+    }
+
+    #[test]
+    fn linked_plans_copy_the_saved_view_and_survive_its_removal() {
+        let mut drawing = tree(
+            r#"{"levels":[{"id":"a"},{"id":"b"}],"layerSets":[
+                {"id":"s","planPosition":{"levelId":"b","cx":30,"cy":-8,"zoom":2}},
+                {"id":"lost","planPosition":{"levelId":"gone","cx":1,"cy":2}},
+                {"id":"part","planPosition":{"levelId":"a","cx":1}},{"id":"none"}]}"#,
+        );
+        for set in [c"", c"lost", c"part", c"none", c"unknown"] {
+            assert!(SavedPlanView::read(drawing.view(), set).is_none());
+        }
+        let mut item = tree(
+            r#"{"kind":"plan","followView":true,"layerSetId":"s","levelId":"a","scale":"1/8"}"#,
+        );
+        assert!(sync_plan_view(&mut item.edit(), drawing.view()));
+        let view = item.view();
+        assert!(view.is(c"levelId", c"b") && view.is(c"scale", c"1/8"));
+        near(v(view.num(c"cx"), view.num(c"cy")), v(30., -8.));
+        drawing.edit().unset(c"layerSets");
+        assert!(!sync_plan_view(&mut item.edit(), drawing.view()));
+        unlink_plan_view(&mut item.edit(), drawing.view());
+        assert!(!item.view().has(c"followView") && item.view().is(c"levelId", c"b"));
+        near(
+            v(item.view().num(c"cx"), item.view().num(c"cy")),
+            v(30., -8.),
+        );
+        let mut plain = tree(r#"{"kind":"plan","layerSetId":"s","levelId":"a"}"#);
+        assert!(!sync_plan_view(&mut plain.edit(), drawing.view()));
+        assert!(plain.view().is(c"levelId", c"a"));
+    }
+
+    #[test]
+    fn linked_frames_keep_their_center_when_placed_resized_or_fitted() {
+        let frame = frame_of(tree("{}").view(), tree("{}").view());
+        let drawn = area(0.0, 0.0, 480.0, 360.0);
+        let mut item =
+            tree(r#"{"kind":"plan","followView":true,"showTitle":true,"cx":100,"cy":180}"#);
+        let center = |o: &json::Owned| v(o.view().num(c"cx"), o.view().num(c"cy"));
+        place_measured(&mut item.edit(), frame, drawn, false, Some(2));
+        near(center(&item), v(100., 180.));
+        near(span(item.view()), v(760. / 96. + 0.6, 360. / 96. + 0.6));
+        assert!(item.view().is(c"scale", c"1/8"));
+        let old = item.view().duplicate().unwrap();
+        resize_item(&mut item.edit(), old.view(), 2, v(9., 9.), false);
+        near(center(&item), v(100., 180.));
+        set_span(&mut item.edit(), v(17., 9.));
+        refit_plan(&mut item.edit(), drawn);
+        near(center(&item), v(100., 180.));
+        assert!(item.view().is(c"scale", c"1/4"));
+    }
+
+    #[test]
+    fn details_fit_beyond_floor_scales_and_center_on_the_block() {
+        let frame = frame_of(tree("{}").view(), tree("{}").view());
+        let drawn = area(-20.0, 4.0, 40.0, 30.0);
+        for (metric, scale) in [(false, c"1-1/2"), (true, c"1:5")] {
+            let mut item = tree(r#"{"kind":"plan","detailId":"d","showTitle":true}"#);
+            place_measured(&mut item.edit(), frame, drawn, metric, None);
+            assert!(item.view().is(c"scale", scale));
+            near(
+                v(item.view().num(c"cx"), item.view().num(c"cy")),
+                v(0., 19.),
+            );
+        }
+        assert_eq!(detail_number(c"  A-1  ").as_c_str(), c"A-1");
+        assert_eq!(detail_number(c"12345678901234").as_c_str(), c"123456789012");
+        let layout = tree(
+            r#"{"master":[{"kind":"plan","detailNumber":"90"}],"sheets":[{"items":[
+                {"kind":"plan","detailId":"a","detailNumber":"4"},
+                {"kind":"plan","detailId":"b","detailNumber":"A7"}]}]}"#,
+        );
+        assert_eq!(next_detail_number(layout.view()).as_c_str(), c"5");
+        assert_eq!(next_detail_number(PlanRef::empty()).as_c_str(), c"1");
+    }
+
+    #[test]
+    fn detail_scales_leave_room_to_stack_and_full_size_is_manual() {
+        let large = frame_of(tree("{}").view(), tree("{}").view());
+        let small = tree(r#"{"paper":"letter"}"#);
+        let small = frame_of(tree("{}").view(), small.view());
+        let source = r#"{"kind":"plan","detailId":"d","showTitle":true}"#;
+        let placed = |frame, w, h, metric, scale| {
+            let mut item = tree(source);
+            place_measured(&mut item.edit(), frame, area(0., 0., w, h), metric, scale);
+            item
+        };
+        for (frame, w, h, inches, ratio) in [
+            (large, 3., 5., c"6", c"1:2"),
+            (large, 26., 12., c"3", c"1:5"),
+            (large, 60., 26., c"1-1/2", c"1:10"),
+            (large, 120., 96., c"1", c"1:20"),
+            (large, 480., 360., c"1/2", c"1:20"),
+            (small, 60., 26., c"1", c"1:20"),
+        ] {
+            assert!(placed(frame, w, h, false, None).view().is(c"scale", inches));
+            assert!(placed(frame, w, h, true, None).view().is(c"scale", ratio));
+        }
+        near(span(placed(large, 3., 5., false, None).view()), v(2.1, 3.1));
+        for full in [16, 20] {
+            let mut item = placed(large, 3., 5., false, Some(full));
+            assert_eq!(divisor_of(item.view()), 1.);
+            near(span(item.view()), v(3.6, 5.6));
+            refit_plan(&mut item.edit(), area(0., 0., 3., 5.));
+            assert_eq!(scale_of(item.view()), full);
+            refit_plan(&mut item.edit(), area(0., 0., 6., 10.));
+            assert_eq!(scale_of(item.view()), full - 1);
+        }
+        // Ordinary plans stay within the scales they had before.
+        for (scale, standard) in [(c"3", c"1"), (c"1/4", c"1"), (c"1:5", c"1:20")] {
+            let mut item = tree(r#"{"kind":"plan","w":9,"h":9}"#);
+            item.edit().set_text(c"scale", scale);
+            refit_plan(&mut item.edit(), area(0., 0., 3., 5.));
+            assert!(item.view().is(c"scale", standard));
+        }
+    }
+
+    #[test]
+    fn details_move_to_the_first_floor_when_theirs_is_deleted() {
+        let mut drawing = tree(
+            r#"{"levels":[{"id":"a"},{"id":"b"}],"layout":{"master":[],"sheets":[{"id":"s","items":[
+                {"id":"1","kind":"plan","detailId":"d","levelId":"gone"},
+                {"id":"2","kind":"plan","detailId":"d","levelId":"b"},
+                {"id":"3","kind":"plan","levelId":"gone"}]}]}}"#,
+        );
+        clean_drawing_sheets(&mut drawing.edit(), None);
+        let layout = drawing.view().field(c"layout");
+        let items = layout.field(c"sheets").at(0).field(c"items");
+        let floors: Vec<_> = items.children().map(|o| o.text(c"levelId")).collect();
+        assert_eq!(floors, [c"a", c"b", c"gone"]);
     }
 
     #[test]
@@ -4235,11 +4684,14 @@ mod tests {
                 {"kind":"elevation","scale":"1:20","x":4,"y":0,"w":5,"h":5},{"kind":"text"}]"#,
         );
         let scale = |source: &str| dimension_scale(items.view(), tree(source).view());
-        assert_eq!(scale(r#"{"x":1,"y":1,"w":1}"#), 48.0);
-        assert_eq!(scale(r#"{"x":4,"y":1,"w":1,"measure":"auto"}"#), 20.0);
-        assert_eq!(scale(r#"{"x":20,"y":20}"#), 1.0);
-        assert_eq!(scale(r#"{"x":1,"y":1,"measure":"page"}"#), 1.0);
-        assert_eq!(scale(r#"{"measure":"1/8"}"#), 96.0);
+        assert_eq!(scale(r#"{"x":1,"y":1,"w":1}"#), Some(48.0));
+        assert_eq!(scale(r#"{"x":4,"y":1,"w":1,"measure":"auto"}"#), Some(20.0));
+        assert_eq!(scale(r#"{"x":20,"y":20}"#), None);
+        assert_eq!(scale(r#"{"x":1,"y":1,"measure":"page"}"#), None);
+        assert_eq!(scale(r#"{"measure":"1/8"}"#), Some(96.0));
+        for full in [r#"{"measure":"12"}"#, r#"{"measure":"1:1"}"#] {
+            assert_eq!(scale(full), Some(1.0));
+        }
     }
 
     #[test]
@@ -4312,6 +4764,20 @@ mod tests {
         assert_eq!(rows.at(2).field(c"items").count(), 0);
         assert!(!rows.at(2).has(c"description"));
         assert!(PageSeed::capture(layout.view(), PlanRef::empty(), true).is_none());
+    }
+
+    #[test]
+    fn section_numbers_follow_copied_frames_and_flag_a_deleted_source() {
+        let mut items = tree(r#"[{"kind":"callout","linkFrame":"a","text":"7"},
+            {"id":"a","kind":"plan","detailId":"sill","detailNumber":"7"}]"#);
+        rekey_sheet_items(items.edit(), b'i');
+        let label = |rows: PlanRef<'_>| section_label(rows, rows.at(0));
+        assert_ne!(items.view().at(1).id(), c"a");
+        assert_eq!(label(items.view()).as_c_str(), c"7");
+        items.edit().at(1).set_text(c"detailNumber", c"A5");
+        assert_eq!(label(items.view()).as_c_str(), c"A5");
+        items.edit().remove(1);
+        assert_eq!(label(items.view()).as_c_str(), c"?");
     }
 
     #[test]

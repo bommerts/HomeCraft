@@ -427,7 +427,7 @@ unsafe extern "C" fn collect(data: *mut c_void, a: V3, b: V3, c: V3, mut color0:
         let props = owner.field(c"props");
         if props.is(c"render", c"image")
             && props.option(c"facesCamera", true)
-            && owner.text(c"catalogId").to_bytes().starts_with(b"plant-")
+            && crate::plants::catalog_plant(owner)
         {
             image = (color0 & 0xffffff) as i32 + 1;
         }
