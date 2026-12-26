@@ -19,8 +19,18 @@ See the [roadmap](ROADMAP.md) and [interface reference](docs/UI-REFERENCE.md).
 
 ## Screenshots
 
-Explore both floors of the **Two-Story Starter**. Select a plan to see its
-room dimensions, door swings, and window labels at full size.
+**Meadow House** is a copy of the **Ranch Starter** furnished with items
+from HomeCraft's library. Compare the 3D view with the floor plan and
+framing below. Select any image to view it at full size.
+
+[![3D cutaway of Meadow House showing the open kitchen, dining area, living room, and bedrooms](docs/screenshots/floor-overview.png)](docs/screenshots/floor-overview.png)
+
+| Furnished floor plan | Wall and roof framing |
+| :---: | :---: |
+| [![Meadow House floor plan with furniture, door swings, and window labels](docs/screenshots/furnished-plan.png)](docs/screenshots/furnished-plan.png) | [![Meadow House in 3D with the wall studs and roof rafters exposed](docs/screenshots/framing.png)](docs/screenshots/framing.png) |
+
+<details>
+<summary>Explore both floors of the Two-Story Starter</summary>
 
 | First floor | Second floor |
 | :---: | :---: |
@@ -29,6 +39,8 @@ room dimensions, door swings, and window labels at full size.
 To try the side-by-side view, choose **File > Templates > Built-in Plans >
 Two-Story Starter**. Press `Shift+K` to open the 3D overview, then
 `Shift+F6` to tile the views vertically.
+
+</details>
 
 ## Updates
 
