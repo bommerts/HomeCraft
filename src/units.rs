@@ -489,6 +489,18 @@ impl LengthFormat {
     pub(crate) fn text(self, x: f64) -> Cow<'static, str> {
         measurement_text(x, self.unit, self.fraction, self.places)
     }
+
+    // Do not report a measurable gap as zero at the plan's display precision.
+    pub(crate) fn difference(self, inches: f64) -> Cow<'static, str> {
+        let text = self.text(inches);
+        if inches == 0. || self.text(inches.abs()) != self.text(0.) {
+            text
+        } else if self.unit >= MM {
+            format!("{} mm", significant_text(inches * 25.4, 3)).into()
+        } else {
+            format!("{} in", significant_text(inches, 3)).into()
+        }
+    }
 }
 
 pub(crate) fn plan_length_text(plan: PlanRef<'_>, x: f64) -> Cow<'static, str> {
@@ -694,6 +706,26 @@ mod tests {
             (1e8, FEET, 64, "8333333' 4\""),
         ] {
             assert_eq!(measurement_text(inches, unit, fraction, -1), expected);
+        }
+    }
+
+    #[test]
+    fn tiny_gaps_do_not_display_as_zero() {
+        let imperial = LengthFormat {
+            unit: FEET,
+            fraction: 8,
+            places: -1,
+        };
+        let metric = LengthFormat {
+            unit: MM,
+            ..imperial
+        };
+        assert_eq!(imperial.difference(0.01), "0.01 in");
+        assert_eq!(metric.difference(0.01), "0.254 mm");
+        for units in [imperial, metric] {
+            for gap in [0., 0.25, 11., 17.5] {
+                assert_eq!(units.difference(gap), units.text(gap));
+            }
         }
     }
 

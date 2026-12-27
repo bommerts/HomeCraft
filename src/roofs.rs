@@ -126,6 +126,16 @@ fn plan_borders(
         })
         .collect();
     let inside = |index: i32| covered.get(index as usize).copied().unwrap_or(false);
+    // Room detection also labels the sides of dead-end partitions for
+    // finishes. Only edges actually walked by a room can bound a roof.
+    let mut boundary = vec![false; graph.edges().len()];
+    for i in 0..graph.rooms().len() {
+        for &half in graph.boundary_edges(i as i32) {
+            if let Some(member) = boundary.get_mut(half as usize / 2) {
+                *member = true;
+            }
+        }
+    }
     let walls: HashMap<_, _> = drawing
         .field(c"walls")
         .children()
@@ -135,9 +145,10 @@ fn plan_borders(
     graph
         .edges()
         .iter()
-        .filter_map(|edge| {
+        .zip(boundary)
+        .filter_map(|(edge, member)| {
             let left = inside(edge.left);
-            if left == inside(edge.right) {
+            if !member || left == inside(edge.right) {
                 return None;
             }
             let (index, wall) = *walls.get(&edge.wall)?;
@@ -520,16 +531,45 @@ impl<'a> RoofStyle<'a> {
         })
     }
 
-    fn options(&self, prev: Border, edge: Border, next: Border, wall: PlanRef<'_>) -> json::Owned {
+    fn gable_ends(&self, ring: &[Border]) -> Vec<bool> {
+        let n = ring.len();
+        let ends = |use_eave: bool| {
+            ring.iter()
+                .enumerate()
+                .map(|(i, &edge)| {
+                    let prev = ring[(i + n - 1) % n];
+                    let next = ring[(i + 1) % n];
+                    let d = edge_dir(edge);
+                    let before = edge_dir(prev);
+                    let after = edge_dir(next);
+                    let length = dist(edge.a, edge.b);
+                    let other = fmax(dist(prev.a, prev.b), dist(next.a, next.b));
+                    !edge.upper
+                        && edge.wall.is_some()
+                        && cross(before, d) > 0.5
+                        && cross(d, after) > 0.5
+                        && dot(before, after) < -0.95
+                        && if use_eave {
+                            dot(d, self.high).abs() < 0.1
+                        } else {
+                            length < other - 0.5
+                                || (fabs(length - other) <= 0.5 && fabs(d.y) > fabs(d.x))
+                        }
+                })
+                .collect::<Vec<_>>()
+        };
+        let candidates = ends(false);
+        // Short returns on stepped walls can hide every gable end. In that
+        // case use the convex ends across the main eave direction.
+        if self.name == c"gable" && !candidates.contains(&true) {
+            ends(true)
+        } else {
+            candidates
+        }
+    }
+
+    fn options(&self, edge: Border, end: bool, wall: PlanRef<'_>) -> json::Owned {
         let d = edge_dir(edge);
-        let before = edge_dir(prev);
-        let after = edge_dir(next);
-        let length = dist(edge.a, edge.b);
-        let other = fmax(dist(prev.a, prev.b), dist(next.a, next.b));
-        let end = cross(before, d) > 0.5
-            && cross(d, after) > 0.5
-            && dot(before, after) < -0.95
-            && (length < other - 0.5 || (fabs(length - other) <= 0.5 && fabs(d.y) > fabs(d.x)));
         let h = if edge.bearing > 0. {
             edge.bearing
         } else {
@@ -592,17 +632,11 @@ fn set_style(mut drawing: PlanEdit<'_>, ring: &[Border], name: &CStr, source: &B
     let Some(style) = RoofStyle::new(ring, name, settings) else {
         return;
     };
-    let n = ring.len();
-    for (i, &edge) in ring.iter().enumerate() {
+    for (&edge, end) in ring.iter().zip(style.gable_ends(ring)) {
         let Some(index) = edge.wall.filter(|_| !edge.upper) else {
             continue;
         };
-        let options = style.options(
-            ring[(i + n - 1) % n],
-            edge,
-            ring[(i + 1) % n],
-            walls.view().at(index),
-        );
+        let options = style.options(edge, end, walls.view().at(index));
         let d = edge_dir(edge);
         let length = dist(edge.a, edge.b);
         // One simplified edge may cover several original wall segments.
@@ -628,9 +662,19 @@ fn set_style(mut drawing: PlanEdit<'_>, ring: &[Border], name: &CStr, source: &B
                     if knee {
                         value.edit().set_flag(c"knee", true);
                     }
-                    wall.replace(c"roof", value);
+                    // Preserve settings that already match, even if their
+                    // fields were originally entered in another order.
+                    let current = wall.view().field(c"roof");
+                    if current.count() != value.view().count()
+                        || value.view().children().any(|item| {
+                            item.key()
+                                .is_some_and(|key| !current.field(key).same_value(item))
+                        })
+                    {
+                        wall.replace(c"roof", value);
+                    }
                 }
-            } else {
+            } else if wall.view().field(c"roof").count() > 0 {
                 wall.unset(c"roof");
             }
         }
@@ -899,7 +943,13 @@ impl Draft<'_> {
         planes.append_owned(plane)
     }
 
-    fn make_face(&self, planes: &mut PlanEdit<'_>, face: RoofFace, q: &mut [V]) -> bool {
+    fn make_face(
+        &self,
+        planes: &mut PlanEdit<'_>,
+        face: RoofFace,
+        q: &mut [V],
+        upper: &[RoofEdge],
+    ) -> bool {
         if q.len() > 2048 || planes.view().count() >= 4096 {
             return false;
         }
@@ -930,8 +980,99 @@ impl Draft<'_> {
             surface.base = face.start;
         }
         let plane = surface.plane(self.drawing.settings(), self.level.id(), outline);
-        self.append(planes, plane, index, face.stage)
+        if upper.is_empty() {
+            return self.append(planes, plane, index, face.stage);
+        }
+        let Some(parts) = trim_to_upper_floor(plane, upper) else {
+            return false;
+        };
+        parts.into_iter().all(|part| {
+            planes.view().count() < 4096 && self.append(planes, part, index, face.stage)
+        })
     }
+}
+
+// Subtract enclosed storeys from a sloped face. A recess can split the
+// face into several islands or leave a closed opening inside one island.
+fn trim_to_upper_floor(plane: json::Owned, upper: &[RoofEdge]) -> Option<Vec<json::Owned>> {
+    let mut all = Boundary::new();
+    let ring = plane.view().field(c"outline");
+    let mut bounds = Bounds::default();
+    for point in ring.children() {
+        grow(&mut bounds, point.xy());
+    }
+    // Most slopes are clear of the upper walls. Avoid re-cutting or rounding
+    // their outlines when the upper storey is entirely off to one side.
+    if upper.iter().all(|e| e.a.x <= bounds.lo.x)
+        || upper.iter().all(|e| e.a.x >= bounds.hi.x)
+        || upper.iter().all(|e| e.a.y <= bounds.lo.y)
+        || upper.iter().all(|e| e.a.y >= bounds.hi.y)
+    {
+        return Some(vec![plane]);
+    }
+    for i in 0..ring.count() {
+        add_edge(
+            &mut all,
+            Border {
+                a: ring.at(i).xy(),
+                b: ring.at((i + 1) % ring.count()).xy(),
+                ..Default::default()
+            },
+        );
+    }
+    for e in upper {
+        add_edge(
+            &mut all,
+            Border {
+                a: e.a,
+                b: e.b,
+                upper: true,
+                ..Default::default()
+            },
+        );
+    }
+    let mut remaining = Boundary::new();
+    if !difference(&all, &mut remaining) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut holes = Vec::new();
+    for i in 0..remaining.edge.len() {
+        if remaining.edge[i].used {
+            continue;
+        }
+        let mut q: Vec<_> = remaining
+            .take_loop(i, ROOF_EDGES as usize)?
+            .iter()
+            .map(|e| rounded_point(e.a))
+            .collect();
+        let n = q.len();
+        let size = simplify(&mut q, n as i32) as usize;
+        q.truncate(size);
+        let area = outline_area(&q);
+        if area.abs() < 1. {
+            continue;
+        }
+        let mut outline = owned_ring(q);
+        if !normalize_ring(outline.edit()) {
+            return None;
+        }
+        if area < 0. {
+            holes.push(outline);
+        } else {
+            let mut part = plane.view().duplicate()?;
+            part.edit().replace(c"outline", outline);
+            parts.push(part);
+        }
+    }
+    for hole in holes {
+        let point = hole.view().at(0).xy();
+        let part = parts
+            .iter_mut()
+            .find(|part| inside_ring(part.view().field(c"outline"), point))?;
+        part.edit().ensure_array(c"cutouts").append_owned(hole);
+    }
+    Some(parts)
 }
 
 #[repr(C)]
@@ -1342,7 +1483,7 @@ fn primary_plane(groups: &mut [i32], mut i: i32) -> i32 {
 }
 
 fn same_surface(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
-    if fabs(a.num(c"pitch") - b.num(c"pitch")) > 1e-6 {
+    if a.has(c"cutouts") || b.has(c"cutouts") || fabs(a.num(c"pitch") - b.num(c"pitch")) > 1e-6 {
         return false;
     }
     if a.num(c"pitch") < 1e-6 {
@@ -1528,10 +1669,7 @@ fn generate_region(
     d.sources.clear();
     let mut moving = false;
     let mut flat = true;
-    for (j, ring) in rings.iter().enumerate() {
-        if j != k && ring.parent != k as i32 {
-            continue;
-        }
+    for ring in std::iter::once(outer).chain(rings.iter().filter(|r| r.parent == k as i32)) {
         let start = d.edges.len();
         if ring.n < 3 || start + ring.n as usize > ROOF_EDGES as usize {
             return false;
@@ -1571,8 +1709,25 @@ fn generate_region(
         return d.flat_region(&mut planes);
     }
     let first = planes.view().count();
-    if !skeleton_faces(&d.edges, &mut |face, q| d.make_face(&mut planes, face, q)) {
-        return false;
+    if !skeleton_faces(&d.edges, &mut |face, q| {
+        d.make_face(&mut planes, face, q, &[])
+    }) {
+        // A stationary, recessed upper outline can cause the shrinking
+        // front to double back on itself. Solve the full slopes first,
+        // then cut them at those walls without changing any pitch or style.
+        let n = outer.n as usize;
+        if d.edges.len() <= n || !d.edges[n..].iter().all(|edge| edge.abut) {
+            return false;
+        }
+        while planes.view().count() > first {
+            planes.remove(planes.view().count() - 1);
+        }
+        let upper = d.edges.split_off(n);
+        if !skeleton_faces(&d.edges, &mut |face, q| {
+            d.make_face(&mut planes, face, q, &upper)
+        }) {
+            return false;
+        }
     }
     merge_slopes(planes.reborrow(), first);
     if !plain {
@@ -1757,6 +1912,10 @@ pub(crate) fn roof_above<'a>(
             || !plane.field(c"dormerId").is_null()
             || !plane.field(c"returnOf").is_null()
             || !inside_ring(plane.field(c"outline"), point)
+            || plane
+                .field(c"cutouts")
+                .children()
+                .any(|hole| inside_ring(hole, point))
         {
             continue;
         }
@@ -1895,6 +2054,35 @@ pub(crate) struct RoofBuild {
     pub(crate) fallback: bool,
 }
 
+fn roof_style(name: &CStr) -> &CStr {
+    match name.to_bytes() {
+        b"hip" | b"gable" | b"dutch" | b"shed" | b"gambrel" | b"mansard" | b"saltbox" | b"flat" => {
+            name
+        }
+        _ => c"keep",
+    }
+}
+
+// The preview and automatic rebuilds need the same room profiles and wall
+// geometry. Leave unrelated objects, images and the old roof out of this copy.
+fn roof_inputs(drawing: PlanRef<'_>) -> Option<json::Owned> {
+    let mut input = json::Owned::empty_object();
+    for key in [
+        c"walls",
+        c"wallTypes",
+        c"roomTags",
+        c"roomTypeEdits",
+        c"gableLines",
+        c"levels",
+        c"settings",
+    ] {
+        if drawing.has(key) {
+            input.edit().replace(key, drawing.field(key).duplicate()?);
+        }
+    }
+    Some(input)
+}
+
 pub(crate) fn rebuild_planes(
     library: PlanRef<'_>,
     mut drawing: PlanEdit<'_>,
@@ -1904,10 +2092,23 @@ pub(crate) fn rebuild_planes(
     if drawing.view().is_null() {
         return status;
     }
+    // An explicit style writes the wall options. A saved style is a roof-only
+    // choice, including on later automatic rebuilds and when reopening a plan.
+    let saved = roof_style(drawing.view().settings().text(c"roofBuildStyle")).to_owned();
+    let mut copy;
+    let (mut input, style) = if style == c"keep" && saved.as_c_str() != c"keep" {
+        let Some(source) = roof_inputs(drawing.view()) else {
+            return status;
+        };
+        copy = source;
+        (copy.edit(), saved.as_c_str())
+    } else {
+        (drawing.reborrow(), style)
+    };
     let mut drafts = json::Owned::empty_array();
-    let last = last_roof_level(drawing.view());
+    let last = last_roof_level(input.view());
     for index in 0..=last {
-        if drawing
+        if input
             .view()
             .field(c"levels")
             .at(index)
@@ -1917,7 +2118,7 @@ pub(crate) fn rebuild_planes(
         }
         if !build_level_roofs(
             library,
-            drawing.reborrow(),
+            input.reborrow(),
             index,
             index < last,
             drafts.edit(),
@@ -2118,79 +2319,241 @@ pub unsafe extern "C" fn change_plane(
     change_height(unsafe { PlanEdit::from_raw(o) }, key, value, lock)
 }
 
-/* Move the side of ring `q` nearest to `pos` onto the line through `p` along
-`d`, sliding its ends along the two neighbouring sides. False, with `q`
-possibly changed, when the result would flip, vanish or blow up. Needs at
-least three points. */
-fn slide_side(q: &mut [V], pos: V, p: V, d: V) -> bool {
+// Move the nearest side to the intersection of the two planes. Its ends
+// follow the neighbouring edges. Keep full precision until both sides fit.
+fn slide_side(q: &mut [V], pos: V, p: V, d: V) -> Option<usize> {
     let n = q.len();
     if n < 3 {
-        return false;
+        return None;
     }
-    let mut best: f64 = f64::INFINITY;
-    let mut k: usize = 0;
-    for i in 0..n {
-        let dx: f64 = dist(pos, closest(pos, q[i], q[(i + 1) % n]));
-        if dx < best {
-            k = i;
-            best = dx;
+    let distance = |i: usize| dist(pos, closest(pos, q[i], q[(i + 1) % n]));
+    let k = (0..n).min_by(|&i, &j| distance(i).total_cmp(&distance(j)))?;
+    let before = outline_area(q);
+    let a = q[(k + n - 1) % n];
+    let b = q[(k + 2) % n];
+    // A previous partial join may have split a long straight edge. End
+    // points already on the seam do not need a crossing with a neighbour.
+    let slide = |end, neighbour| {
+        if cross(sub(end, p), d).abs() < 1e-8 {
+            Some(end)
+        } else {
+            line_cross(neighbour, sub(end, neighbour), p, d)
         }
-    }
-    let before: f64 = outline_area(q);
-    let a: V = q[(k + n - 1) % n];
-    let b: V = q[(k + 2) % n];
-    let x: Option<V> = line_cross(a, sub(q[k], a), p, d);
-    let y: Option<V> = line_cross(b, sub(q[(k + 1) % n], b), p, d);
-    let (x, y) = match (x, y) {
-        (Some(x), Some(y)) if dist(x, y) >= 1.0f64 => (x, y),
-        _ => return false,
     };
-    q[k] = rounded_point(x);
-    q[(k + 1) % n] = rounded_point(y);
-    let area: f64 = outline_area(q);
-    area * before > 0.0f64 && fabs(area) >= 8.0f64 && fabs(area) <= fabs(before) * 50.0f64
+    let x = slide(q[k], a)?;
+    let y = slide(q[(k + 1) % n], b)?;
+    if dist(x, y) < 1. || dot(sub(y, x), sub(q[(k + 1) % n], q[k])) <= 0. {
+        return None;
+    }
+    q[k] = x;
+    q[(k + 1) % n] = y;
+    let area = outline_area(q);
+    (area * before > 0. && area.abs() >= 8. && area.abs() <= before.abs() * 50.).then_some(k)
 }
 
-fn joined_ring(plane: PlanRef<'_>, pos: V, p: V, d: V) -> Option<json::Owned> {
-    let ring = plane.field(c"outline");
-    if !(3..=2048).contains(&ring.count()) {
-        return None;
+struct JoinSide {
+    points: Vec<V>,
+    ends: [usize; 2],
+    forward: bool,
+}
+
+impl JoinSide {
+    fn new(plane: PlanRef<'_>, pos: V, p: V, d: V, infer: bool) -> Option<Self> {
+        let ring = plane.field(c"outline");
+        if !(3..=2048).contains(&ring.count()) {
+            return None;
+        }
+        let mut points: Vec<_> = ring.children().map(PlanRef::xy).collect();
+        // A selection gives us a plane, not a picked edge. Project the
+        // click onto the seam so a click deep inside cannot pull an eave
+        // across its own ridge. At the ends prefer a side along the seam.
+        let at = if infer {
+            let on_seam = add(p, mul(d, dot(sub(pos, p), d)));
+            let aligned = points
+                .iter()
+                .copied()
+                .zip(points.iter().copied().cycle().skip(1))
+                .filter(|&(x, y)| dot(unit(sub(y, x)), d).abs() > 0.95)
+                .min_by(|&(x, y), &(u, w)| {
+                    dist(on_seam, closest(on_seam, x, y))
+                        .total_cmp(&dist(on_seam, closest(on_seam, u, w)))
+                });
+            aligned.map_or(on_seam, |(a, b)| center_of(a, b))
+        } else {
+            pos
+        };
+        let k = slide_side(&mut points, at, p, d)?;
+        let mut ends = [k, (k + 1) % points.len()];
+        let along = dot(sub(points[ends[1]], points[ends[0]]), d) > 0.;
+        if !along {
+            ends.swap(0, 1);
+        }
+        let forward = along == (outline_area(&points) > 0.);
+        Some(Self {
+            points,
+            ends,
+            forward,
+        })
     }
-    let mut points: Vec<_> = ring.children().map(PlanRef::xy).collect();
-    if !slide_side(&mut points, pos, p, d) {
-        return None;
+
+    fn span(&self, p: V, d: V) -> [f64; 2] {
+        self.ends.map(|i| dot(sub(self.points[i], p), d))
     }
-    let mut outline = owned_ring(points);
-    normalize_ring(outline.edit()).then_some(outline)
+
+    // Give the shared part its own edge for ridge caps and 3D trim. A longer
+    // plane keeps its original end and the unpaired length beyond the join.
+    fn share(&mut self, seam: [V; 2], weld: bool) {
+        let [lo, hi] = self.ends;
+        let along = (lo + 1) % self.points.len() == hi;
+        let insert = if along { lo + 1 } else { hi + 1 };
+        for i in if along { [1, 0] } else { [0, 1] } {
+            let end = self.ends[i];
+            if weld || dist(seam[i], self.points[end]) < 0.01 {
+                self.points[end] = seam[i];
+            } else {
+                self.points.insert(insert, seam[i]);
+            }
+        }
+    }
+
+    fn outline(self) -> Option<json::Owned> {
+        let mut outline = owned_ring(self.points);
+        normalize_ring(outline.edit()).then_some(outline)
+    }
+}
+
+#[derive(Debug)]
+enum JoinError {
+    Planes,
+    Parallel,
+    Shape,
+    Gap(f64),
+    Height(f64),
+}
+
+impl JoinError {
+    fn message(self, units: LengthFormat) -> String {
+        match self {
+            Self::Planes => "Choose two different roof planes on the same floor.".into(),
+            Self::Parallel => "Parallel planes cannot be joined. Check their pitches and uphill directions.".into(),
+            Self::Shape => "The edges cannot meet without folding or collapsing a plane. Pick two facing edges near the join.".into(),
+            Self::Gap(gap) if gap > 0.001 => format!("The edges miss each other by {} along the join. Extend the planes until their ends overlap.", units.difference(gap)),
+            Self::Gap(_) => "The edges meet at most at one point. Extend them to share an edge.".into(),
+            Self::Height(delta) => format!("The join would leave a height difference of {}. Check the pitches and baseline heights.", units.difference(delta)),
+        }
+    }
 }
 
 struct RoofJoin {
     left: json::Owned,
-    right: Option<json::Owned>,
+    right: json::Owned,
+    unmatched: f64,
+    peaks: [f64; 2],
+    slope: f64,
 }
 
 impl RoofJoin {
-    // Both outlines must be usable before either plane is changed.
-    fn prepare(a: PlanRef<'_>, b: PlanRef<'_>, first: V, second: Option<V>) -> Option<Self> {
+    // A preselected plane supplies no click of its own. Both entry paths
+    // still prepare, validate and commit two outlines in a single edit.
+    fn prepare(
+        a: PlanRef<'_>,
+        b: PlanRef<'_>,
+        first: V,
+        second: Option<V>,
+    ) -> Result<Self, JoinError> {
         if a.is_null() || b.is_null() || a.same_node(b) || !b.is(c"levelId", a.text(c"levelId")) {
-            return None;
+            return Err(JoinError::Planes);
         }
         let gradient = |plane: PlanRef| mul(plane.point(c"up"), plane.num(c"pitch") / 12.);
         let n = sub(gradient(a), gradient(b));
         if dot(n, n) < 1e-10 {
-            return None;
+            return Err(JoinError::Parallel);
         }
-        let p = mul(
-            n,
-            (roof_elevation(b, v(0., 0.)) - roof_elevation(a, v(0., 0.))) / dot(n, n),
+        let origin = center_of(a.point(c"baseA"), b.point(c"baseA"));
+        let p = add(
+            origin,
+            mul(
+                n,
+                (roof_elevation(b, origin) - roof_elevation(a, origin)) / dot(n, n),
+            ),
         );
         let d = perp(unit(n));
-        let left = joined_ring(a, first, p, d)?;
-        let right = match second {
-            Some(pos) => Some(joined_ring(b, pos, p, d)?),
-            None => None,
+        let opposite = dot(a.point(c"up"), b.point(c"up")) < -0.95;
+        let infer = opposite && second.is_none();
+        let mut left = JoinSide::new(a, first, p, d, infer).ok_or(JoinError::Shape)?;
+        let mut right =
+            JoinSide::new(b, second.unwrap_or(first), p, d, infer).ok_or(JoinError::Shape)?;
+        if left.forward == right.forward {
+            return Err(JoinError::Shape);
+        }
+        let [lo, hi] = left.span(p, d);
+        let [start, end] = right.span(p, d);
+        let common = [lo.max(start), hi.min(end)];
+        if common[1] - common[0] < 0.01 {
+            return Err(JoinError::Gap((common[0] - common[1]).max(0.)));
+        }
+        // Nearly parallel baselines can leave small steps at the rake ends.
+        // Share the same two vertices for matching spans. Preserve deliberate
+        // differences in plane length and report the uncovered ends.
+        let mut unmatched = (lo - start).abs().max((hi - end).abs());
+        let on_line = |t| add(p, mul(d, t));
+        let skew = opposite && cross(a.point(c"up"), b.point(c"up")).abs() > 1e-6;
+        let matching = ((hi - lo) - (end - start)).abs() < 0.125;
+        let weld = unmatched <= 0.01
+            || (skew && matching && unmatched <= (0.01 * (hi - lo).min(end - start)).min(3.));
+        let seam = if weld {
+            unmatched = 0.;
+            [on_line((lo + start) * 0.5), on_line((hi + end) * 0.5)]
+        } else {
+            common.map(on_line)
         };
-        Some(Self { left, right })
+        left.share(seam, weld);
+        right.share(seam, weld);
+        for point in seam {
+            let delta = (roof_elevation(a, point) - roof_elevation(b, point)).abs();
+            if !delta.is_finite() || delta > 0.001 {
+                return Err(JoinError::Height(delta));
+            }
+        }
+        let peak = |plane, side: &JoinSide| {
+            side.points
+                .iter()
+                .map(|&q| roof_elevation(plane, q))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let peaks = [peak(a, &left), peak(b, &right)];
+        Ok(Self {
+            left: left.outline().ok_or(JoinError::Shape)?,
+            right: right.outline().ok_or(JoinError::Shape)?,
+            unmatched,
+            peaks,
+            slope: (roof_elevation(a, seam[0]) - roof_elevation(a, seam[1])).abs(),
+        })
+    }
+
+    fn feedback(&self, units: LengthFormat) -> (String, bool) {
+        let delta = (self.peaks[0] - self.peaks[1]).abs();
+        let mut message = "Roof edges joined.".to_string();
+        if self.unmatched > 0.01 {
+            message.push_str(&format!(
+                " One edge extends up to {} past the other.",
+                units.difference(self.unmatched)
+            ));
+        }
+        if delta > 0.01 {
+            message.push_str(&format!(
+                " The planes' highest points still differ by {}.",
+                units.difference(delta)
+            ));
+        } else if self.slope > 0.01 {
+            message.push_str(&format!(
+                " The shared edge slopes {} from end to end.",
+                units.difference(self.slope)
+            ));
+        } else {
+            message.push_str(" Heights match along the join.");
+        }
+        (message, self.unmatched > 0.01 || delta > 0.01)
     }
 
     fn apply(self, mut drawing: PlanEdit<'_>, a: i32, b: i32) -> bool {
@@ -2199,12 +2562,10 @@ impl RoofJoin {
             return false;
         }
         let mut manual = false;
-        for (index, ring) in [(a, Some(self.left)), (b, self.right)] {
-            if let Some(ring) = ring {
-                let mut plane = drawing.reborrow().into_field(c"roofPlanes").into_at(index);
-                plane.replace(c"outline", ring);
-                manual |= mark_edited_plane(plane);
-            }
+        for (index, ring) in [(a, self.left), (b, self.right)] {
+            let mut plane = drawing.reborrow().into_field(c"roofPlanes").into_at(index);
+            plane.replace(c"outline", ring);
+            manual |= mark_edited_plane(plane);
         }
         if manual {
             drawing.field(c"settings").set_flag(c"autoRoof", false);
@@ -2220,18 +2581,14 @@ pub unsafe extern "C" fn join_roofs(a: *mut Json, b: *mut Json, first: V, second
     if a.is_null() || b.is_null() || a == b {
         return false;
     }
-    let Some(RoofJoin {
-        left,
-        right: Some(right),
-    }) = (unsafe {
+    let Ok(RoofJoin { left, right, .. }) = (unsafe {
         RoofJoin::prepare(
             PlanRef::from_raw(a),
             PlanRef::from_raw(b),
             first,
             Some(second),
         )
-    })
-    else {
+    }) else {
         return false;
     };
     unsafe {
@@ -2816,7 +3173,6 @@ unsafe fn generate_now(style: &CStr) {
 
 struct BuildRoof {
     source: json::Owned,
-    settings: json::Owned,
     units: LengthFormat,
     floor: i32,
     preview: RefCell<Option<Rc<RoofExample>>>,
@@ -2827,6 +3183,7 @@ struct RoofExample {
     stamp: u64,
     valid: bool,
     fallback: bool,
+    changed_walls: usize,
 }
 
 fn apply_roof_height_rule(mut s: PlanEdit<'_>) {
@@ -2841,25 +3198,14 @@ fn apply_roof_height_rule(mut s: PlanEdit<'_>) {
 
 impl BuildRoof {
     fn capture(drawing: PlanRef<'_>, floor: i32) -> Option<Self> {
-        let mut source = json::Owned::empty_object();
-        for key in [
-            c"walls",
-            c"wallTypes",
-            c"roomTags",
-            c"roomTypes",
-            c"gableLines",
-            c"roofPlanes",
-            c"levels",
-            c"skylights",
-            c"dormers",
-        ] {
-            if let Some(items) = drawing.field(key).duplicate() {
-                source.edit().replace(key, items);
+        let mut source = roof_inputs(drawing)?;
+        for key in [c"roofPlanes", c"skylights", c"dormers"] {
+            if drawing.has(key) {
+                source.edit().replace(key, drawing.field(key).duplicate()?);
             }
         }
         Some(Self {
             source,
-            settings: drawing.settings().duplicate()?,
             units: LengthFormat::of(drawing),
             floor,
             preview: RefCell::default(),
@@ -2867,10 +3213,14 @@ impl BuildRoof {
     }
 
     fn initialize(&self) -> Option<json::Owned> {
-        let mut draft = self.settings.view().duplicate()?;
+        let settings = self.source.view().settings();
+        let mut draft = settings.duplicate()?;
         let eaves =
             draft.view().flag(c"roofSameEaves") || !draft.view().option(c"roofSameHeight", true);
-        draft.edit().set_text(c"style", c"keep");
+        draft
+            .edit()
+            .set_text(c"style", roof_style(settings.text(c"roofBuildStyle")));
+        draft.edit().set_flag(c"_writeWalls", false);
         draft
             .edit()
             .set_text(c"_eaveRule", if eaves { c"eaves" } else { c"walls" });
@@ -2892,6 +3242,12 @@ impl BuildRoof {
             CHECK_BOX,
         );
         fields.add(wide_str!("Roof"),c"style",wide_str!("Roof style"),CHOICE).options(c"keep=Use wall settings|hip=Hip|gable=Gable|dutch=Dutch gable|shed=Shed|gambrel=Gambrel|mansard=Mansard|saltbox=Saltbox|flat=Flat");
+        fields.add(
+            wide_str!("Roof"),
+            c"_writeWalls",
+            wide_str!("Update wall settings"),
+            CHECK_BOX,
+        );
         fields
             .add(
                 wide_str!("Roof"),
@@ -2922,31 +3278,15 @@ impl BuildRoof {
                 DISTANCE,
             )
             .range(12.0, 0.0, 1200.0);
-        fields
-            .add(
-                wide_str!("Roof"),
-                c"roofRetainManual",
-                wide_str!("Retain drawn planes"),
-                CHECK_BOX,
-            )
-            .initial(1.0);
-        fields
-            .add(
-                wide_str!("Roof"),
-                c"roofRetainEdited",
-                wide_str!("Retain edited planes"),
-                CHECK_BOX,
-            )
-            .initial(1.0);
         fields.add(
-            wide_str!("Roof height"),
+            wide_str!("Roof options"),
             c"roofIgnoreTopFloor",
             wide_str!("Ignore top floor"),
             CHECK_BOX,
         );
         fields
             .add(
-                wide_str!("Roof height"),
+                wide_str!("Roof options"),
                 c"roofMinAlcove",
                 wide_str!("Minimum alcove size"),
                 DISTANCE,
@@ -2954,12 +3294,20 @@ impl BuildRoof {
             .range(24.0, 0.0, 1200.0);
         fields
             .add(
-                wide_str!("Roof height"),
+                wide_str!("Roof options"),
                 c"_eaveRule",
                 wide_str!("Match heights at"),
                 CHOICE,
             )
             .options(c"walls=Exterior walls|eaves=Eaves");
+        for (key, label) in [
+            (c"roofRetainManual", &wide_str!("Retain drawn planes")[..]),
+            (c"roofRetainEdited", &wide_str!("Retain edited planes")[..]),
+        ] {
+            fields
+                .add(wide_str!("Roof options"), key, label, CHECK_BOX)
+                .initial(1.0);
+        }
         fields
             .add(
                 wide_str!("Structure"),
@@ -3217,18 +3565,25 @@ impl BuildRoof {
 
     fn keep_default_pitch(&self, mut settings: PlanEdit<'_>) {
         if settings.view().is(c"style", c"flat") {
-            settings.set_number(c"roofPitch", self.settings.view().number(c"roofPitch", 6.0));
+            settings.set_number(
+                c"roofPitch",
+                self.source.view().settings().number(c"roofPitch", 6.0),
+            );
         }
     }
 
     fn update(&self, ui: InspectorUpdate) {
-        let Some(next) = ui.draft(self.settings.view()) else {
+        let Some(next) = self
+            .initialize()
+            .and_then(|initial| ui.draft(initial.view()))
+        else {
             return;
         };
         let s = next.view();
         let truss = s.is(c"roofFraming", c"trusses");
         let boxed = !s.is(c"soffit", c"sloped");
         for (name, enabled) in [
+            (c"_writeWalls", !s.is(c"style", c"keep")),
             (c"roofHeelHeight", truss),
             (c"roofRaiseOffPlate", !truss),
             (c"roofFlushEave", boxed),
@@ -3265,38 +3620,149 @@ impl BuildRoof {
             return Some(example.clone());
         }
         let mut work = self.source.view().duplicate()?;
-        let mut settings = options.duplicate()?;
-        apply_roof_height_rule(settings.edit());
-        self.keep_default_pitch(settings.edit());
-        work.edit().replace(c"settings", settings);
-        let style = if options.flag(c"_build") || options.flag(c"autoRoof") {
-            options.text(c"style")
-        } else {
-            c"keep"
-        };
-        let result = rebuild_planes(library, work.edit(), style);
+        let mut draft = options.duplicate()?;
+        draft.edit().set_flag(c"_build", true);
+        let settings = self.finish(draft);
+        work.edit().replace(c"settings", settings.draft);
+        let result = rebuild_planes(library, work.edit(), &settings.style);
         let valid = result.built && refresh_roof_openings(work.edit());
+        let changed_walls = if settings.style.as_c_str() == c"keep" {
+            0
+        } else {
+            self.wall_changes(work.view()).count()
+        };
         let example = Rc::new(RoofExample {
             stamp,
             work,
             fallback: result.fallback,
             valid,
+            changed_walls,
         });
         self.preview.replace(Some(example.clone()));
         Some(example)
     }
 
+    fn wall_changes<'a>(
+        &'a self,
+        preview: PlanRef<'a>,
+    ) -> impl Iterator<Item = (usize, PlanRef<'a>, PlanRef<'a>)> {
+        self.source
+            .view()
+            .field(c"walls")
+            .children()
+            .zip(preview.field(c"walls").children())
+            .enumerate()
+            .filter_map(|(i, (wall, proposed))| {
+                let before = wall.field(c"roof");
+                let after = proposed.field(c"roof");
+                (!before.same_value(after)).then_some((i + 1, wall, after))
+            })
+    }
+
+    fn wall_review(&self, preview: PlanRef<'_>) -> Vec<ListChoice> {
+        let mut rows = Vec::new();
+        let degrees = preview.settings().flag(c"roofPitchDegrees");
+        for (index, wall, after) in self.wall_changes(preview) {
+            let before = wall.field(c"roof");
+            let level = preview
+                .field(c"levels")
+                .find_id(wall.text(c"levelId"))
+                .text(c"name");
+            let floor = if level.is_empty() {
+                wall.text(c"levelId")
+            } else {
+                level
+            };
+            let at = |p: V| format!("({}, {})", self.units.text(p.x), self.units.text(p.y));
+            let hint = CString::new(format!(
+                "From {} to {}. Apply All updates every listed wall and builds the roof.",
+                at(wall.point(c"a")),
+                at(wall.point(c"b"))
+            ))
+            .unwrap_or_default();
+            let mut add = |change: String| {
+                let title = CString::new(format!(
+                    "Wall {index}   /   {:.64}   /   {change}",
+                    floor.to_string_lossy()
+                ))
+                .unwrap_or_default();
+                rows.push(ListChoice::new(&title, &hint, index as i32, true));
+            };
+            let mut listed = false;
+            for key in before.children().filter_map(PlanRef::key).chain(
+                after
+                    .children()
+                    .filter_map(PlanRef::key)
+                    .filter(|k| !before.has(k)),
+            ) {
+                let old = before.field(key);
+                let new = after.field(key);
+                if old.same_value(new) {
+                    continue;
+                }
+                let label = match key.to_bytes() {
+                    b"gable" => "Full gable wall",
+                    b"shedHigh" => "High shed wall",
+                    b"dutch" => "Dutch gable",
+                    b"pitch" => "Pitch",
+                    b"upperPitch" => "Upper pitch",
+                    b"upperStart" => "Upper pitch starts at",
+                    b"overhang" => "Overhang",
+                    b"extendDown" => "Extend slope downward",
+                    b"noFrieze" => "Hide frieze board",
+                    b"bayRoof" => "Bay window roof",
+                    b"roofReturn" => "Gable return",
+                    _ => key.to_str().unwrap_or("Roof option"),
+                };
+                let value = |v: PlanRef<'_>| match v.kind() {
+                    J_BOOL if v.scalar_number() != 0. => "On".to_owned(),
+                    J_BOOL => "Off".to_owned(),
+                    NUMBER if key == c"pitch" || key == c"upperPitch" => {
+                        pitch_summary(degrees, v.scalar_number())
+                    }
+                    NUMBER => self.units.text(v.scalar_number()).into_owned(),
+                    STRING => format!("{:.80}", v.as_text().to_string_lossy()),
+                    OBJECT if v.has(c"style") => {
+                        format!("{:.80}", v.text(c"style").to_string_lossy())
+                    }
+                    OBJECT => "Custom".to_owned(),
+                    _ => "Default".to_owned(),
+                };
+                add(format!("{label:.80}    {} -> {}", value(old), value(new)));
+                listed = true;
+            }
+            if !listed {
+                add("Reset roof settings to defaults".to_owned());
+            }
+        }
+        rows
+    }
+
     fn finish(&self, mut draft: json::Owned) -> BuildSettings {
-        let style = draft.view().text(c"style").to_owned();
+        let chosen = roof_style(draft.view().text(c"style")).to_owned();
+        let write = draft.view().flag(c"_writeWalls") && chosen.as_c_str() != c"keep";
         let build = draft.view().flag(c"_build")
-            || (draft.view().flag(c"autoRoof") && style.as_c_str() != c"keep");
+            || (draft.view().flag(c"autoRoof")
+                && (chosen.as_c_str() != c"keep"
+                    || roof_style(self.source.view().settings().text(c"roofBuildStyle"))
+                        != c"keep"));
+        if build {
+            draft
+                .edit()
+                .set_text(c"roofBuildStyle", if write { c"keep" } else { &chosen });
+        }
         self.keep_default_pitch(draft.edit());
         draft.edit().unset(c"style");
         draft.edit().unset(c"_build");
+        draft.edit().unset(c"_writeWalls");
         apply_roof_height_rule(draft.edit());
         BuildSettings {
             draft,
-            style,
+            style: if write && build {
+                chosen
+            } else {
+                c"keep".to_owned()
+            },
             build,
         }
     }
@@ -3328,20 +3794,26 @@ unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, token:
 }
 
 impl RoofExample {
-    fn caption(&self, options: PlanRef<'_>) -> &'static [u16] {
+    fn caption(&self, options: PlanRef<'_>) -> Vec<u16> {
         let build = options.flag(c"_build") || options.flag(c"autoRoof");
-        let keep = options.is(c"style", c"keep");
-        if self.fallback {
-            wide_str!("Some sections need a regular hip roof.")
-        } else if !build && !keep {
-            wide_str!("Enable Build now or Auto rebuild to apply this style.")
-        } else if !build {
-            wide_str!("Preview only. Check Build roof planes now to build.")
-        } else if keep {
-            wide_str!("Using exterior wall settings.")
+        let mut text = if !build {
+            "Preview only. Check Build roof planes now to build.".to_owned()
+        } else if options.is(c"style", c"keep") {
+            "Using existing wall settings.".to_owned()
+        } else if self.changed_walls == 0 {
+            "Wall settings will stay unchanged.".to_owned()
+        } else if self.changed_walls == 1 {
+            "Review changes to 1 wall before building.".to_owned()
         } else {
-            wide_str!("The style will update exterior wall settings.")
+            format!(
+                "Review changes to {} walls before building.",
+                self.changed_walls
+            )
+        };
+        if self.fallback {
+            text.push_str(" Some sections need a hip roof.");
         }
+        text.encode_utf16().collect()
     }
 
     fn summary(&self, floor: i32) -> (PlanRef<'_>, Vec<u16>) {
@@ -3349,6 +3821,7 @@ impl RoofExample {
         let levels = drawing.field(c"levels");
         let active = levels.at(floor).id();
         let mut level = PlanRef::empty();
+        let mut priority = 0;
         let (mut generated, mut kept) = (0usize, 0usize);
         for plane in drawing
             .field(c"roofPlanes")
@@ -3360,8 +3833,13 @@ impl RoofExample {
             } else {
                 kept += 1;
             }
-            if level.is_null() || plane.is(c"levelId", active) {
+            let score =
+                1 + 2 * i32::from(plane.flag(c"auto")) + i32::from(plane.is(c"levelId", active));
+            if score > priority {
                 level = levels.find_id(plane.text(c"levelId"));
+                if !level.is_null() {
+                    priority = score;
+                }
             }
         }
         let mut name = [0; 160];
@@ -3384,7 +3862,7 @@ impl RoofExample {
             let message: &[u16] = if self.valid {
                 wide_str!("Close the exterior walls around a room to build a roof.")
             } else {
-                wide_str!("These settings cannot generate a roof on this plan.")
+                wide_str!("Could not trace the roof. Check exterior wall joins, floor overlaps and overhangs.")
             };
             dc.wrapped_heading(bounds, ink, message);
             return;
@@ -3424,7 +3902,7 @@ unsafe extern "C" fn roof_example(
     let caption = sample.caption(options);
     // SAFETY: this is the inspector's drawing DC for this paint.
     if let Some(mut canvas) = unsafe { SavedDc::save(dc) } {
-        sample.paint(&mut canvas, r, state.floor, caption);
+        sample.paint(&mut canvas, r, state.floor, &caption);
     }
 }
 
@@ -3454,13 +3932,39 @@ unsafe fn build_options() {
     };
     let options=Inspector{
         context:callback.token(),diagram:Some(roof_example),on_edit:Some(roof_field_state),
-        help:wide_ptr!("Build roof planes over a closed exterior wall outline. Choose a roof style here, then use the Roof panel of individual walls to set gables and pitches. Turn on automatic rebuilding to follow wall edits. Use the retain options to keep manual or edited roof planes."),..Default::default()
+        help:wide_ptr!("Build over a closed exterior wall outline. A roof style leaves wall settings unchanged and is reused on rebuilds. Choose Use wall settings to follow individual wall pitches and gables. Check Update wall settings to review and apply the style to the walls before building. Use Roof options to retain drawn or edited planes."),..Default::default()
     };
     // SAFETY: the callback registration and all fields outlive this dialog.
     if !unsafe { fields.edit_using(wide_str!("Build Roof"), &mut draft, options) }
         || !unsafe { mark.current() }
     {
         return;
+    }
+    if draft.view().flag(c"_writeWalls")
+        && !draft.view().is(c"style", c"keep")
+        && (draft.view().flag(c"_build") || draft.view().flag(c"autoRoof"))
+    {
+        // Read the final field values even if the dialog closed before its
+        // last repaint. No live wall or setting changes until after review.
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let Some(preview) = state
+            .example(library, draft.view())
+            .filter(|sample| sample.valid && sample.work.view().field(c"roofPlanes").count() > 0)
+        else {
+            notice(wide_ptr!("Could not preview a roof. Check the exterior walls and included floors. No settings were changed."));
+            return;
+        };
+        if preview.changed_walls > 0 {
+            let review = ChoicePrompt::new(
+                wide_str!("Review Wall Changes"),
+                state.wall_review(preview.work.view()),
+                0,
+                wide_str!("Apply All"),
+            );
+            if unsafe { review.show(app().main.get()) } < 0 || !unsafe { mark.current() } {
+                return;
+            }
+        }
     }
     let result = state.finish(draft);
     if result.discards_planes(state.source.view().field(c"roofPlanes")) {
@@ -3474,7 +3978,7 @@ unsafe fn build_options() {
             return;
         }
     }
-    // SAFETY: reacquire the settings only after both modal callbacks,
+    // SAFETY: reacquire the settings only after all modal callbacks,
     // and release the exclusive borrow before generating or notifying.
     unsafe { PlanEdit::from_raw(plan()) }
         .field(c"settings")
@@ -5786,16 +6290,27 @@ unsafe fn join_click(p: V) {
         }
         return;
     }
+    if !joinable_roof(library, drawing, level, other) {
+        unsafe {
+            notice(wide_ptr!(
+                "Unlock the other roof plane before joining these edges."
+            ))
+        };
+        return;
+    }
     let (a, b) = if reference {
         (p, None)
     } else {
         (data.point(c"at"), Some(p))
     };
-    let Some(join) = RoofJoin::prepare(first, other, a, b) else {
-        unsafe {
-            notice(wide_ptr!("Choose two roof planes that can meet at the same height. Parallel planes cannot be joined."));
+    let units = LengthFormat::of(drawing);
+    let join = match RoofJoin::prepare(first, other, a, b) {
+        Ok(join) => join,
+        Err(error) => {
+            let mut message: Vec<_> = error.message(units).encode_utf16().chain([0]).collect();
+            unsafe { notice(message.as_mut_ptr()) };
+            return;
         }
-        return;
     };
     let record =
         |row: PlanRef<'_>| DrawingRow::capture(drawing, c"roofPlanes", row.as_ptr().cast_mut());
@@ -5813,11 +6328,13 @@ unsafe fn join_click(p: V) {
     let library = unsafe { PlanRef::from_raw(scene_library().data) };
     let planes = drawing.field(c"roofPlanes");
     if !joinable_roof(library, drawing, level, planes.at(a))
-        || !roof_target_allowed(library, drawing, level, planes.at(b), reference)
+        || !joinable_roof(library, drawing, level, planes.at(b))
     {
         return;
     }
     let chosen = if reference { a } else { b };
+    let (feedback, warn) = join.feedback(units);
+    let mark = DrawingMark::capture();
     if join.apply(unsafe { PlanEdit::from_raw(plan()) }, a, b) {
         let row = unsafe { PlanRef::from_raw(plan()) }
             .field(c"roofPlanes")
@@ -5825,6 +6342,14 @@ unsafe fn join_click(p: V) {
         unsafe {
             select_one(row.as_ptr().cast_mut());
             changed(true);
+        }
+        if mark.is_some_and(DrawingMark::same_drawing) {
+            let mut text: Vec<_> = feedback.encode_utf16().chain([0]).collect();
+            if warn {
+                unsafe { notice(text.as_mut_ptr()) };
+            } else if !editor.status.get().is_null() {
+                unsafe { SetWindowTextW(editor.status.get(), text.as_mut_ptr()) };
+            }
         }
     }
 }
@@ -6571,6 +7096,23 @@ fn on_another(line: RoofSegment<'_>, planes: PlanRef<'_>) -> bool {
 fn wall_at_line<'a>(plan: PlanRef<'a>, level: PlanRef<'_>, line: &mut RoofSegment<'a>) {
     let levels = plan.field(c"levels");
     let mid = center_of(line.a, line.b);
+    // Short returns can project past the end of their bearing wall. The
+    // soffit must never stretch past the baseline to a distant parallel wall.
+    let from_base = sub(mid, line.plane.point(c"baseA"));
+    let up = line.plane.point(c"up");
+    let outward = dot(up, line.out);
+    let pitched_eave =
+        line.kind == RoofBoundary::Eave && line.plane.num(c"pitch") > 0. && outward < -0.99;
+    let baseline = fmax(
+        0.,
+        if pitched_eave {
+            // Intersect the inward soffit run with the actual baseline, even
+            // when a short hand-drawn eave is slightly out of parallel.
+            dot(from_base, up) / outward
+        } else {
+            dot(from_base, line.out)
+        },
+    );
     let mut best = 1e30;
     for wall in plan.field(c"walls").children() {
         let axis = unit(wall.direction());
@@ -6595,14 +7137,19 @@ fn wall_at_line<'a>(plan: PlanRef<'a>, level: PlanRef<'_>, line: &mut RoofSegmen
             line.overhang = 0.;
             return;
         }
-        if wall.is(c"levelId", level.id()) && offset >= -0.1 && offset < best && offset < 1200. {
+        if wall.is(c"levelId", level.id())
+            && offset >= -0.1
+            && offset < best
+            && offset < 1200.
+            && (!pitched_eave || offset - half <= baseline + 0.01)
+        {
             best = offset;
             line.wall = wall;
             line.overhang = fmax(0., offset - half);
         }
     }
     if line.wall.is_null() && line.kind == RoofBoundary::Eave {
-        line.overhang = fmax(0., dot(sub(mid, line.plane.point(c"baseA")), line.out));
+        line.overhang = baseline;
     }
 }
 
@@ -7165,13 +7712,21 @@ mod tests {
         let lib = json::Owned::from_bytes(include_bytes!("../native/library.json")).unwrap();
         for template in lib.view().field(c"templates").children().skip(3) {
             let mut drawing = template.field(c"plan").duplicate().unwrap();
+            let walls = drawing.view().field(c"walls").stamp(0);
             let state = BuildRoof::capture(drawing.view(), 0).unwrap();
             let mut draft = state.initialize().unwrap();
             draft.edit().set_number(c"roofPitch", 12.);
-            draft.edit().set_flag(c"autoRoof", true);
             draft.edit().set_text(c"style", c"gable");
+            draft.edit().set_flag(c"autoRoof", false);
+            let preview = state.example(lib.view(), draft.view()).unwrap();
+            assert!(preview.valid && !preview.fallback);
+            assert_eq!(preview.work.view().field(c"roofPlanes").count(), 2);
+            assert_eq!(preview.changed_walls, 0);
+            assert_eq!(preview.work.view().field(c"walls").stamp(0), walls);
+            draft.edit().set_flag(c"autoRoof", true);
             let options = state.finish(draft);
-            assert!(options.build);
+            assert!(options.build && options.draft.view().is(c"roofBuildStyle", c"gable"));
+            assert!(!options.draft.view().has(c"_writeWalls"));
             drawing.edit().field(c"settings").merge(options.draft);
             let status = rebuild_planes(lib.view(), drawing.edit(), &options.style);
             let rows = drawing.view().field(c"roofPlanes");
@@ -7182,8 +7737,83 @@ mod tests {
             );
             assert_eq!(rows.count(), 2);
             assert!(rows.children().any(|row| row.num(c"pitch") == 12.));
+            assert_eq!(drawing.view().field(c"walls").stamp(0), walls);
+            let reopened = BuildRoof::capture(drawing.view(), 0).unwrap();
+            assert!(reopened.initialize().unwrap().view().is(c"style", c"gable"));
+            drawing
+                .edit()
+                .field(c"settings")
+                .set_number(c"roofPitch", 8.);
+            assert!(rebuild_planes(lib.view(), drawing.edit(), c"keep").built);
+            let rebuilt = drawing.view().field(c"roofPlanes");
+            assert_eq!(rebuilt.count(), 2);
+            assert!(rebuilt.children().all(|row| row.num(c"pitch") == 8.));
+            assert_eq!(drawing.view().field(c"walls").stamp(0), walls);
             assert!(refresh_roof_openings(drawing.edit()));
         }
+    }
+
+    #[test]
+    fn gable_style_can_be_previewed_without_losing_custom_wall_settings() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+            "settings":{"roofPitch":8,"autoRoof":true},"roofPlanes":[],
+            "levels":[{"id":"L","kind":"floor","height":96}],
+            "walls":[
+              {"id":"A","levelId":"L","a":{},"b":{"x":300},"roof":{"pitch":5,"overhang":9}},
+              {"id":"B","levelId":"L","a":{"x":300},"b":{"x":300,"y":190},"roof":{"knee":true}},
+              {"id":"C","levelId":"L","a":{"x":300,"y":190},"b":{"y":190}},
+              {"id":"D","levelId":"L","a":{"y":190},"b":{}}]
+        }"#,
+        )
+        .unwrap();
+        let lib = PlanRef::empty();
+        let stamp = drawing.view().stamp(0);
+        let walls = drawing.view().field(c"walls").stamp(0);
+        let state = BuildRoof::capture(drawing.view(), 0).unwrap();
+        let mut draft = state.initialize().unwrap();
+        draft.edit().set_text(c"style", c"gable");
+        let preview = state.example(lib, draft.view()).unwrap();
+        assert!(preview.valid && !preview.fallback);
+        assert_eq!(preview.changed_walls, 0);
+        assert!(state.wall_review(preview.work.view()).is_empty());
+        assert_eq!(preview.work.view().field(c"walls").stamp(0), walls);
+        let roofs = preview.work.view().field(c"roofPlanes");
+        assert_eq!(roofs.count(), 2);
+        assert!(roofs.children().all(|row| row.num(c"pitch") == 8.));
+        let mut update = draft.view().duplicate().unwrap();
+        update.edit().set_flag(c"_writeWalls", true);
+        let review = state.example(lib, update.view()).unwrap();
+        assert_eq!(review.changed_walls, 3);
+        assert_eq!(state.wall_review(review.work.view()).len(), 4);
+        assert!(review
+            .work
+            .view()
+            .field(c"walls")
+            .at(1)
+            .field(c"roof")
+            .flag(c"knee"));
+        assert!(review.work.view().field(c"roofPlanes").same_value(roofs));
+        assert_eq!(drawing.view().stamp(0), stamp);
+
+        let settings = state.finish(draft);
+        drawing.edit().field(c"settings").merge(settings.draft);
+        assert!(rebuild_planes(lib, drawing.edit(), &settings.style).built);
+        assert_eq!(drawing.view().field(c"walls").stamp(0), walls);
+        assert_eq!(drawing.view().field(c"roofPlanes").count(), 2);
+        let state = BuildRoof::capture(drawing.view(), 0).unwrap();
+        let mut use_walls = state.initialize().unwrap();
+        use_walls.edit().set_text(c"style", c"keep");
+        let options = state.finish(use_walls);
+        assert!(options.build);
+        drawing.edit().field(c"settings").merge(options.draft);
+        assert!(rebuild_planes(lib, drawing.edit(), &options.style).built);
+        assert!(drawing
+            .view()
+            .field(c"roofPlanes")
+            .children()
+            .any(|p| p.num(c"pitch") == 5.));
+        assert_eq!(drawing.view().field(c"walls").stamp(0), walls);
     }
 
     #[test]
@@ -7264,7 +7894,7 @@ mod tests {
             start: 0.,
             stage: 0,
         };
-        assert!(!draft.make_face(&mut planes.edit(), invalid, &mut q));
+        assert!(!draft.make_face(&mut planes.edit(), invalid, &mut q, &[]));
         assert!(!draft.flat_region(&mut planes.edit()));
         assert_eq!(planes.view().count(), 0);
         assert!(edge_offset(&q, &[0., 0.]).is_none());
@@ -7319,6 +7949,198 @@ mod tests {
         assert_eq!(roof_coverage(lib, drawing.view(), 0), 106. * 66.);
         for i in [i32::MIN, -1, 1, i32::MAX] {
             assert_eq!(roof_coverage(lib, drawing.view(), i), 0.);
+        }
+    }
+
+    fn test_walls(mut plan: PlanEdit<'_>, floor: &CStr, corners: &[(f64, f64)]) {
+        let mut walls = plan.ensure_array(c"walls");
+        for (i, &(x, y)) in corners.iter().enumerate() {
+            let (bx, by) = corners[(i + 1) % corners.len()];
+            let mut wall = json::Owned::empty_object();
+            let id = CString::new(format!("w{}", walls.view().count())).unwrap();
+            wall.edit().set_text(c"id", &id);
+            wall.edit().set_text(c"levelId", floor);
+            wall.edit().set_point(c"a", v(x, y));
+            wall.edit().set_point(c"b", v(bx, by));
+            wall.edit().set_number(c"thickness", 6.);
+            wall.edit().set_number(c"height", 96.);
+            walls.append_owned(wall);
+        }
+    }
+
+    #[test]
+    fn a_partition_near_an_exterior_wall_does_not_open_the_upper_roof_outline() {
+        let mut plan = json::Owned::from_bytes(br#"{"roofPlanes":[],"settings":{"roofPitch":8},
+            "levels":[{"id":"L","kind":"floor","height":96},{"id":"U","kind":"floor","height":96,"elevation":108}]}"#).unwrap();
+        test_walls(
+            plan.edit(),
+            c"L",
+            &[(0., 0.), (400., 0.), (400., 300.), (0., 300.)],
+        );
+        test_walls(
+            plan.edit(),
+            c"U",
+            &[(60., 60.), (300., 60.), (300., 220.), (60., 220.)],
+        );
+        let stub = json::Owned::from_bytes(
+            br#"{"id":"partition","levelId":"U","thickness":4.5,
+            "a":{"x":60,"y":65.5},"b":{"x":96,"y":65.5}}"#,
+        )
+        .unwrap();
+        plan.edit().field(c"walls").append_owned(stub);
+        let lib = PlanRef::empty();
+        assert_eq!(roof_coverage(lib, plan.view(), 1), 246. * 166.);
+        for ignore in [false, true] {
+            plan.edit()
+                .field(c"settings")
+                .set_flag(c"roofIgnoreTopFloor", ignore);
+            let status = rebuild_planes(lib, plan.edit(), c"keep");
+            assert!(status.built && !status.fallback);
+            let lower = roof_above(plan.view(), c"L", v(150., 100.), None);
+            let upper = roof_above(plan.view(), c"U", v(150., 100.), None);
+            assert_eq!(lower.is_null(), !ignore);
+            assert_eq!(upper.is_null(), ignore);
+            assert!(plan
+                .view()
+                .field(c"roofPlanes")
+                .children()
+                .all(|p| p.num(c"pitch") == 8.));
+        }
+    }
+
+    #[test]
+    fn recessed_upper_floor_leaves_full_coverage_only_outside_its_walls() {
+        let mut plan = json::Owned::from_bytes(br#"{"roofPlanes":[],"settings":{"roofPitch":8},
+            "levels":[{"id":"L","kind":"floor","height":96},{"id":"U","kind":"floor","height":96,"elevation":108}]}"#).unwrap();
+        // The lower hip intersects the inside corner of this L-shaped storey.
+        test_walls(
+            plan.edit(),
+            c"L",
+            &[(3., 3.), (397., 3.), (397., 317.), (3., 317.)],
+        );
+        test_walls(
+            plan.edit(),
+            c"U",
+            &[
+                (38., 109.),
+                (38., 253.),
+                (232., 253.),
+                (232., 179.),
+                (112., 179.),
+                (112., 109.),
+            ],
+        );
+        let status = rebuild_planes(PlanRef::empty(), plan.edit(), c"keep");
+        assert!(status.built && !status.fallback);
+        let mut area = 0.;
+        for plane in plan
+            .view()
+            .field(c"roofPlanes")
+            .children()
+            .filter(|r| r.is(c"levelId", c"L"))
+        {
+            assert_eq!(plane.num(c"pitch"), 8.);
+            area += ring_signed_area(plane.field(c"outline"));
+            for cut in plane.field(c"cutouts").children() {
+                area -= ring_signed_area(cut);
+            }
+        }
+        let upper = 200. * 150. - 120. * 70.;
+        assert!(
+            (area - ((400. + 36.) * (320. + 36.) - upper)).abs() < 0.01,
+            "{area}"
+        );
+        for (pt, covered) in [
+            (v(28., 140.), true),
+            (v(70., 140.), false),
+            (v(160., 140.), true),
+            (v(160., 220.), false),
+        ] {
+            assert_eq!(!roof_above(plan.view(), c"L", pt, None).is_null(), covered);
+        }
+    }
+
+    #[test]
+    fn gables_on_stepped_ends_with_short_returns_do_not_turn_into_hips() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"settings":{"roofPitch":8},"roofPlanes":[],
+            "levels":[{"id":"L","kind":"floor","height":96}]}"#,
+        )
+        .unwrap();
+        test_walls(
+            plan.edit(),
+            c"L",
+            &[
+                (0., 0.),
+                (400., 0.),
+                (400., 60.),
+                (424., 60.),
+                (424., 170.),
+                (400., 170.),
+                (400., 240.),
+                (0., 240.),
+                (0., 170.),
+                (-24., 170.),
+                (-24., 60.),
+                (0., 60.),
+            ],
+        );
+        let status = rebuild_planes(PlanRef::empty(), plan.edit(), c"gable");
+        assert!(status.built && !status.fallback);
+        let ends: Vec<_> = plan
+            .view()
+            .field(c"walls")
+            .children()
+            .enumerate()
+            .filter(|(_, wall)| wall.field(c"roof").flag(c"gable"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ends, [3, 9]);
+    }
+
+    #[test]
+    fn trimming_a_slope_can_leave_separate_parts_and_an_enclosed_opening() {
+        let plane = json::Owned::from_bytes(
+            br#"{"levelId":"L","baseHeight":96,"pitch":8,"up":{"y":1},
+            "outline":[{},{"x":100},{"x":100,"y":100},{"y":100}]}"#,
+        )
+        .unwrap();
+        let mut upper = Vec::new();
+        for corners in [
+            [(40., -5.), (40., 110.), (60., 110.), (60., -5.)],
+            [(10., 25.), (10., 45.), (20., 45.), (20., 25.)],
+        ] {
+            let q = points(&corners);
+            for i in 0..4 {
+                upper.push(RoofEdge {
+                    a: q[i],
+                    b: q[(i + 1) % 4],
+                    abut: true,
+                    fixed: true,
+                    ..Default::default()
+                });
+            }
+        }
+        let parts = trim_to_upper_floor(plane, &upper).unwrap();
+        assert_eq!(parts.len(), 2);
+        let mut plan = json::Owned::empty_object();
+        let mut area = 0.;
+        for part in parts {
+            area += ring_signed_area(part.view().field(c"outline"));
+            for hole in part.view().field(c"cutouts").children() {
+                area -= ring_signed_area(hole);
+            }
+            plan.edit().ensure_array(c"roofPlanes").append_owned(part);
+        }
+        assert_eq!(area, 7800.);
+        assert!(refresh_roof_openings(plan.edit()));
+        for (pt, covered) in [
+            (v(5., 35.), true),
+            (v(15., 35.), false),
+            (v(50., 35.), false),
+            (v(80., 35.), true),
+        ] {
+            assert_eq!(!roof_above(plan.view(), c"L", pt, None).is_null(), covered);
         }
     }
 
@@ -7966,6 +8788,131 @@ mod tests {
         assert_eq!(parents, [-1, 2, -1, -1]);
     }
 
+    fn opposing_planes(start: f64, end: f64, skew: f64) -> json::Owned {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "settings":{"roofPitch":8},"levels":[{"id":"L","height":96}],"roofPlanes":[]
+        }"#,
+        )
+        .unwrap();
+        let mut preset = app().roof_preset.get();
+        preset.pitch_set = false;
+        preset.overhang_set = false;
+        for (id, a, b, reach) in [
+            (c"A", v(0., 0.), v(600., 0.), 117.),
+            (c"B", v(end, 240. + skew), v(start, 240.), 120.),
+        ] {
+            let q = add(a, mul(perp(unit(sub(b, a))), reach));
+            let mut plane = manual_plane(plan.view(), 0, preset, false, a, b, q).unwrap();
+            plane.edit().set_text(c"id", id);
+            plan.edit().field(c"roofPlanes").append_owned(plane);
+        }
+        plan
+    }
+
+    fn specified_ridge(plan: PlanRef<'_>, plane: PlanRef<'_>) -> f64 {
+        let lookup = SurfaceLookup {
+            library: PlanRef::empty(),
+            plan,
+            loaded: PlanRef::empty(),
+        };
+        RoofEdit::new(lookup, plane, false, c"baseline")
+            .unwrap()
+            .values
+            .view()
+            .num(c"ridge")
+    }
+
+    #[test]
+    fn one_join_aligns_both_manual_ridges_in_either_order() {
+        for skew in [0., 5.] {
+            for first in [0, 1] {
+                let mut plan = opposing_planes(0., 600., skew);
+                let rows = plan.view().field(c"roofPlanes");
+                let a = rows.at(first);
+                let b = rows.at(1 - first);
+                let base = a.num(c"baseHeight");
+                assert_eq!(base, b.num(c"baseHeight"));
+                let initial =
+                    (specified_ridge(plan.view(), a) - specified_ridge(plan.view(), b)).abs();
+                assert!((initial - 2.).abs() < 0.001);
+                let pick = if first == 0 {
+                    v(592., 230.)
+                } else {
+                    v(6., 12.)
+                };
+                let join = RoofJoin::prepare(a, b, pick, None).unwrap();
+                let (feedback, warn) = join.feedback(LengthFormat::of(plan.view()));
+                assert!(
+                    !warn
+                        && feedback.contains(if skew == 0. {
+                            "Heights match"
+                        } else {
+                            "slopes"
+                        })
+                );
+                assert!(join.apply(plan.edit(), first, 1 - first));
+                let rows = plan.view().field(c"roofPlanes");
+                let (a, b) = (rows.at(0), rows.at(1));
+                assert!(rows
+                    .children()
+                    .all(|p| p.num(c"pitch") == 8. && p.num(c"baseHeight") == base));
+                assert!(
+                    (specified_ridge(plan.view(), a) - specified_ridge(plan.view(), b)).abs()
+                        < 1e-8
+                );
+                let shared: Vec<_> = a
+                    .field(c"outline")
+                    .children()
+                    .map(PlanRef::xy)
+                    .filter(|&pt| {
+                        b.field(c"outline")
+                            .children()
+                            .any(|q| dist(pt, q.xy()) < 1e-8)
+                    })
+                    .collect();
+                assert_eq!(shared.len(), 2);
+                for pt in shared {
+                    assert!((roof_elevation(a, pt) - roof_elevation(b, pt)).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_joins_report_unmatched_lengths_and_disjoint_joins_leave_both_planes_alone() {
+        let mut plan = opposing_planes(0., 540., 5.);
+        let rows = plan.view().field(c"roofPlanes");
+        let join = RoofJoin::prepare(rows.at(0), rows.at(1), v(300., 130.), None).unwrap();
+        let (text, warn) = join.feedback(LengthFormat::of(plan.view()));
+        assert!(
+            warn && text.contains("extends") && text.contains("highest points"),
+            "{text}"
+        );
+        assert!(join.apply(plan.edit(), 0, 1));
+        let segments = roof_segments(plan.view(), plan.view().field(c"levels").at(0));
+        assert_eq!(segments.iter().filter(|e| !e.other.is_null()).count(), 1);
+        let mut plan = opposing_planes(120., 360., 0.);
+        let rows = plan.view().field(c"roofPlanes");
+        let join = RoofJoin::prepare(rows.at(1), rows.at(0), v(180., 60.), None).unwrap();
+        assert_eq!(join.unmatched, 240.);
+        assert!(join.apply(plan.edit(), 1, 0));
+        let segments = roof_segments(plan.view(), plan.view().field(c"levels").at(0));
+        let ridge = segments
+            .iter()
+            .find(|e| e.kind == RoofBoundary::Ridge)
+            .unwrap();
+        assert!((ridge.span - 240.).abs() < 1e-8);
+        let rows = plan.view().field(c"roofPlanes");
+        assert!(RoofJoin::prepare(rows.at(0), rows.at(1), v(180., 190.), None).is_ok());
+        let plan = opposing_planes(630., 920., 0.);
+        let stamp = plan.view().stamp(0);
+        let rows = plan.view().field(c"roofPlanes");
+        let result = RoofJoin::prepare(rows.at(0), rows.at(1), v(660., 140.), None);
+        assert!(matches!(result, Err(JoinError::Gap(gap)) if (gap - 30.).abs() < 1e-8));
+        assert_eq!(stamp, plan.view().stamp(0));
+    }
+
     #[test]
     fn invalid_height_and_short_join_inputs_leave_the_plane_unchanged() {
         let mut plane=json::Owned::from_bytes(br#"{"levelId":"L","baseA":{},"up":{"y":1},
@@ -7980,18 +8927,20 @@ mod tests {
             ));
         }
         let mut parallel = before.view().duplicate().unwrap();
-        assert!(RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None).is_none());
+        assert!(matches!(
+            RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None),
+            Err(JoinError::Parallel)
+        ));
         parallel.edit().set_point(c"up", v(0., -1.));
         parallel.edit().set_point(c"baseA", v(100., 120.));
         parallel
             .edit()
             .replace(c"outline", owned_ring([v(2., 3.), v(4., 5.)]));
         assert!(
-            RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), Some(v(2., 3.)))
-                .is_none()
+            RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), Some(v(2., 3.))).is_err()
         );
-        assert!(RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None).is_some());
-        assert!(!slide_side(&mut [], v(0., 0.), v(0., 0.), v(1., 0.)));
+        assert!(RoofJoin::prepare(plane.view(), parallel.view(), v(40., 40.), None).is_err());
+        assert!(slide_side(&mut [], v(0., 0.), v(0., 0.), v(1., 0.)).is_none());
         assert!(plane.view().same_value(before.view()));
     }
 
@@ -8000,29 +8949,51 @@ mod tests {
         let square = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
         let mut q = square.clone();
         /* Pull the right side out to x = 15. */
-        assert!(slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(0.0, 1.0)));
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(0.0, 1.0)).is_some());
         let got: Vec<(f64, f64)> = q.iter().map(|p| (p.x, p.y)).collect();
         assert_eq!(got, [(0.0, 0.0), (15.0, 0.0), (15.0, 10.0), (0.0, 10.0)]);
         /* A skewed target line still follows the neighbouring sides. */
         let mut q = square.clone();
-        assert!(slide_side(&mut q, v(11.0, 5.0), v(12.0, 0.0), v(1.0, 5.0)));
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(12.0, 0.0), v(1.0, 5.0)).is_some());
         assert_eq!((q[1].x, q[1].y, q[2].x, q[2].y), (12.0, 0.0, 14.0, 10.0));
         /* Parallel to the neighbours, past the far side, or far too big. */
         let mut q = square.clone();
-        assert!(!slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(1.0, 0.0)));
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(1.0, 0.0)).is_none());
         let mut q = square.clone();
-        assert!(!slide_side(&mut q, v(11.0, 5.0), v(-5.0, 0.0), v(0.0, 1.0)));
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(-5.0, 0.0), v(0.0, 1.0)).is_none());
         let mut q = square.clone();
-        assert!(!slide_side(
-            &mut q,
-            v(11.0, 5.0),
-            v(900.0, 0.0),
-            v(0.0, 1.0)
-        ));
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(900.0, 0.0), v(0.0, 1.0)).is_none());
         /* On a triangle both ends slide toward the opposite corner. */
         let mut q = points(&[(0.0, 0.0), (20.0, 0.0), (10.0, 10.0)]);
-        assert!(slide_side(&mut q, v(10.0, -1.0), v(0.0, 4.0), v(1.0, 0.0)));
+        assert!(slide_side(&mut q, v(10.0, -1.0), v(0.0, 4.0), v(1.0, 0.0)).is_some());
         assert_eq!((q[0].x, q[0].y, q[1].x, q[1].y), (4.0, 4.0, 16.0, 4.0));
+    }
+
+    #[test]
+    fn a_short_eave_cannot_grow_a_soffit_across_the_house() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{
+            "levels":[{"id":"L"}],
+            "walls":[{"levelId":"L","a":{"x":-10,"y":501},"b":{"x":60,"y":501},"thickness":6}],
+            "roofPlanes":[{"levelId":"L","pitch":8,"baseHeight":120,"baseA":{},"up":{"y":1},
+                "outline":[{"y":-18},{"x":12,"y":-18},{"x":12,"y":30},{"y":30}]}]
+        }"#,
+        )
+        .unwrap();
+        let floor = plan.view().field(c"levels").at(0);
+        let lines = roof_segments(plan.view(), floor);
+        let eave = lines.iter().find(|e| e.kind == RoofBoundary::Eave).unwrap();
+        assert!(eave.wall.is_null());
+        assert_eq!(eave.overhang, 18.);
+        assert!((eave.ha - 108.).abs() < 1e-6 && (eave.hb - 108.).abs() < 1e-6);
+
+        let mut plane = plan.edit().into_field(c"roofPlanes").into_at(0);
+        plane.set_point(c"baseA", v(-600., 0.));
+        plane.field(c"outline").at(1).set_xy(v(12., -17.8));
+        let lines = roof_segments(plan.view(), plan.view().field(c"levels").at(0));
+        let eave = lines.iter().find(|e| e.kind == RoofBoundary::Eave).unwrap();
+        let inner = sub(center_of(eave.a, eave.b), mul(eave.out, eave.overhang));
+        assert!(inner.y.abs() < 1e-8);
     }
 
     fn gutter(a: (f64, f64), b: (f64, f64), height: f64) -> RoofSegment<'static> {

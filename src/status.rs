@@ -527,7 +527,7 @@ impl ToolHint<'_> {
             } else if variant == ROOF_JOIN_TOOL || variant == JOIN_ROOFS {
                 hint = if self.options.flag(c"selected") {
                     wide_str!(
-                        "Click inside the other roof plane near the edge to join. Esc cancels"
+                        "Click the other roof plane to join both edges. Esc cancels"
                     )
                 } else {
                     if self.options.has(c"first") {

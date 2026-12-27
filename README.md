@@ -204,8 +204,18 @@ Enable object and endpoint snaps to join a tip to an existing endpoint.
 Hold Ctrl for free placement. The arrowhead stays attached.
 
 In Build Roof, enter a pitch as a rise per 12 or a ratio such as `12:12`.
-Enable **Build roof planes now** or **Auto rebuild roofs** to apply the
-selected style. A roof needs a closed exterior outline.
+Choose **Gable** and enable **Build roof planes now** or **Auto rebuild roofs**.
+The style stays with the roof on later rebuilds. Your wall settings stay intact.
+Select **Use wall settings** to follow individual wall pitches and gables again.
+To put a style on the walls, check **Update wall settings** and review the old
+and new values before choosing **Apply All**. Cancel leaves the plan unchanged.
+**Roof options** controls which floors and existing planes to include.
+
+For **Join Roof Planes**, select a plane and click inside the other one, or
+start with no selection and click the two facing edges. Both edges move to
+their shared line in one undo step. If the baselines are slightly out of
+parallel, the ridge can slope even when both planes have the same peak height.
+The status bar reports the slope. A message explains any unmatched ends or gaps.
 
 ### Objects and finishes
 

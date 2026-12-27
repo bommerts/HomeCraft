@@ -1,13 +1,10 @@
-HomeCraft 0.1.5 adds faster wall finishing, 24 garage-door presets and easier leader editing.
+HomeCraft 0.1.6 improves automatic roofs and joins between hand-drawn roof planes.
 
-- Copy a wall material region with Ctrl+C. Use Ctrl+V and click another face, or select walls before pasting.
-- Press Ctrl+Shift+B to apply a band across selected walls. Set the bottom and top above the floor. The band clips around doors and windows.
-- Press Ctrl+Alt+R for Wall Material Region and Ctrl+Alt+M for Material Painter.
-- Search Doors > Garage for Craftsman top windows, carriage doors, recessed panels, wood-look planks, side glass and full-view doors.
-- Use angle and endpoint snapping while editing leaders. Hold Ctrl for free movement.
-- Fix: Auto rebuild now applies the selected roof style. The pitch field accepts ratios such as 12:12.
-- Fix: Bright daylight preserves more white detail in shaded 3D overviews.
-- Fix: Painting and switching tools in 3D skip repeated work when the view has not changed.
+Fix: Short roof overhangs no longer stretch to a distant wall and form tall triangles in 3D. Automatic roofs also follow recessed upper floors and ignore interior partitions that end inside a room.
+
+Fix: Join Roof Planes moves both edges in one step. It reports gaps, unmatched ends and height differences, and shows when a shared ridge slopes.
+
+Fix: Gable roofs now work on stepped outlines with short returns. Gable and other roof styles preserve wall settings by default, including on automatic rebuilds. Check **Update wall settings** in Build Roof to review the proposed changes before applying them.
 
 ## Downloads
 

@@ -7735,17 +7735,19 @@ static void roof_opening_commands(void) {
 static int style_roof(HWND h) {
     inspector_page(h, L"Roof");
     check_combo_value(h, 2, L"Use wall settings");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 303)) && !IsDlgButtonChecked(h, 303));
     uint64_t before = json_stamp(0, plan());
     inspector_check(h, 0, true);
     const wchar_t *styles[] = {L"Hip",     L"Flat",    L"Dutch gable", L"Shed",
                                L"Gambrel", L"Mansard", L"Saltbox",     L"Gable"};
     for (int i = 0; i < COUNT(styles); i++) {
         inspector_choose(h, 2, styles[i]);
+        CHECK(IsWindowEnabled(GetDlgItem(h, 303)) && !IsDlgButtonChecked(h, 303));
         render_diagram(h);
         CHECK(json_stamp(0, plan()) == before);
     }
-    inspector_change(h, 3, L"9");
-    inspector_page(h, L"Roof height");
+    inspector_change(h, 4, L"9");
+    inspector_page(h, L"Roof options");
     inspector_choose(h, 2, L"Eaves");
     inspector_page(h, L"Structure");
     inspector_choose(h, 1, L"Rafters");
@@ -7776,8 +7778,10 @@ static int style_roof(HWND h) {
 static int decline_roof_change(HWND h) {
     inspector_page(h, L"Roof");
     inspector_check(h, 0, true);
-    inspector_check(h, 8, false);
+    check_combo_value(h, 2, L"Gable");
     inspector_choose(h, 2, L"Flat");
+    inspector_page(h, L"Roof options");
+    inspector_check(h, 4, false);
     render_diagram(h);
     return IDOK;
 }
@@ -7789,7 +7793,7 @@ static int cancel_roof_build(HWND h) {
     dialog_press(h, IDHELP);
     inspector_page(h, L"Roof");
     inspector_check(h, 0, true);
-    inspector_change(h, 3, L"12");
+    inspector_change(h, 4, L"12");
     render_diagram(h);
     return IDCANCEL;
 }
@@ -7797,7 +7801,7 @@ static int cancel_roof_build(HWND h) {
 static int replace_build_settings(HWND h) {
     inspector_page(h, L"Roof");
     inspector_check(h, 0, true);
-    inspector_change(h, 3, L"10");
+    inspector_change(h, 4, L"10");
     Json *p = plan(), *replacement = copy(settings(p));
     setnum(replacement, "roofPitch", 7);
     put(p, "settings", replacement);
@@ -7807,6 +7811,31 @@ static int replace_build_settings(HWND h) {
 
 static void supersede_roof_discard(void) {
     setnum(settings(plan()), "roofPitch", 11);
+}
+
+static int update_roof_walls(HWND h) {
+    uint64_t before = json_stamp(0, plan());
+    inspector_page(h, L"Roof");
+    inspector_check(h, 0, true);
+    inspector_choose(h, 2, L"Gable");
+    CHECK(!IsDlgButtonChecked(h, 303));
+    inspector_check(h, 3, true);
+    render_diagram(h);
+    CHECK(json_stamp(0, plan()) == before);
+    return IDOK;
+}
+
+static int review_roof_walls(HWND h) {
+    wchar_t line[1024], button[64];
+    CHECK(GetDlgItemTextW(h, IDOK, button, COUNT(button)) && !wcscmp(button, L"Apply All"));
+    CHECK(SendDlgItemMessageW(h, 11, LB_GETCOUNT, 0, 0) == 3);
+    for (int i = 0; i < 3; i++) {
+        CHECK(SendDlgItemMessageW(h, 11, LB_GETTEXTLEN, i, 0) < COUNT(line));
+        CHECK(SendDlgItemMessageW(h, 11, LB_GETTEXT, i, (LPARAM)line) > 0);
+        CHECK(wcsstr(line, i ? L"Full gable wall" : L"Pitch") && wcsstr(line, i ? L"-> On" : L"-> Default"));
+    }
+    CHECK(!count(get(plan(), "roofPlanes")) && num(get(at(get(plan(), "walls"), 0), "roof"), "pitch") == 5);
+    return 1;
 }
 
 static void build_roof_commands(void) {
@@ -7826,10 +7855,13 @@ static void build_roof_commands(void) {
     command(ROOF);
     s = settings(plan());
     CHECK(num(s, "roofPitch") == 7 && app.doc.current == index && !count(get(plan(), "roofPlanes")));
+    uint64_t wall_stamp = json_stamp(0, get(plan(), "walls"));
     expect_inspector(L"Build Roof", style_roof);
     command(ROOF);
     Json *r = get(plan(), "roofPlanes");
     CHECK(app.doc.current == index + 1 && count(r) == 2);
+    CHECK(json_stamp(0, get(plan(), "walls")) == wall_stamp && is(s, "roofBuildStyle", "gable"));
+    CHECK(!get(s, "_writeWalls"));
     CHECK(is(s, "roofFraming", "trusses") && num(s, "roofHeelHeight") == 8 && flag(s, "roofSameEaves") &&
           !flag(s, "roofSameHeight"));
     CHECK(flag(get(s, "roofSupply"), "ridgeVent") && is(s, "roofGutterStyle", "half-round"));
@@ -7862,6 +7894,28 @@ static void build_roof_commands(void) {
         CHECK(num(at(r, i), "pitch") == 0 && flag(at(r, i), "auto"));
     command(UNDO);
     CHECK(flag(at(get(plan(), "roofPlanes"), 0), "edited"));
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    setbool(settings(plan()), "autoRoof", false);
+    room_box(0, 0, 300, 192);
+    Json *walls = get(plan(), "walls");
+    setnum(ensure(at(walls, 0), "roof", OBJECT), "pitch", 5);
+    changed(true);
+    stamp = json_stamp(0, plan());
+    index = app.doc.current;
+    expect_inspector(L"Build Roof", update_roof_walls);
+    expect_choice(L"Review Wall Changes", NULL);
+    command(ROOF);
+    CHECK(json_stamp(0, plan()) == stamp && app.doc.current == index);
+    expect_inspector(L"Build Roof", update_roof_walls);
+    expect_step((DialogStep){206, L"Review Wall Changes", NULL, review_roof_walls});
+    command(ROOF);
+    CHECK(app.doc.current == index + 1 && count(get(plan(), "roofPlanes")) == 2);
+    CHECK(!get(at(walls, 0), "roof") && flag(get(at(walls, 1), "roof"), "gable") &&
+          flag(get(at(walls, 3), "roof"), "gable"));
+    CHECK(is(settings(plan()), "roofBuildStyle", "keep"));
+    command(UNDO);
+    CHECK(!count(get(plan(), "roofPlanes")) && num(get(at(get(plan(), "walls"), 0), "roof"), "pitch") == 5);
     expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
@@ -13601,8 +13655,9 @@ static void roof_join_commands(void) {
     canvas_click(140, 125, 0);
     CHECK(app.tool == SELECT_TOOL && app.sel == r && selection_count() == 1 && app.doc.current == step + 1);
     CHECK(flag(r, "edited") && !flag(r, "auto") && !flag(s, "autoRoof"));
-    CHECK(json_stamp(0, other) == target && json_stamp(0, lower) == under);
+    CHECK(json_stamp(0, other) != target && json_stamp(0, lower) == under);
     CHECK(in_outline(get(r, "outline"), v(140, 69)) && !in_outline(get(r, "outline"), v(140, 70)));
+    CHECK(in_outline(get(other, "outline"), v(140, 69)) && !in_outline(get(other, "outline"), v(140, 68)));
     CHECK(fabs(roof_z(r, v(140, 69)) - roof_z(other, v(140, 69))) < .001);
     CHECK(num(parallel, "pitch") == 6);
     command(UNDO);
@@ -13612,6 +13667,7 @@ static void roof_join_commands(void) {
     CHECK(!in_outline(get(r, "outline"), v(140, 69)) && flag(r, "auto") && json_stamp(0, other) == target);
     command(REDO);
     CHECK(in_outline(get(at(get(plan(), "roofPlanes"), 0), "outline"), v(140, 69)));
+    CHECK(in_outline(get(at(get(plan(), "roofPlanes"), 1), "outline"), v(140, 69)));
     command(UNDO);
     p = plan();
     r = at(get(p, "roofPlanes"), 0);
@@ -13635,6 +13691,32 @@ static void roof_join_commands(void) {
     CHECK(app.tool == SELECT_TOOL && app.sel == other && app.doc.current == step + 1);
     CHECK(in_outline(get(r, "outline"), v(140, 69)) && in_outline(get(other, "outline"), v(140, 69)));
     CHECK(!in_outline(get(r, "outline"), v(140, 70)) && !in_outline(get(other, "outline"), v(140, 68)));
+    command(UNDO);
+    p = plan();
+    r = at(get(p, "roofPlanes"), 0);
+    other = at(get(p, "roofPlanes"), 1);
+    ring = get(other, "outline");
+    for (int i = 0; i < 2; i++) {
+        double x = i ? 60 : 320;
+        setpt(other, "baseA", v(x, 141));
+        setpt(other, "baseB", v(x + 240, 141));
+        EACH (ring, j)
+            setxy(at(ring, j), v(x + ((j == 1 || j == 2) ? 240 : 0), xy(at(ring, j)).y));
+        changed(true);
+        stamp = json_stamp(0, p);
+        step = app.doc.current;
+        select_one(r);
+        command(JOIN_ROOFS);
+        expect_prompt(L"HomeCraft", i ? L"One edge extends" : L"miss each other by", IDOK);
+        canvas_click((int)x + 60, 140, 0);
+        if (!i) {
+            CHECK(app.doc.current == step && json_stamp(0, p) == stamp && app.variant == JOIN_ROOFS);
+            key_event(app.canvas, VK_ESCAPE, false, false, false);
+        } else {
+            CHECK(app.doc.current == step + 1 && app.tool == SELECT_TOOL);
+            CHECK(count(get(r, "outline")) == 5 && count(get(other, "outline")) == 5);
+        }
+    }
     expect_prompt(L"HomeCraft", L"Save changes", IDNO);
     command(NEW_PLAN);
     check_ui_idle();
