@@ -497,6 +497,18 @@ unsafe fn validate_options(o: *mut Json) {
     }
     check_choices(
         o,
+        c"garagePanel".as_ptr().cast_mut(),
+        c"raised|long|grooved|shaker|crossbuck|plank|flush"
+            .as_ptr()
+            .cast_mut(),
+    );
+    check_choices(
+        o,
+        c"garageLayout".as_ptr().cast_mut(),
+        c"top|left|right|all".as_ptr().cast_mut(),
+    );
+    check_choices(
+        o,
         c"lites".as_ptr().cast_mut(),
         c"none|colonial|prairie|craftsman|diamond"
             .as_ptr()
@@ -762,7 +774,9 @@ pub unsafe extern "C" fn normalize_openings(p: *mut Json, loading: bool) {
     refit_wall_openings(PlanEdit::from_raw(p));
 }
 
-const DYNAMIC_OPTIONS: [&CStr; 40] = [
+const DYNAMIC_OPTIONS: [&CStr; 42] = [
+    c"garagePanel",
+    c"garageLayout",
     c"casing",
     c"sillTrim",
     c"lites",
@@ -3947,6 +3961,16 @@ impl OpeningEditor {
                 POSITIVE,
             )
             .range(3.0, 1.0, 24.0);
+        fields.add(wide_str!("Specialty"), c"garagePanel", wide_str!("Garage panels"), CHOICE)
+            .options(c"raised=Raised|long=Long raised|grooved=Grooved|shaker=Shaker|crossbuck=Carriage crossbuck|plank=Horizontal planks|flush=Flush");
+        fields
+            .add(
+                wide_str!("Specialty"),
+                c"garageLayout",
+                wide_str!("Garage window position"),
+                CHOICE,
+            )
+            .options(c"top=Top row|left=Left stack|right=Right stack|all=Full view");
         fields.add(
             wide_str!("Specialty"),
             c"garageWindows",

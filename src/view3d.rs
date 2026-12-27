@@ -2153,11 +2153,35 @@ impl ViewPose {
     }
 }
 
+// Keep daylight below the fixed-function color clamp on sun-facing white
+// surfaces. Scale both lights together so their ratio and tint stay intact.
+fn overview_light(fill: &mut [f32; 4], power: &mut [f32; 4]) {
+    let peak = (0..3).map(|i| fill[i] + power[i]).fold(0.96_f32, f32::max);
+    for i in 0..3 {
+        fill[i] *= 0.96 / peak;
+        power[i] *= 0.96 / peak;
+    }
+}
+
+#[test]
+fn overview_preserves_white_detail_and_dim_light() {
+    let mut fill = [0.67, 0.67, 0.685, 1.];
+    let mut power = [0.46, 0.45, 0.44, 1.];
+    overview_light(&mut fill, &mut power);
+    for i in 0..3 {
+        assert!(fill[i] + power[i] <= 0.961 && power[i] > 0.35);
+    }
+    assert_eq!((fill[3], power[3]), (1., 1.));
+    let mut night = [0.12; 4];
+    overview_light(&mut night, &mut power);
+    assert_eq!(night, [0.12; 4]);
+}
+
 fn daylight(frame: &gl::Frame, sky: &Sky, options: PlanRef<'_>, walk: bool, mode: i32) {
     let light = [sky.key.x as f32, sky.key.y as f32, sky.key.z as f32, 0.];
     let contrast = options.flag(c"shadingContrast");
     let gain = (if contrast { 0.72 } else { 0.46 }) * (sky.intensity / 2.6);
-    let power = [
+    let mut power = [
         (gain * sky.tint.x) as f32,
         (gain * sky.tint.y * 0.97) as f32,
         (gain * sky.tint.z * 0.95) as f32,
@@ -2175,7 +2199,10 @@ fn daylight(frame: &gl::Frame, sky: &Sky, options: PlanRef<'_>, walk: bool, mode
     if matches!(mode, LINE_MODE | R_HAND) {
         ambient = 0.77;
     }
-    let fill = [ambient as f32, ambient as f32, (ambient + 0.015) as f32, 1.];
+    let mut fill = [ambient as f32, ambient as f32, (ambient + 0.015) as f32, 1.];
+    if !walk && !matches!(mode, LINE_MODE | R_HAND | R_GLASS | R_TECH) {
+        overview_light(&mut fill, &mut power);
+    }
     frame.sunlight(fill, power, light);
 }
 

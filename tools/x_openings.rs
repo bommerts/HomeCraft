@@ -50,7 +50,7 @@ pub(super) fn extend(mut root: PlanEdit<'_>) {
         let spec = spec_for(row);
         validate_spec(&id, row.name, &spec, &valid_materials);
         let order = 100.0 + f64::from(added);
-        let entry = build_style(row, &id, &spec, order);
+        let entry = build_style(row.name, Some(row.folder), &id, &spec, order);
         assert!(
             root.field(c"styles").append_owned(entry),
             "failed to append style {id}"
@@ -59,6 +59,167 @@ pub(super) fn extend(mut root: PlanEdit<'_>) {
     }
 
     assert_eq!(added, 109, "unexpected number of opening designs");
+    // Independent designs. Width-specific entries also support resizing
+    // through the regular opening editor. Costs are planning allowances.
+    for (key, label, panel, finish, windows, grid, cols, rows, glass) in [
+        (
+            "craftsman",
+            "Craftsman divided lite",
+            "shaker",
+            "door-white",
+            "top",
+            "colonial",
+            3,
+            1,
+            "clear",
+        ),
+        (
+            "craftsman-cedar",
+            "Craftsman cedar transom",
+            "shaker",
+            "wood-cedar",
+            "top",
+            "craftsman",
+            3,
+            1,
+            "clear",
+        ),
+        (
+            "craftsman-oak",
+            "Craftsman oak six lite",
+            "shaker",
+            "door-oak",
+            "top",
+            "colonial",
+            3,
+            2,
+            "frosted",
+        ),
+        (
+            "prairie",
+            "Prairie recessed",
+            "shaker",
+            "door-navy",
+            "top",
+            "prairie",
+            3,
+            2,
+            "clear",
+        ),
+        (
+            "carriage",
+            "Carriage crossbuck",
+            "crossbuck",
+            "door-white",
+            "top",
+            "colonial",
+            4,
+            2,
+            "clear",
+        ),
+        (
+            "carriage-walnut",
+            "Carriage diamond",
+            "crossbuck",
+            "wood-walnut",
+            "top",
+            "diamond",
+            3,
+            2,
+            "clear",
+        ),
+        (
+            "ranch",
+            "Ranch long panel",
+            "long",
+            "door-white",
+            "top",
+            "colonial",
+            4,
+            2,
+            "clear",
+        ),
+        (
+            "grooved",
+            "Grooved short panel",
+            "grooved",
+            "door-oak",
+            "off",
+            "none",
+            1,
+            1,
+            "clear",
+        ),
+        (
+            "plank",
+            "Horizontal walnut plank",
+            "plank",
+            "wood-walnut",
+            "off",
+            "none",
+            1,
+            1,
+            "clear",
+        ),
+        (
+            "flush-left",
+            "Flush steel left glass stack",
+            "flush",
+            "metal-black",
+            "left",
+            "none",
+            1,
+            1,
+            "frosted",
+        ),
+        (
+            "flush-right",
+            "Flush steel right glass stack",
+            "flush",
+            "door-white",
+            "right",
+            "none",
+            1,
+            1,
+            "tinted",
+        ),
+        (
+            "full-view",
+            "Full view aluminum",
+            "flush",
+            "metal-aluminum",
+            "all",
+            "none",
+            1,
+            1,
+            "tinted",
+        ),
+    ] {
+        for (feet, width, cost) in [(9, 108., 1550.), (16, 192., 2450.)] {
+            let id = format!("door-garage-{key}-{feet}");
+            let title = format!("{label} garage door {feet}x7");
+            let glazed = windows != "off";
+            let spec = StyleSpec::door("garage", "Doors/Garage", width, 84., cost)
+                .casing(CasingSpec::garage()).hardware("black")
+                .lites(grid, cols, rows, 0.85).garage_windows(glazed)
+                .glazed(glazed, false).glass(glass).mat("leaf", finish)
+                .sizes(&[(96.,84.),(108.,84.),(108.,96.),(192.,84.),(192.,96.),(216.,96.)])
+                .kw(&["garage", "overhead", "sectional", label, panel, finish, grid, glass])
+                .note("HomeCraft concept. Adjust panels and glazing under Specialty. Verify dimensions and prices with your supplier.");
+            assert!(seen_ids.insert(id.clone()));
+            validate_spec(&id, &title, &spec, &valid_materials);
+            let mut style = build_style(&title, None, &id, &spec, 100. + f64::from(added));
+            let mut resolved = style.edit().into_field(c"resolved");
+            set_str(&mut resolved, c"garagePanel", panel);
+            set_str(
+                &mut resolved,
+                c"garageLayout",
+                if glazed { windows } else { "top" },
+            );
+            assert!(root.field(c"styles").append_owned(style));
+            added += 1;
+        }
+    }
     assert_eq!(
         root.view().field(c"styles").count(),
         original_count + added,
@@ -752,7 +913,7 @@ fn validate_spec(id: &str, label: &str, s: &StyleSpec, valid_materials: &HashSet
 // ---------------------------------------------------------------------------
 // JSON serialization
 
-fn build_keywords(row: Row, extra: &[&'static str]) -> Vec<String> {
+fn build_keywords(folder: Option<&str>, extra: &[&'static str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |word: &str| {
@@ -768,7 +929,10 @@ fn build_keywords(row: Row, extra: &[&'static str]) -> Vec<String> {
     for &w in extra {
         push(w);
     }
-    for seg in row.folder.split('/') {
+    let Some(folder) = folder else {
+        return out;
+    };
+    for seg in folder.split('/') {
         let seg = seg.trim();
         if !matches!(
             seg,
@@ -803,13 +967,13 @@ fn build_casing(c: CasingSpec, full: bool) -> Owned {
     obj
 }
 
-fn build_style(row: Row, id: &str, s: &StyleSpec, order: f64) -> Owned {
+fn build_style(label: &str, folder: Option<&str>, id: &str, s: &StyleSpec, order: f64) -> Owned {
     let (arch, rise, spring) = s.resolved_arch();
     let mut obj = Owned::empty_object();
     {
         let mut e = obj.edit();
         set_str(&mut e, c"id", id);
-        set_str(&mut e, c"label", row.name);
+        set_str(&mut e, c"label", label);
         set_str(&mut e, c"kind", s.kind);
 
         let mut defs = Owned::empty_object();
@@ -865,7 +1029,7 @@ fn build_style(row: Row, id: &str, s: &StyleSpec, order: f64) -> Owned {
         }
 
         set_num(&mut e, c"cost", s.cost);
-        let kws = build_keywords(row, &s.keywords);
+        let kws = build_keywords(folder, &s.keywords);
         set_str_list(&mut e, c"keywords", &kws);
         if !s.note.is_empty() {
             set_str(&mut e, c"note", &s.note);

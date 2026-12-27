@@ -1399,7 +1399,10 @@ impl OpeningBuild<'_> {
         let h = self.height - 0.75;
         let t = self.depth;
         let n: i32 = if h > 90.0 { 5 } else { 4 };
-        let across: i32 = clamp(round(self.width / 24.0), 2.0, 36.0) as i32;
+        let panel = self.r.text(c"garagePanel").to_bytes();
+        let layout = self.r.text(c"garageLayout").to_bytes();
+        let wide = matches!(panel, b"long" | b"shaker" | b"crossbuck") || layout == b"all";
+        let across = clamp(round(self.width / if wide { 48. } else { 24. }), 2., 36.) as i32;
         let height = h / (n as f64);
         let width = (2.0 * x) / (across as f64);
         let lift = if self.r.flag(c"showOpen3d") {
@@ -1413,34 +1416,107 @@ impl OpeningBuild<'_> {
             let angle = -acos(1.0 - leg);
             let back = ((-t) + 1.4) - fmax(0.0, low - h);
             let p = tilt_plane(shift_plane(e, 0.0, fmin(low, h), back), 0.0, 0.0, angle);
-            let glazed = i == n - 1 && self.r.flag(c"garageWindows");
-            if !glazed {
-                self.elevation_box(p, -x, 0.12, x, height - 0.12, -0.875, 0.875, self.leaf);
-            }
             for k in 0..across {
-                let left = (k as f64) * width - x;
+                let left = k as f64 * width - x;
+                let right = left + width;
+                let glazed = self.r.flag(c"garageWindows")
+                    && match layout {
+                        b"all" => true,
+                        b"left" => k == 0,
+                        b"right" => k == across - 1,
+                        _ => i == n - 1,
+                    };
                 if glazed {
-                    self.sash_panel(
-                        p,
-                        left,
-                        0.12,
-                        left + width,
-                        height - 0.12,
-                        2.4,
-                        1.75,
-                        0,
-                        self.leaf,
-                    );
-                } else {
-                    self.raised_panel(
-                        shift_plane(p, 0.0, 0.0, 0.99),
+                    self.sash_panel(p, left, 0.12, right, height - 0.12, 2.4, 1.75, 0, self.leaf);
+                    continue;
+                }
+                self.elevation_box(
+                    p,
+                    left,
+                    0.12,
+                    right,
+                    height - 0.12,
+                    -0.875,
+                    0.875,
+                    self.leaf,
+                );
+                if height < 6. || width < 6. {
+                    continue;
+                }
+                match panel {
+                    b"flush" => {}
+                    b"plank" => {
+                        for j in 0..3 {
+                            let y = j as f64 * height / 3.;
+                            self.elevation_box(
+                                p,
+                                left,
+                                y + 0.14,
+                                right,
+                                y + height / 3. - 0.14,
+                                0.875,
+                                1.12,
+                                self.leaf,
+                            );
+                        }
+                    }
+                    b"shaker" | b"crossbuck" => {
+                        let rail = 2.25;
+                        for (a, b) in [(left, left + rail), (right - rail, right)] {
+                            self.elevation_box(p, a, 0.12, b, height - 0.12, 0.875, 1.6, self.leaf);
+                        }
+                        for y in [0.12, height - rail - 0.12] {
+                            self.elevation_box(
+                                p,
+                                left + rail,
+                                y,
+                                right - rail,
+                                y + rail,
+                                0.875,
+                                1.6,
+                                self.leaf,
+                            );
+                        }
+                        if panel == b"crossbuck" {
+                            for (a, b) in [(left + rail, right - rail), (right - rail, left + rail)]
+                            {
+                                self.profile_bar(
+                                    p,
+                                    v(a, rail),
+                                    v(b, height - rail),
+                                    1.65,
+                                    0.875,
+                                    1.55,
+                                    self.leaf,
+                                );
+                            }
+                        }
+                    }
+                    b"grooved" => {
+                        for j in 0..5 {
+                            let step = (width - 3.) / 5.;
+                            let a = left + 1.5 + j as f64 * step;
+                            self.elevation_box(
+                                p,
+                                a + 0.1,
+                                2.,
+                                a + step - 0.1,
+                                height - 2.,
+                                0.875,
+                                1.28,
+                                self.leaf,
+                            );
+                        }
+                    }
+                    _ => self.raised_panel(
+                        shift_plane(p, 0., 0., 0.99),
                         left + 1.25,
                         2.5,
-                        (left + width) - 1.25,
+                        right - 1.25,
                         height - 2.5,
                         0.5,
                         true,
-                    );
+                    ),
                 }
             }
             if i == 0 {

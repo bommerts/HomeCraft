@@ -3289,7 +3289,6 @@ pub unsafe extern "C" fn note_motion(raw: V, keys: u64) {
         || cmd == NOTE_RICH
         || cmd == NOTE_LIST
         || cmd == TEXT_TOOL
-        || ((cmd == NOTE_CALLOUT || cmd == NOTE_FLAG) && app().drag.get() == 1)
         || cmd == NOTE_LABEL
     {
         app().end.set(note_grid(raw, keys));
@@ -3309,8 +3308,8 @@ pub unsafe extern "C" fn note_motion(raw: V, keys: u64) {
     } else {
         app().end.set(snap_position(
             raw,
-            ((note_sketch() as i32) != 0
-                && app().sketch.get() != (null_mut::<c_void>() as *mut Json)),
+            (note_sketch() && !app().sketch.get().is_null())
+                || (matches!(cmd, NOTE_CALLOUT | NOTE_FLAG) && app().drag.get() == 1),
             (keys & 8u64) != 0 || (keydown(17) as i32) != 0,
             keydown(83),
             (keys & 4u64) != 0 || (keydown(16) as i32) != 0,

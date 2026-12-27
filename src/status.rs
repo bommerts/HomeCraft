@@ -563,8 +563,13 @@ impl ToolHint<'_> {
                     wide_str!("Click points. Enter to finish, Backspace to undo, Esc to cancel")
                 };
             } else if variant == WALL_REGION {
-                hint =
-                    wide_str!("Click a wall face to cover it or drag along the wall to add a band");
+                hint = if self.options.flag(c"wallBand") {
+                    wide_str!(
+                        "Click wall faces to paste the copied finish and heights. Esc to finish"
+                    )
+                } else {
+                    wide_str!("Click a wall face to cover it or drag along the wall to add a band")
+                };
             }
         }
         if let Some(cad) = self.cad {

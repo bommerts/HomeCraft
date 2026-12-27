@@ -1,8 +1,13 @@
-HomeCraft has a new house logo and matching Windows app and installer icons.
+HomeCraft 0.1.5 adds faster wall finishing, 24 garage-door presets and easier leader editing.
 
-Choose **Help > Check for Updates** or **Edit > Preferences > General > Check for Updates** to check anytime, even with automatic checks off.
-
-In **General**, you can choose whether to check at startup, once a day while HomeCraft is open, or both. Both options start enabled unless you previously turned automatic checks off. HomeCraft asks before downloading an update.
+- Copy a wall material region with Ctrl+C. Use Ctrl+V and click another face, or select walls before pasting.
+- Press Ctrl+Shift+B to apply a band across selected walls. Set the bottom and top above the floor. The band clips around doors and windows.
+- Press Ctrl+Alt+R for Wall Material Region and Ctrl+Alt+M for Material Painter.
+- Search Doors > Garage for Craftsman top windows, carriage doors, recessed panels, wood-look planks, side glass and full-view doors.
+- Use angle and endpoint snapping while editing leaders. Hold Ctrl for free movement.
+- Fix: Auto rebuild now applies the selected roof style. The pitch field accepts ratios such as 12:12.
+- Fix: Bright daylight preserves more white detail in shaded 3D overviews.
+- Fix: Painting and switching tools in 3D skip repeated work when the view has not changed.
 
 ## Downloads
 

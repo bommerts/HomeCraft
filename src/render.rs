@@ -1830,6 +1830,7 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
     } else if !extend {
         select_one(o);
     }
+    crate::walls::remember_wall_face(o, hit, extend);
     app().picked_owner.set(o);
     app().picked_normal.set(v(hit.normal.x, hit.normal.z));
     update_ui();
@@ -1839,7 +1840,7 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_model_hit(x: i32, y: i32) -> bool {
-    surface_pick(x, y).is_some_and(|hit| paint_hit(hit))
+    crate::painter::paint_click_3d(x, y).is_some_and(|hit| paint_hit(hit))
 }
 
 fn walk_pose(job: &Job, route: &mut Playback, fraction: f64) -> Lens {

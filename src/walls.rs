@@ -2143,6 +2143,315 @@ fn append_face(
     })
 }
 
+pub(crate) fn copy_band(plan: PlanRef<'_>, region: PlanRef<'_>) -> Option<json::Owned> {
+    if region.is_null() {
+        return None;
+    }
+    let mut clip = json::Owned::empty_object();
+    let key = paint_key(region.id(), c"face")?;
+    let finish = plan.field(c"materials").text(&key);
+    let mut band = clip.edit();
+    band.set_flag(c"wallBand", true);
+    band.set_text(
+        c"material",
+        if finish.is_empty() {
+            DEFAULT_FACE
+        } else {
+            finish
+        },
+    );
+    band.set_text(c"side", region.text(c"side"));
+    band.set_number(c"y0", region.num(c"y0").min(region.num(c"y1")));
+    band.set_number(c"y1", region.num(c"y0").max(region.num(c"y1")));
+    Some(clip)
+}
+
+// Resolve all hosts and validate the entire batch before appending any rows.
+// Use ordinary partial regions so wall pieces clip them at openings and slopes.
+fn apply_band(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    band: PlanRef<'_>,
+    targets: &[(*mut Json, &'static CStr)],
+) -> Option<Vec<RegionChoice>> {
+    let (bottom, top) = (band.num(c"y0"), band.num(c"y1"));
+    let material = band.text(c"material");
+    if targets.is_empty()
+        || material.is_empty()
+        || !(bottom >= 0. && top <= 10000. && top - bottom >= 0.5)
+    {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &(id, side) in targets {
+        if !seen.insert((id, side)) {
+            continue;
+        }
+        let plan = drawing.view();
+        let wall = plan.field(c"walls").resolve_child(id);
+        let end = length(wall.direction());
+        if end < 0.5
+            || !can_cover(lib, plan, wall)
+            || matches!(
+                wall.text(c"kind").to_bytes(),
+                b"invisible" | b"slab-footing"
+            )
+        {
+            return None;
+        }
+        let mut existing = None;
+        for (i, r) in plan.field(c"wallRegions").children().enumerate() {
+            if !r.is(c"wallId", wall.id())
+                || !r.is(c"side", side)
+                || r.num(c"s1") <= 0.
+                || r.num(c"s0") >= end
+            {
+                continue;
+            }
+            if !r.flag(c"full")
+                && (r.num(c"y1").max(r.num(c"y0")) <= bottom
+                    || r.num(c"y1").min(r.num(c"y0")) >= top)
+            {
+                continue;
+            }
+            // Repainting the same extent is safe. Do not cover a different
+            // finish with coincident surfaces or remove part of it silently.
+            if r.flag(c"full")
+                || r.num(c"s0").abs() > 0.001
+                || (r.num(c"s1") - end).abs() > 0.001
+                || r.num(c"y0") != bottom
+                || r.num(c"y1") != top
+                || group_locked(lib, plan, c"wallRegions", r)
+                || existing.is_some()
+            {
+                return None;
+            }
+            existing = Some((i as i32, paint_key(r.id(), c"face")?));
+        }
+        let mut draft = json::Owned::empty_object();
+        draft.edit().set_text(c"wallId", wall.id());
+        draft.edit().set_text(c"side", side);
+        for (key, value) in [(c"s0", 0.), (c"s1", end), (c"y0", bottom), (c"y1", top)] {
+            draft.edit().set_number(key, value);
+        }
+        edits.push((draft, existing));
+    }
+    // Append before repainting so a failed allocation cannot leave an
+    // existing row changed without the caller detecting a partial append.
+    edits.sort_by_key(|(_, existing)| existing.is_some());
+    let mut rows = Vec::new();
+    for (draft, existing) in edits {
+        if let Some((index, key)) = existing {
+            if material == DEFAULT_FACE {
+                drawing.field(c"materials").unset(&key);
+            } else {
+                drawing.ensure_object(c"materials").set_text(&key, material);
+            }
+            rows.push(RegionChoice {
+                index,
+                created: false,
+            });
+        } else {
+            rows.push(append_face(&mut drawing, draft, material)?);
+        }
+    }
+    Some(rows)
+}
+
+unsafe fn finish_band(band: PlanRef<'_>, targets: &[(*mut Json, &'static CStr)]) {
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let material = band.text(c"material");
+    if unsafe { catalog_material(plan(), material.as_ptr().cast_mut()) }.is_null() {
+        unsafe {
+            notice(wide_ptr!(
+                "That finish is unavailable in this plan. Choose a material from the library."
+            ))
+        };
+        return;
+    }
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let count = drawing.view().field(c"wallRegions").count();
+    let Some(rows) = apply_band(lib, drawing.reborrow(), band, targets) else {
+        if drawing.view().field(c"wallRegions").count() != count {
+            unsafe { changed(false) };
+        } else {
+            unsafe {
+                notice(wide_ptr!("No band applied. Check for locked walls, overlapping regions or elevations less than 1/2 inch apart."))
+            };
+        }
+        return;
+    };
+    for (i, choice) in rows.iter().enumerate() {
+        let row = choice.row(drawing.view());
+        if i == 0 {
+            unsafe { select_one(row) }
+        } else {
+            unsafe { toggle_selection(row) };
+        }
+    }
+    unsafe { changed(true) };
+}
+
+thread_local! {
+    // One entry per currently selected wall, discarded on a drawing change.
+    static PICKED_FACES: RefCell<Vec<(DrawingMark, *mut Json, &'static CStr)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn remember_wall_face(id: *mut Json, hit: PaintHit, extend: bool) {
+    PICKED_FACES.with_borrow_mut(|faces| {
+        faces.retain(|(mark, wall, _)| {
+            extend && mark.current() && *wall != id && app().contains_item(*wall)
+        });
+        if !app().contains_item(id) || id.is_null() {
+            return;
+        }
+        let slot = fixed_cstr(&hit.slot).to_bytes();
+        let side = if slot.starts_with(b"left") || slot == b"lower-left" {
+            c"left"
+        } else if slot.starts_with(b"right") || slot == b"lower-right" {
+            c"right"
+        } else {
+            return;
+        };
+        if let Some(mark) = DrawingMark::capture() {
+            faces.push((mark, id, side));
+        }
+    });
+}
+
+fn band_targets(drawing: PlanRef<'_>, side: &CStr) -> Vec<(*mut Json, &'static CStr)> {
+    let mut targets = Vec::new();
+    let editor = app();
+    for i in 0..editor.selection_len() {
+        let id = editor.selection_at(i as i32);
+        let wall = drawing.field(c"walls").resolve_child(id);
+        if wall.is_null() {
+            continue;
+        }
+        let outside =
+            wall.is(c"extSide", c"right") || (!wall.has(c"extSide") && wall.flag(c"reverseLayers"));
+        let right = match side.to_bytes() {
+            b"picked" => PICKED_FACES.with_borrow(|faces| {
+                faces
+                    .iter()
+                    .find(|(mark, wall, _)| *wall == id && mark.current())
+                    .map_or(outside, |(_, _, face)| *face == c"right")
+            }),
+            b"right" => true,
+            b"left" | b"both" => false,
+            b"inside" => !outside,
+            _ => outside,
+        };
+        targets.push((id, if right { c"right" } else { c"left" }));
+        if side == c"both" {
+            targets.push((id, c"right"));
+        }
+    }
+    targets
+}
+
+unsafe fn band_dialog(mut band: json::Owned) {
+    let Some(mark) = (unsafe { PropertyMark::capture() }) else {
+        return;
+    };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if band_targets(drawing, c"outside").is_empty() {
+        unsafe {
+            notice(wide_ptr!(
+                "Select one or more walls first. Use Shift to add walls to the selection."
+            ))
+        };
+        return;
+    }
+    let mats = finish_picker(
+        unsafe { PlanRef::from_raw(scene_library().data) },
+        unsafe { PlanRef::from_raw(app().catalog.get()) },
+        drawing,
+    );
+    let mut fields = InspectorFields::default();
+    let picked = app().view.get() != PLAN_VIEW
+        && PICKED_FACES.with_borrow(|faces| {
+            faces
+                .iter()
+                .any(|(mark, id, _)| mark.current() && app().contains_item(*id))
+        });
+    if picked {
+        band.edit().set_text(c"side", c"picked");
+    }
+    fields.add(wide_str!("Band"), c"side", wide_str!("Wall faces"), CHOICE)
+        .options(if picked {
+            c"picked=Picked faces (exterior if unset)|outside=Exterior side|inside=Interior side|left=Left|right=Right|both=Both sides"
+        } else { c"outside=Exterior side|inside=Interior side|left=Left|right=Right|both=Both sides" });
+    fields
+        .add(
+            wide_str!("Band"),
+            c"y0",
+            wide_str!("Bottom above floor"),
+            DISTANCE,
+        )
+        .range(0., 0., 9999.);
+    fields
+        .add(
+            wide_str!("Band"),
+            c"y1",
+            wide_str!("Top above floor"),
+            DISTANCE,
+        )
+        .range(36., 0.5, 10000.);
+    fields
+        .add(
+            wide_str!("Band"),
+            c"material",
+            wide_str!("Material"),
+            CHOICE,
+        )
+        .shared_items(&mats);
+    if unsafe { fields.edit(wide_str!("Apply Wall Material Band"), &mut band) && mark.current() } {
+        let targets = band_targets(
+            unsafe { PlanRef::from_raw(plan()) },
+            band.view().text(c"side"),
+        );
+        unsafe { finish_band(band.view(), &targets) };
+    }
+}
+
+pub(crate) unsafe fn paste_band() {
+    let Some(band) = (unsafe { PlanRef::from_raw(app().clipboard.get()) }).duplicate() else {
+        return;
+    };
+    if band_targets(unsafe { PlanRef::from_raw(plan()) }, c"outside").is_empty() {
+        let base =
+            if app().view.get() == PLAN_VIEW || walker_view() || app().view.get() == FRAME_VIEW {
+                EXTERIOR
+            } else {
+                SELECT_TOOL
+            };
+        unsafe { begin_variant(base, WALL_REGION, Some(band)) };
+    } else {
+        unsafe { band_dialog(band) };
+    }
+}
+
+unsafe fn stamp_band(id: *mut Json, point: V) -> bool {
+    let options = unsafe { PlanRef::from_raw(app().tool_options.get()) };
+    if !options.flag(c"wallBand") {
+        return false;
+    }
+    let wall = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"walls")
+        .resolve_child(id);
+    let side = if cross(wall.direction(), sub(point, wall.point(c"a"))) >= 0. {
+        c"left"
+    } else {
+        c"right"
+    };
+    if let Some(band) = options.duplicate() {
+        unsafe { finish_band(band.view(), &[(id, side)]) };
+    }
+    true
+}
+
 fn choose_face(
     lib: PlanRef<'_>,
     drawing: &mut PlanEdit<'_>,
@@ -2551,8 +2860,11 @@ pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
             let current = unsafe { PlanRef::from_raw(plan()) };
             if let Some(wall) = target.resolve(current) {
                 let identity = wall.as_ptr().cast_mut();
+                let q = add(wall.along(drag.a.x), drag.normal);
+                if unsafe { stamp_band(identity, q) } {
+                    return true;
+                }
                 if distance <= 4. {
-                    let q = add(wall.along(drag.a.x), drag.normal);
                     unsafe { choose_editor_face(identity, q, q, true) };
                 } else if unsafe {
                     apply_sections(identity, drag.normal, drag.a, drag.b, DEFAULT_FACE)
@@ -2618,6 +2930,60 @@ pub unsafe extern "C" fn region_preview() {
             }
         });
     });
+}
+
+#[test]
+fn bands_copy_heights_clip_openings_and_preserve_hosts() {
+    let mut plan = json::Owned::from_bytes(
+        br#"{
+        "levels":[{"id":"L","height":96}],
+        "walls":[
+          {"id":"a","levelId":"L","a":{},"b":{"x":180},"height":96,"thickness":6},
+          {"id":"b","levelId":"L","a":{"y":100},"b":{"x":140,"y":100},"height":96,"thickness":6}],
+        "openings":[
+          {"id":"door","kind":"door","wallId":"a","offset":42,"width":36,"sill":0,"height":80},
+          {"id":"win","kind":"window","wallId":"a","offset":120,"width":40,"sill":30,"height":42}],
+        "materials":{"src:face":"brick-red"},
+        "wallRegions":[{"id":"src","wallId":"b","side":"left","s0":0,"s1":40,"y0":12,"y1":48}]
+    }"#,
+    )
+    .unwrap();
+    let p = plan.view();
+    let band = copy_band(p, p.field(c"wallRegions").at(0)).unwrap();
+    let walls = p.field(c"walls");
+    let stamp = walls.stamp(p.field(c"openings").stamp(0));
+    let a = walls.at(0).as_ptr().cast_mut();
+    let b = walls.at(1).as_ptr().cast_mut();
+    let lib = PlanRef::empty();
+    let targets = [(a, c"left"), (b, c"right"), (a, c"left")];
+    assert!(apply_band(lib, plan.edit(), band.view(), &[(a, c"left"), (b, c"left")]).is_none());
+    assert_eq!(plan.view().field(c"wallRegions").count(), 1);
+    for _ in 0..2 {
+        assert_eq!(
+            apply_band(lib, plan.edit(), band.view(), &targets)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(plan.view().field(c"wallRegions").count(), 3);
+    }
+    let p = plan.view();
+    assert_eq!(
+        stamp,
+        p.field(c"walls").stamp(p.field(c"openings").stamp(0))
+    );
+    let row = p.field(c"wallRegions").at(1);
+    assert_eq!((row.num(c"y0"), row.num(c"y1")), (12., 48.));
+    assert!(p
+        .field(c"materials")
+        .is(&paint_key(row.id(), c"face").unwrap(), c"brick-red"));
+    let mut graph = DetectedFaces::new(p, c"L");
+    let area =
+        unsafe { visible_region_area(Library::default(), p, row, graph.as_ptr_for_read(), &[]) };
+    assert!(
+        (area - (180. * 36. - 36. * 36. - 40. * 18.)).abs() < 0.01,
+        "{area}"
+    );
 }
 
 #[test]
@@ -6002,6 +6368,14 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
             WALL_TYPES_EDIT => {
                 edit_wall_types();
             }
+            WALL_BAND => {
+                let mut band = json::Owned::empty_object();
+                band.edit().set_text(c"side", c"outside");
+                band.edit().set_text(c"material", DEFAULT_FACE);
+                band.edit().set_number(c"y0", 0.);
+                band.edit().set_number(c"y1", 36.);
+                unsafe { band_dialog(band) };
+            }
             WALL_REGION => {
                 begin_variant(
                     if app().view.get() == PLAN_VIEW
@@ -6060,6 +6434,9 @@ pub unsafe extern "C" fn wall_draw(a: V, b: V) -> bool {
             tool_zoom(),
         );
         if !wall.is_null() {
+            if unsafe { stamp_band(wall.as_ptr().cast_mut(), a) } {
+                return true;
+            }
             choose_editor_face(
                 wall.as_ptr().cast_mut(),
                 a,

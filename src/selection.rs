@@ -1858,6 +1858,10 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 }
             }
             PASTE_HOLD => {
+                if PlanRef::from_raw(app().clipboard.get()).flag(c"wallBand") {
+                    crate::walls::paste_band();
+                    return true;
+                }
                 if app().edit_mode.get() == POSITION_PASTE {
                     edit_mode(0);
                 }
@@ -1875,7 +1879,9 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 }
             }
             POSITION_PASTE => {
-                if !app().clipboard.get().is_null() {
+                if PlanRef::from_raw(app().clipboard.get()).flag(c"wallBand") {
+                    crate::walls::paste_band();
+                } else if !app().clipboard.get().is_null() {
                     edit_mode(POSITION_PASTE);
                 }
             }
@@ -2744,7 +2750,10 @@ unsafe fn editor_action(
     let p = drawing.as_ptr().cast_mut();
     let item = first.native();
     match cmd {
-        PASTE_HOLD => a.enabled = !app().clipboard.get().is_null(),
+        PASTE_HOLD => {
+            let clip = unsafe { PlanRef::from_raw(app().clipboard.get()) };
+            a.enabled = !clip.is_null() && !clip.flag(c"wallBand");
+        }
         MAKE_WELL => a.enabled = needs_stairwell(p, item, stair_layout(p, item, None, null_mut())),
         OPEN_2D | CLOSE_2D | OPEN_3D | CLOSE_3D => {
             let three = cmd >= OPEN_3D;

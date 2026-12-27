@@ -727,6 +727,7 @@ pub const STYLE_PALETTES: i32 = 5547;
 pub const DETAIL_DESIGNATIONS: i32 = 5548;
 pub const DETAIL_SHEET: i32 = 5549;
 pub const X18_LIBRARY: i32 = 5550;
+pub const WALL_BAND: i32 = 5551;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;

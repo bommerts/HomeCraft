@@ -11251,6 +11251,10 @@ static void test_keymap(void) {
     setstr(cad, "kind", "line");
     select_one(cad);
     CHECK(shortcut_token(PLAN_VIEW, "3") == CAD_BREAK);
+    CHECK(shortcut_token(PLAN_VIEW, "Ctrl+Alt+R") == WALL_REGION);
+    CHECK(shortcut_token(ORBIT_VIEW, "Ctrl+Alt+M") == PAINT_TOOL);
+    CHECK(shortcut_token(ORBIT_VIEW, "Ctrl+Shift+B") == command_id("wall-material-band"));
+    CHECK(command_id("wall-material-band") != 0);
     select_one(NULL);
     CHECK(!shortcut_token(PLAN_VIEW, "R") && !shortcut_token(PLAN_VIEW, "D"));
     CHECK(!shortcut_token(SHEETS, "Ctrl+D") && !shortcut_token(ESTIMATE, "Shift+M"));
@@ -25641,6 +25645,17 @@ static void test_region_carry(void) {
     CLOSE_TO(num(app.sel, "s1") - num(app.sel, "s0"), 53);
     gesture_click(150, 117, 0);
     CHECK(count(get(p, "wallRegions")) == 3);
+    select_one(at(get(p, "wallRegions"), 2));
+    CHECK(can_copy_items(COPY_ITEM) && !can_copy_items(CUT));
+    CHECK(copy_selection(false) && flag(app.clipboard, "wallBand"));
+    edit_command(PASTE);
+    CHECK(app.variant == WALL_REGION && flag(app.tool_options, "wallBand"));
+    gesture_click(181, 180, 0);
+    CHECK(count(get(p, "wallRegions")) == 4);
+    CHECK(is(app.sel, "wallId", id(at(get(p, "walls"), 1))));
+    CLOSE_TO(num(app.sel, "s1"), 140);
+    CLOSE_TO(num(app.sel, "y1"), 36);
+    clear_clipboard();
     set_tool(SELECT_TOOL);
     select_one(NULL);
     free_faces(&app.faces);
@@ -28471,7 +28486,11 @@ static void desktop_tests(Json *lib) {
     printf("%d catalog symbols, %d catalog triangles\n", SHIPPED_OBJECTS, expected);
     release_doc(&app.doc);
     Json *styles = get(lib, "styles");
-    CHECK(count(styles) == SHIPPED_STYLES + x18_total(X18_STYLE));
+    CHECK(count(styles) == SHIPPED_STYLES + x18_total(X18_STYLE) + 24);
+    Json *craftsman = get(find_id(styles, "door-garage-craftsman-16"), "resolved");
+    CHECK(flag(craftsman, "garageWindows") && is(craftsman, "garageLayout", "top"));
+    CHECK(is(craftsman, "garagePanel", "shaker") && is(craftsman, "lites", "colonial"));
+    CHECK(num(craftsman, "liteCols") == 3 && num(craftsman, "liteRows") == 1);
     EACH (styles, i) {
         CHECK(load_doc(&app.doc, empty_plan()));
         Json *w = wall(plan(), 0, 0, 500, 0, 6);

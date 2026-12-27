@@ -454,11 +454,14 @@ unsafe fn ensure_room(
 
 unsafe fn write_target(
     p: *mut Json,
-    faces: &mut DetectedFaces,
+    mut faces: Option<&mut DetectedFaces>,
     mut hit: PaintHit,
     value: Option<&CStr>,
 ) -> bool {
     if hit.owner.is_null() {
+        let Some(faces) = faces.as_deref_mut() else {
+            return false;
+        };
         if let Some(room) = faces.rooms().get(hit.room as usize) {
             hit.owner = room.tag;
         }
@@ -493,6 +496,9 @@ unsafe fn write_target(
         }
     }
     if wall_side(&hit.slot) {
+        let Some(faces) = faces else {
+            return false;
+        };
         let left = hit.slot[0] == b'l' as i8;
         // SAFETY: these room tags come from this floor. A shared wall
         // may need a new room tag before its face can be named.
@@ -962,7 +968,8 @@ unsafe fn apply_paint(
     let mut level = null_mut();
     let mut faces = None;
     for &hit in &set.items {
-        if hit.level != level {
+        // Only room finishes and shared wall sides need room detection.
+        if (hit.owner.is_null() || wall_side(&hit.slot)) && hit.level != level {
             level = hit.level;
             // SAFETY: each hit has a non-null level from this plan.
             faces = Some(DetectedFaces::new(
@@ -979,10 +986,8 @@ unsafe fn apply_paint(
             let materials =
                 unsafe { PlanEdit::from_raw(ensure(p, c"materials".as_ptr().cast_mut(), OBJECT)) };
             assign_override(materials, c"ground", value)
-        } else if let Some(faces) = faces.as_mut() {
-            unsafe { write_target(p, faces, hit, value) }
         } else {
-            false
+            unsafe { write_target(p, faces.as_mut(), hit, value) }
         };
         total += i32::from(changed);
     }
@@ -1551,7 +1556,52 @@ pub unsafe extern "C" fn paint_at(pos: V, hit: *mut PaintHit) -> bool {
     return paint_target(p, floor_data(), app().faces.as_ptr(), pos, best, hit);
 }
 
+// Keep only the last hover pick. Reuse it on click only if the document,
+// camera, clipping options and exact screen pixel still match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaintView {
+    drawing: DrawingMark,
+    pixel: (i32, i32),
+    size: (i32, i32),
+    view: i32,
+    camera: u64,
+    xray: bool,
+}
+
+impl PaintView {
+    unsafe fn capture(x: i32, y: i32) -> Option<Self> {
+        let drawing = DrawingMark::capture()?;
+        let editor = app();
+        if editor.rebuild.get() || editor.tool.get() != PAINT_TOOL || editor.view.get() == PLAN_VIEW
+        {
+            return None;
+        }
+        let mut camera = unsafe { captured_camera() };
+        let options = unsafe { active_render_settings() };
+        unsafe { apply_display_slices(options.view(), camera.edit()) };
+        Some(Self {
+            drawing,
+            pixel: (x, y),
+            size: (editor.width.get(), editor.height.get()),
+            view: editor.view.get(),
+            camera: camera.view().stamp(options.view().stamp(0)),
+            xray: editor.mep_xray.get(),
+        })
+    }
+}
+
+pub(crate) unsafe fn paint_click_3d(x: i32, y: i32) -> Option<PaintHit> {
+    let hover = PAINT_HOVER.with(Rc::clone);
+    if let Some((key, hit)) = hover.model.take() {
+        if hover.current() && Some(key) == unsafe { PaintView::capture(x, y) } {
+            return Some(hit);
+        }
+    }
+    unsafe { surface_pick(x, y) }
+}
+
 struct PaintHover {
+    model: Cell<Option<(PaintView, PaintHit)>>,
     generation: Cell<u64>,
     p: Cell<*mut Json>,
     revision: Cell<u64>,
@@ -1571,6 +1621,7 @@ struct PaintHover {
 impl Default for PaintHover {
     fn default() -> Self {
         Self {
+            model: Cell::new(None),
             p: Cell::new(Default::default()),
             revision: Cell::new(Default::default()),
             generation: Cell::new(0),
@@ -1592,6 +1643,7 @@ impl Default for PaintHover {
 impl PaintHover {
     fn reset(&self) {
         self.invalidate();
+        self.model.take();
         self.p.set(Default::default());
         self.revision.set(Default::default());
         self.book.take();
@@ -1708,10 +1760,12 @@ unsafe extern "C" fn paint_readout(h: *mut c_void, _message: u32, timer: u64, _t
     hover.label.set([0; 512]);
     // SAFETY: the hover belongs to the live view. Check for a nested
     // cancellation or replacement before borrowing the selected item.
+    let key = unsafe { PaintView::capture(point.x as i32, point.y as i32) };
     let found = unsafe { surface_pick(point.x as i32, point.y as i32) };
     if !hover.current() || generation != hover.generation.get() {
         return;
     }
+    hover.model.set(key.zip(found));
     if let Some(hit) = found {
         unsafe {
             describe_paint(hit);

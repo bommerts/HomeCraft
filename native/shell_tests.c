@@ -12561,7 +12561,12 @@ static void clipboard_links(void) {
     CHECK(r && is(get(r, "from"), "stem", id(a)) && is(get(r, "to"), "stem", id(b)));
     changed(true);
     select_one(r);
-    CHECK(!can_copy_items(COPY_ITEM));
+    CHECK(can_copy_items(COPY_ITEM) && !can_copy_items(CUT) && !can_copy_items(COPY_IN_PLACE));
+    command(COPY_ITEM);
+    CHECK(flag(app.clipboard, "wallBand") && is(app.clipboard, "material", "brick-red"));
+    CHECK(num(app.clipboard, "y0") == 0 && num(app.clipboard, "y1") == num(w, "height"));
+    CHECK(!get(app.clipboard, "walls") && !get(app.clipboard, "wallRegions"));
+    clear_clipboard();
     Bounds bounds = selection_bounds();
     CHECK(bounds.valid && bounds.lo.x >= 72 && bounds.hi.x <= 164 && fabs(bounds.lo.y - 3) < .001);
     CHECK(toggle_selection(w) && toggle_selection(a) && toggle_selection(b));

@@ -164,6 +164,7 @@ pub unsafe extern "C" fn clip_appearance(
 #[derive(Default)]
 pub struct CopyAccess {
     pub copy: bool,
+    band: bool,
     pub cut: bool,
     pub in_place: bool,
 }
@@ -173,6 +174,7 @@ impl CopyAccess {
         match command {
             CUT => self.cut,
             COPY_IN_PLACE => self.in_place,
+            COPY_ITEM => self.copy || self.band,
             _ => self.copy,
         }
     }
@@ -182,6 +184,12 @@ impl CopyAccess {
         level: i32,
         slots: &[Option<SelectedRow<'_>>],
     ) -> Self {
+        if matches!(slots, [Some(slot)] if slot.group == c"wallRegions") {
+            return Self {
+                band: true,
+                ..Self::default()
+            };
+        }
         let floor = drawing.field(c"levels").at(level).id();
         let label = drawing.field(c"livingAreaLabels").field(floor);
         let walls = drawing.field(c"walls");
@@ -221,6 +229,7 @@ impl CopyAccess {
         }
         Self {
             copy: any,
+            band: false,
             cut: all && any,
             in_place: in_place && any,
         }
@@ -1081,6 +1090,15 @@ pub unsafe extern "C" fn clear_clipboard() {
 /// The editor thread owns the current clipboard and a stable selection.
 #[no_mangle]
 pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
+    if !cutting && app().selection_len() == 1 {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let region = drawing.field(c"wallRegions").resolve_child(app().sel.get());
+        if let Some(clip) = crate::walls::copy_band(drawing, region) {
+            unsafe { clear_clipboard() };
+            app().clipboard.set(clip.into_raw());
+            return true;
+        }
+    }
     let Some(clip) = (unsafe { copied_selection(cutting) }) else {
         return false;
     };

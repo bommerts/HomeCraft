@@ -2064,7 +2064,9 @@ unsafe fn run_edit_command(command: i32) -> Option<bool> {
                 Some(true)
             }
             PASTE => {
-                if !editor.clipboard.get().is_null() {
+                if PlanRef::from_raw(editor.clipboard.get()).flag(c"wallBand") {
+                    crate::walls::paste_band();
+                } else if !editor.clipboard.get().is_null() {
                     if editor.view.get() != PLAN_VIEW {
                         show_view(PLAN_VIEW);
                     }
@@ -2820,6 +2822,14 @@ fn snap_features(s: &mut Snap, drawing: bool, scene: &SnapScene<'_>, level: &CSt
             if !scene.shows(group, o) {
                 continue;
             }
+            if name == b"annotations" && s.options.ends {
+                if o.has(c"tip") {
+                    snap_to(s, o.point(c"tip"), 0, false, SNAP_END);
+                }
+                for p in crate::annotations::leader_points(o.field(c"leaders")) {
+                    snap_to(s, p, 0, false, SNAP_END);
+                }
+            }
             if name == b"stairs" {
                 let flight = stair_profile(plan, o);
                 if !flight.box_.valid {
@@ -2898,7 +2908,7 @@ fn snap_features(s: &mut Snap, drawing: bool, scene: &SnapScene<'_>, level: &CSt
                     },
                 );
                 snap_ring(s, &corners, drawing);
-            } else if o.has(c"at") {
+            } else if o.has(c"at") && (name != b"annotations" || s.options.ends) {
                 snap_candidate(s, o.point(c"at"), 1, false);
             }
         }
@@ -4651,6 +4661,42 @@ enum Motion {
     Drag { end: DragEnd, gable: bool },
 }
 
+// Leader grips are numbered across all leaders, but their angles are local
+// to a single segment. The first bend starts at the actual text attachment.
+fn leader_anchor(scene: &Scene<'_>, row: PlanRef<'_>, grip: i32, toward: V) -> Option<V> {
+    if grip == GRIP_NOTE_TIP && row.has(c"at") {
+        return Some(row.point(c"at"));
+    }
+    if grip >= LEADER_GRIP {
+        let mut index = grip - LEADER_GRIP;
+        for leader in row.field(c"leaders").children() {
+            let pts = leader.field(c"pts");
+            if index < pts.count() {
+                return Some(if index == 0 {
+                    NoteLayout::new(scene.library, scene.drawing, row).leader(toward)
+                } else {
+                    pts.at(index - 1).xy()
+                });
+            }
+            index -= pts.count();
+        }
+    }
+    let head_first = row.is(c"kind", c"arrow") || !row.text(c"arrowStart").is_empty();
+    if (head_first || !row.text(c"arrowEnd").is_empty())
+        && (100..DIM_GRIP).contains(&grip)
+        && grip % 2 == 0
+    {
+        let pts = row.field(c"pts");
+        let i = (grip - 100) / 2;
+        if pts.count() > 1 && i < pts.count() {
+            // At a bend prefer the segment on the tail side of the arrow.
+            let next = i == 0 || (head_first && i + 1 < pts.count());
+            return Some(pts.at(if next { i + 1 } else { i - 1 }).xy());
+        }
+    }
+    None
+}
+
 /// Decide how a pointer position moves the current gesture. Only the
 /// borrowed views and copied editor values are read, so nothing here can
 /// edit the drawing or dispatch a message.
@@ -4776,7 +4822,14 @@ fn plan_motion(
             .field(c"walls")
             .find_id(row.id())
             .same_node(row);
-    let end = if selecting
+    let anchor = if selecting && single {
+        leader_anchor(scene, row, handle, raw)
+    } else {
+        None
+    };
+    let end = if let Some(origin) = anchor {
+        snapped(Some(origin), query(raw, true, suspend, shift))
+    } else if selecting
         && (handle == GRIP_NOTE_TIP || handle >= LEADER_GRIP || handle == DIM_ADD_GRIP)
     {
         snapped(None, query(raw, false, suspend, shift))
@@ -5035,7 +5088,11 @@ unsafe fn context_click() {
         unsafe {
             editing_commands(&menu);
             menu.separator();
-            menu.command(COPY_ITEM, wide_str!("Copy"), CopyAccess::capture().copy);
+            menu.command(
+                COPY_ITEM,
+                wide_str!("Copy"),
+                CopyAccess::capture().allows(COPY_ITEM),
+            );
             menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
             if with_selected(|row| row.is(c"kind", c"text")) {
                 menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);
@@ -8323,6 +8380,27 @@ mod snap_scene_tests {
     }
 
     #[test]
+    fn leader_endpoints_obey_object_and_angle_snaps() {
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L"}],"annotations":[
+            {"id":"n","levelId":"L","kind":"text","at":{"x":20},"leaders":[{"head":"dot","pts":[{"x":40,"y":30}]}]}]}"#).unwrap();
+        let editor = drawing_editor(SELECT_TOOL);
+        let mut view = scene(&editor, &plan);
+        let point = search(&view, at(v(41., 31.)));
+        assert_eq!(
+            (point.point.x, point.point.y, point.kind),
+            (40., 30., SNAP_END)
+        );
+        let prefs = json::Owned::from_bytes(br#"{"objectSnaps":false,"gridSnaps":false}"#).unwrap();
+        view.prefs = prefs.view();
+        editor.start.set(v(5., 30.));
+        let mut request = at(v(41., 31.));
+        request.drawing = true;
+        assert_eq!(search(&view, request).point.y, 30.);
+        request.ctrl = true;
+        assert_eq!(search(&view, request).point.y, 31.);
+    }
+
+    #[test]
     fn walls_are_offered_in_plan_order_and_an_equal_later_end_never_wins() {
         let plan = json::Owned::from_bytes(
             br#"{"levels":[{"id":"L1"},{"id":"L2"}],"walls":[
@@ -8793,6 +8871,60 @@ mod handler_tests {
         assert!(matches!(motion, Motion::Drag { .. }));
         editor.clear_selection();
         editor.drag_ctrl.set(false);
+    }
+
+    #[test]
+    fn cad_arrow_bends_snap_toward_the_tail_without_splitting() {
+        let plan = json::Owned::from_bytes(
+            br#"{"cadShapes":[
+            {"arrowStart":"dot","pts":[{},{"x":30},{"x":84,"y":21}]},
+            {"arrowEnd":"arrow","pts":[{},{"x":30},{"x":84,"y":21}]}]}"#,
+        )
+        .unwrap();
+        let view = scene(&plan);
+        let anchor = |index| {
+            leader_anchor(
+                &view,
+                plan.view().field(c"cadShapes").at(index),
+                102,
+                v(30., 22.),
+            )
+            .unwrap()
+        };
+        assert_eq!(pair(anchor(0)), (84., 21.));
+        assert_eq!(pair(anchor(1)), (0., 0.));
+    }
+
+    #[test]
+    fn moving_a_leader_uses_its_own_previous_point_and_retains_the_head() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"annotations":[{"id":"n","kind":"text","at":{},
+            "leaders":[{"pts":[{}]},{"head":"dot","pts":[{"x":9,"y":20},{"x":19,"y":27}]}]}]}"#,
+        )
+        .unwrap();
+        let note = plan.view().field(c"annotations").at(0);
+        let id = note.as_ptr().cast_mut();
+        let grip = LEADER_GRIP + 2;
+        assert_eq!(
+            pair(leader_anchor(&scene(&plan), note, grip, v(36., 21.)).unwrap()),
+            (9., 20.)
+        );
+        assert!(drag_annotation(
+            plan.edit(),
+            id,
+            grip,
+            v(19., 27.),
+            v(36., 20.),
+            false
+        ));
+        let leader = plan
+            .view()
+            .field(c"annotations")
+            .at(0)
+            .field(c"leaders")
+            .at(1);
+        assert!(leader.is(c"head", c"dot"));
+        assert_eq!(pair(leader.field(c"pts").at(1).xy()), (36., 20.));
     }
 
     #[test]

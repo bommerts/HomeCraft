@@ -2788,9 +2788,28 @@ unsafe fn generate_now(style: &CStr) {
             style,
         )
     };
+    if !result.built
+        || unsafe { PlanRef::from_raw(plan()) }
+            .field(c"roofPlanes")
+            .count()
+            == 0
+    {
+        // Discard partial wall overrides and restore any old roof before
+        // reporting the footprint problem. Never commit an empty rebuild.
+        unsafe {
+            travel(app().doc.as_ptr(), 0);
+            refresh();
+        }
+        if result.built {
+            notice(wide_ptr!("No roof area found. Close the exterior walls and check which floors and rooms are included in the roof."));
+        } else {
+            notice(wide_ptr!("Could not trace a roof over this outline. Check wall joins, overlapping floors and roof overhangs. The previous plan was restored."));
+        }
+        return;
+    }
     let drawing = DrawingMark::capture();
-    changed(result.built);
-    if result.built && result.fallback && drawing.is_some_and(|mark| mark.same_drawing()) {
+    changed(true);
+    if result.fallback && drawing.is_some_and(|mark| mark.same_drawing()) {
         notice(wide_ptr!("Some roof sections needed a regular hip roof. Check the wall pitches and gable settings."));
     }
 }
@@ -3250,7 +3269,7 @@ impl BuildRoof {
         apply_roof_height_rule(settings.edit());
         self.keep_default_pitch(settings.edit());
         work.edit().replace(c"settings", settings);
-        let style = if options.flag(c"_build") {
+        let style = if options.flag(c"_build") || options.flag(c"autoRoof") {
             options.text(c"style")
         } else {
             c"keep"
@@ -3269,7 +3288,8 @@ impl BuildRoof {
 
     fn finish(&self, mut draft: json::Owned) -> BuildSettings {
         let style = draft.view().text(c"style").to_owned();
-        let build = draft.view().flag(c"_build");
+        let build = draft.view().flag(c"_build")
+            || (draft.view().flag(c"autoRoof") && style.as_c_str() != c"keep");
         self.keep_default_pitch(draft.edit());
         draft.edit().unset(c"style");
         draft.edit().unset(c"_build");
@@ -3309,13 +3329,13 @@ unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, token:
 
 impl RoofExample {
     fn caption(&self, options: PlanRef<'_>) -> &'static [u16] {
-        let build = options.flag(c"_build");
+        let build = options.flag(c"_build") || options.flag(c"autoRoof");
         let keep = options.is(c"style", c"keep");
         if self.fallback {
             wide_str!("Some sections need a regular hip roof.")
         } else if !build && !keep {
-            wide_str!("Check Build roof planes now to apply this style.")
-        } else if !build && !options.flag(c"autoRoof") {
+            wide_str!("Enable Build now or Auto rebuild to apply this style.")
+        } else if !build {
             wide_str!("Preview only. Check Build roof planes now to build.")
         } else if keep {
             wide_str!("Using exterior wall settings.")
@@ -7130,6 +7150,40 @@ mod tests {
         let paints = plan.view().field(c"materials");
         assert_eq!(paints.text(c"original:surface"), c"painted");
         assert!(!paints.has(c"gone:surface"));
+    }
+
+    #[test]
+    fn gable_twelve_on_twelve_starters() {
+        assert_eq!(
+            crate::inspector::field_number(c"12:12", ROOF_PITCH, INCHES),
+            Some(12.)
+        );
+        assert_eq!(
+            crate::inspector::field_number(c"6:0", ROOF_PITCH, INCHES),
+            None
+        );
+        let lib = json::Owned::from_bytes(include_bytes!("../native/library.json")).unwrap();
+        for template in lib.view().field(c"templates").children().skip(3) {
+            let mut drawing = template.field(c"plan").duplicate().unwrap();
+            let state = BuildRoof::capture(drawing.view(), 0).unwrap();
+            let mut draft = state.initialize().unwrap();
+            draft.edit().set_number(c"roofPitch", 12.);
+            draft.edit().set_flag(c"autoRoof", true);
+            draft.edit().set_text(c"style", c"gable");
+            let options = state.finish(draft);
+            assert!(options.build);
+            drawing.edit().field(c"settings").merge(options.draft);
+            let status = rebuild_planes(lib.view(), drawing.edit(), &options.style);
+            let rows = drawing.view().field(c"roofPlanes");
+            assert!(
+                status.built && !status.fallback,
+                "{:?}",
+                template.text(c"name")
+            );
+            assert_eq!(rows.count(), 2);
+            assert!(rows.children().any(|row| row.num(c"pitch") == 12.));
+            assert!(refresh_roof_openings(drawing.edit()));
+        }
     }
 
     #[test]

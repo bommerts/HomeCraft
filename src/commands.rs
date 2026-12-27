@@ -527,6 +527,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"wallTypes.edit", WALL_TYPES_EDIT),
     (c"wall-hatching", WALL_HATCH),
     (c"wall-material-region", WALL_REGION),
+    (c"wall-material-band", WALL_BAND),
     (c"slab-footing", SLAB_FOOTING),
     (c"pony-wall", PONY_WALL),
     (c"glass-wall", GLASS_WALL),
@@ -2580,6 +2581,8 @@ pub unsafe extern "C" fn activate_tool(base: i32) {
 /// Called by the desktop host with live control handles and document.
 /// Each control call may synchronously start a different tool.
 pub unsafe fn select_desktop_tool(command: i32) {
+    // begin_tool publishes the completed variant and its options together.
+    let variant_pending = ACTIVATING_VARIANT.get() != 0;
     let Some(request) = (unsafe { activate(command) }) else {
         return;
     };
@@ -2606,7 +2609,9 @@ pub unsafe fn select_desktop_tool(command: i32) {
             }
         }
     }
-    unsafe { update_ui() };
+    if !variant_pending {
+        unsafe { update_ui() };
+    }
     if !request.selected(command) {
         return;
     }
@@ -2618,7 +2623,7 @@ pub unsafe fn select_desktop_tool(command: i32) {
     if !focus.is_null() {
         unsafe { SetFocus(focus) };
     }
-    if request.selected(command) {
+    if !variant_pending && request.selected(command) {
         unsafe { redraw() };
     }
 }
@@ -3137,6 +3142,7 @@ struct CommandContext<'a> {
     slots: Vec<Option<SelectedRow<'a>>>,
     render: json::Owned,
     has_points: bool,
+    band_clipboard: bool,
 }
 
 impl<'a> CommandContext<'a> {
@@ -3175,6 +3181,7 @@ impl<'a> CommandContext<'a> {
             slots,
             render,
             has_points: points.count() != 0,
+            band_clipboard: unsafe { PlanRef::from_raw(editor.clipboard.get()) }.flag(c"wallBand"),
         }
     }
 
@@ -3246,11 +3253,11 @@ impl<'a> CommandContext<'a> {
             (VIEW_CLOSE_3D, view_has_3d()),
             (COPY_IN_PLACE, editing && access.in_place),
             (DUPLICATE_ITEM, copy),
-            (PASTE_HOLD, paste),
+            (PASTE_HOLD, paste && (layout || !self.band_clipboard)),
             (UNDO, doc.current > 0),
             (REDO, doc.current < doc.last),
             (CUT, layout || (editing && access.cut)),
-            (COPY_ITEM, copy),
+            (COPY_ITEM, layout || (editing && access.allows(COPY_ITEM))),
             (DELETE_ITEM, !editing || target),
             (PASTE, paste),
             (UP_FLOOR, up < levels.count()),

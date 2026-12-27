@@ -177,14 +177,57 @@ for selected doors, windows, stairs, railings, cabinets and fixtures. Locked
 items stay unchanged. Its fourteen rendering presets can change a 3D view
 or set the plan defaults. Choose **Details** to review the settings first.
 
+### Wall finishes and editing shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Alt+R | Draw a wall material region in plan or 3D. |
+| Ctrl+Alt+M | Switch to the Material Painter. |
+| Ctrl+Shift+B | Apply a material band to selected walls. |
+| Ctrl+C, Ctrl+V | Copy a selected region's finish and elevations, then paste on another wall. |
+
+To wrap a foundation or add wainscoting, select the walls first. In 3D,
+Shift-click each wall face. Choose **Build > Wall > Apply Material Band**,
+pick the material and enter the bottom and top above each floor. Choose
+the picked faces, exterior, interior, left, right or both sides. The band
+follows the full width of each target at the time of placement. Doors and
+windows cut through it automatically. One undo removes the batch.
+A matching band can be repainted. A different overlapping region or
+a locked target stops the batch without changing other walls.
+
+After copying a region, select walls before pasting to review the settings
+for a batch. With no walls selected, paste and click each destination face.
+Press Esc when finished. These shortcuts can be reassigned in the shortcut editor.
+
+Use **Angle Snaps** to level a note leader by dragging its bend or tip.
+Enable object and endpoint snaps to join a tip to an existing endpoint.
+Hold Ctrl for free placement. The arrowhead stays attached.
+
+In Build Roof, enter a pitch as a rise per 12 or a ratio such as `12:12`.
+Enable **Build roof planes now** or **Auto rebuild roofs** to apply the
+selected style. A roof needs a closed exterior outline.
+
 ### Objects and finishes
 
-Press **Ctrl+L** to search 6,201 objects, 5,684 materials and 155 opening
+Press **Ctrl+L** to search 6,201 objects, 5,684 materials and 179 opening
 styles in the Library Browser. Try `kitchen island`, `shower`, `fireplace`,
 `rocking chair`, `desk lamp` or `quaking aspen`. If a folder filter is active,
 use **Show All Folders** to search across the catalog. Select an object to
 preview it, then place it in the plan. The library works offline. Saved plans
 reference the embedded models by ID.
+
+Under **Doors > Garage**, search for `Craftsman` to find divided top
+windows. The 24 new presets come in 9 ft and 16 ft widths. Use **Specialty**
+to change the panel design, toggle windows or move them to a side stack
+or the full door. **Glass and hardware** controls the grid and glazing.
+These are editable HomeCraft designs. Prices are planning allowances.
+
+The design references include [Haas carriage doors](https://www.haasdoor.com/residential/AmericanTradition/index.html)
+for overlays and divided glazing, [Clopay Gallery](https://www.clopaydoor.com/gallerysteel)
+for panel lengths and grooves, [Clopay Modern Steel](https://www.clopaydoor.com/modern-steel-plank)
+for wood-look planks, [Raynor VersaView](https://raynor.com/decorative-window-options/versaview-window-gallery/)
+for stacked windows and [Overhead Door](https://www.overheaddoor.com/residential/details/glass-panel-garage-doors)
+for full-view glass.
 
 Under **Cabinets > Configurable**, the 319 presets use the cabinet editor.
 Other new objects include closets, shelves, bath assemblies, fireplaces,

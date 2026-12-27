@@ -1181,6 +1181,12 @@ fn field_literal(s: &[u8], kind: i32, units: i32) -> Option<FieldNumber> {
             let (value, valid) = angle_degrees(s)?;
             Some(FieldNumber { value, valid })
         }
+        ROOF_PITCH if s.contains(&b':') => {
+            let split = s.iter().position(|&ch| ch == b':')?;
+            let rise = scalar(&s[..split], false)?;
+            let run = scalar(&s[split + 1..], false)?;
+            (run > 0.).then(|| FieldNumber::finite(12. * rise / run))
+        }
         _ => scalar(s, false).map(FieldNumber::finite),
     }
 }
