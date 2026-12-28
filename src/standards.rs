@@ -787,7 +787,18 @@ pub(crate) fn set_macros(mut drawing: PlanEdit<'_>, values: &[(CString, CString)
         if old.is_none() {
             row.set_text(c"name", name);
         }
-        row.set_text(c"value", value);
+        let live = smart_macros::live_source(value);
+        let bytes = value.to_bytes_with_nul();
+        let plain = bytes
+            .strip_prefix(smart_macros::LIVE_SIGN.as_bytes())
+            .and_then(|rest| CStr::from_bytes_with_nul(rest).ok());
+        row.set_text(c"value", live.or(plain).unwrap_or(value));
+        if live.is_some() {
+            row.set_flag(smart_macros::LIVE, true);
+        } else {
+            row.unset(smart_macros::LIVE);
+        }
+        row.unset(smart_macros::OBJECT);
     }
     true
 }
@@ -1172,7 +1183,7 @@ unsafe fn place_schedules() {
 // Transfer from another plan
 
 /// Names inside `%name%`, in the order that text expansion resolves them.
-fn references(text: &CStr) -> Vec<CString> {
+pub(crate) fn references(text: &CStr) -> Vec<CString> {
     let mut names = Vec::new();
     let mut rest = text.to_bytes();
     while let Some(start) = rest.iter().position(|&c| c == b'%') {
@@ -1201,6 +1212,17 @@ pub(crate) fn transferable_macro(row: PlanRef<'_>) -> bool {
         && value.to_string_lossy().encode_utf16().count() <= NOTE_MAX_TEXT as usize
 }
 
+/// What a macro stands for. A live one is compared by its expression, since
+/// its text depends on the object it describes.
+fn meaning(plan: PlanRef<'_>, row: PlanRef<'_>) -> (bool, CString) {
+    let value = row.text(c"value");
+    if row.flag(smart_macros::LIVE) {
+        (true, value.to_owned())
+    } else {
+        (false, expanded_text(plan, c"", value))
+    }
+}
+
 struct MacroMerge {
     /// New rows only, already using their final names.
     added: json::Owned,
@@ -1215,31 +1237,31 @@ fn merge_macros(
     dest: PlanRef<'_>,
     wanted: impl IntoIterator<Item = CString>,
 ) -> Result<MacroMerge, &'static str> {
-    let mut incoming: HashMap<&CStr, &CStr> = HashMap::new();
+    let mut incoming: HashMap<&CStr, PlanRef<'_>> = HashMap::new();
     for row in macro_list(source)
         .children()
         .filter(|&row| transferable_macro(row))
     {
         incoming
             .entry(row.text(c"name"))
-            .or_insert(row.text(c"value"));
+            .or_insert(row);
     }
     let list = macro_list(dest);
     if !matches!(list.kind(), ARRAY | NIL) || dest.settings().kind() != OBJECT {
         return Err("This plan's text designations could not be read. Nothing was changed.");
     }
-    let mut current: HashMap<&CStr, &CStr> = HashMap::new();
+    let mut current: HashMap<&CStr, PlanRef<'_>> = HashMap::new();
     for row in list.children() {
         current
             .entry(row.text(c"name"))
-            .or_insert(row.text(c"value"));
+            .or_insert(row);
     }
     let mut queue: Vec<_> = wanted.into_iter().collect();
     let mut names = BTreeSet::new();
     while let Some(name) = queue.pop() {
-        if let Some(value) = incoming.get(name.as_c_str()) {
+        if let Some(row) = incoming.get(name.as_c_str()) {
             if names.insert(name) {
-                queue.extend(references(value));
+                queue.extend(references(row.text(c"value")));
             }
         }
     }
@@ -1251,11 +1273,12 @@ fn merge_macros(
     let mut added = json::Owned::empty_array();
     let mut renames = Vec::new();
     for name in names {
-        let value = incoming[name.as_c_str()];
+        let row = incoming[name.as_c_str()];
+        let value = row.text(c"value");
         let mut target = name.clone();
         if let Some(old) = current.get(name.as_c_str()) {
-            let meaning = expanded_text(source, c"", value);
-            if *old == value && expanded_text(dest, c"", old) == meaning {
+            let wanted = meaning(source, row);
+            if old.is(c"value", value) && meaning(dest, *old) == wanted {
                 continue;
             }
             let base = &name.to_bytes()[..name.to_bytes().len().min(240)];
@@ -1270,7 +1293,7 @@ fn merge_macros(
             let earlier = current
                 .iter()
                 .filter(|(other, _)| numbered(other) && !incoming.contains_key(*other))
-                .filter(|(_, text)| expanded_text(dest, c"", text) == meaning)
+                .filter(|(_, row)| meaning(dest, **row) == wanted)
                 .map(|(&other, _)| other)
                 .min();
             if let Some(other) = earlier {
@@ -1285,9 +1308,17 @@ fn merge_macros(
             renames.push((name, target.clone()));
         }
         let mut rows = added.edit();
-        let mut row = rows.append_object();
-        row.set_text(c"name", &target);
-        row.set_text(c"value", value);
+        let mut copy = rows.append_object();
+        copy.set_text(c"name", &target);
+        copy.set_text(c"value", value);
+        if row.flag(smart_macros::LIVE) {
+            copy.set_flag(smart_macros::LIVE, true);
+            // A chosen object only makes sense in a plan that has it.
+            let object = row.field(smart_macros::OBJECT);
+            if !object.is_null() && target_row(dest, object).is_some() {
+                copy.copy_value(smart_macros::OBJECT, object);
+            }
+        }
     }
     if list.count() + added.view().count() > MACRO_LIMIT {
         return Err("The plan can hold up to 1,024 text designations. Nothing was changed.");
@@ -1802,8 +1833,7 @@ fn transfer_choices(
         let value = row.text(c"value");
         let old = find_macro(macro_list(dest), name);
         let same = old.is_some_and(|old| {
-            old.text(c"value") == value
-                && expanded_text(dest, c"", value) == expanded_text(source, c"", value)
+            old.is(c"value", value) && meaning(dest, old) == meaning(source, row)
         });
         let preview: String = value.to_string_lossy().chars().take(160).collect();
         let hint = if same {

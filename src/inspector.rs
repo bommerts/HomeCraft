@@ -1737,6 +1737,7 @@ struct FinishState {
     textured: bool,
     image: bool,
     offset_rows: bool,
+    unused: crate::material_generator::Unused,
 }
 
 impl FinishState {
@@ -1747,6 +1748,7 @@ impl FinishState {
             textured: !texture.is_empty(),
             image: texture.starts_with(b"asset:") && !work.text(c"imageColor").is_empty(),
             offset_rows: pattern.is(c"type", c"grid-offset") || pattern.is(c"type", c"grid-step"),
+            unused: crate::material_generator::Unused::read(work),
         }
     }
 
@@ -1756,7 +1758,7 @@ impl FinishState {
             b"_edit.pattern.rowOffset" => self.offset_rows,
             b"patternSync" | b"_edit.width" | b"_edit.height" | b"_edit.retain" | b"_edit.x"
             | b"_edit.y" | b"angle" | b"bump" | b"_edit.blend" | b"tint" => self.textured,
-            _ => true,
+            _ => !self.unused.covers(key),
         }
     }
 }

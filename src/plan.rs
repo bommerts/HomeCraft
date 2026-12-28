@@ -2559,10 +2559,12 @@ impl<'a> Annotation<'a> {
         }
     }
     fn expand(&self, key: &CStr, default: &'static CStr) -> CString {
-        expanded_text(
+        expanded_for(
             self.drawing,
             self.item.text(c"levelId"),
             self.field(key, default),
+            self.drawing.settings().field(c"textMacros"),
+            self.item,
         )
     }
     fn weight(&self) -> i32 {
@@ -11832,6 +11834,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     sheet_outline(dc);
     draw_all(&mut d);
     d.overlay = true;
+    crate::redlines::draw_on_plan(dc);
     if app().printing.get() {
         return;
     }

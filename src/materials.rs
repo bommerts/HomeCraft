@@ -59,6 +59,7 @@ fn number_range(item: &mut PlanEdit<'_>, key: &CStr, low: f64, high: f64, fallba
 }
 
 fn sanitize_material(mut entry: PlanEdit<'_>) {
+    crate::material_generator::sanitize(entry.reborrow());
     if entry
         .view()
         .text(c"name")
@@ -609,6 +610,10 @@ impl SceneBook {
         if map.prepared {
             return image_length(map).is_some();
         }
+        // Joints and grain are finer than most library patterns.
+        // SAFETY: the caller keeps the selected definition alive.
+        let detailed = crate::material_generator::is_generated(unsafe { PlanRef::from_raw(map.def) });
+        let pixels = if detailed { pixels.max(512) } else { pixels };
         let size = texture_resolution(self.0.bytes, pixels);
         let map = &mut self.maps_mut()[index as usize];
         let Some(size) = size else {
@@ -1410,7 +1415,7 @@ pub unsafe extern "C" fn surface_finish(
     )
 }
 
-fn fresh_id(mut item: PlanEdit<'_>, prefix: &CStr) {
+pub(crate) fn fresh_id(mut item: PlanEdit<'_>, prefix: &CStr) {
     let serial = entity_name(b'm');
     let key = bounded_label(&[prefix, c":", &serial], 127);
     item.set_text(c"id", &key);
@@ -1491,10 +1496,12 @@ pub(crate) fn store_finish(mut plan: PlanEdit<'_>, mut draft: json::Owned) -> Pl
     }
     let existing =
         (0..list.view().count()).find(|&index| list.view().at(index).is(c"id", draft.view().id()));
+    let mut replaced = None;
     let index = if let Some(index) = existing {
-        if list.exchange(index, draft).is_none() {
+        let Some(old) = list.exchange(index, draft) else {
             return PlanRef::empty();
-        }
+        };
+        replaced = picture_id(old.view()).map(CStr::to_owned);
         index
     } else {
         let index = list.view().count();
@@ -1503,6 +1510,9 @@ pub(crate) fn store_finish(mut plan: PlanEdit<'_>, mut draft: json::Owned) -> Pl
         }
         index
     };
+    if let Some(id) = replaced {
+        drop_generated_picture(plan.reborrow(), &id);
+    }
     plan.into_view().field(c"customMaterials").at(index)
 }
 
@@ -1614,8 +1624,41 @@ pub unsafe extern "C" fn blend_material(
 fn texture_bytes(p: PlanRef<'_>) -> usize {
     p.field(c"textures")
         .children()
-        .map(|image| image.text(c"dataUrl").to_bytes().len())
+        .map(picture_bytes)
         .fold(0, usize::saturating_add)
+}
+
+fn picture_bytes(image: PlanRef<'_>) -> usize {
+    image.text(c"dataUrl").count_bytes() + image.text(c"reliefUrl").count_bytes()
+}
+
+/// The slot of an image made by the Material Generator, when no more than
+/// `users` materials, surfaces or tracings refer to it.
+fn generated_picture(plan: PlanRef<'_>, id: &CStr, users: usize) -> Option<i32> {
+    let pictures = plan.field(c"textures");
+    let index = pictures.id_index(id)?;
+    if !pictures.at(index).flag(c"generated") {
+        return None;
+    }
+    let uses = plan
+        .field(c"customMaterials")
+        .children()
+        .filter_map(picture_id)
+        .chain(plan.field(c"materials").children().filter_map(|entry| {
+            let key = entry.as_text().to_bytes_with_nul().strip_prefix(b"asset:")?;
+            CStr::from_bytes_with_nul(key).ok()
+        }))
+        .chain(traced_images(plan))
+        .filter(|&used| used == id)
+        .count();
+    (uses <= users).then_some(index)
+}
+
+/// Redrawing a generated material must not leave its old image behind.
+fn drop_generated_picture(mut plan: PlanEdit<'_>, id: &CStr) {
+    if let Some(index) = generated_picture(plan.view(), id, 0) {
+        plan.field(c"textures").remove(index);
+    }
 }
 
 const TEXTURE_COUNT_LIMIT: i32 = 256;
@@ -1638,6 +1681,10 @@ enum PictureTransfer {
     Insert(json::Owned),
 }
 
+fn same_image(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    a.is(c"dataUrl", b.text(c"dataUrl")) && a.text(c"reliefUrl") == b.text(c"reliefUrl")
+}
+
 fn same_picture<'a>(items: PlanRef<'a>, photo: PlanRef<'_>) -> Option<PlanRef<'a>> {
     let url = photo.text(c"dataUrl");
     if url.is_empty() {
@@ -1645,7 +1692,7 @@ fn same_picture<'a>(items: PlanRef<'a>, photo: PlanRef<'_>) -> Option<PlanRef<'a
     }
     items.children().find(|old| {
         old.same_node(photo)
-            || (!old.id().is_empty() && old.id().count_bytes() <= 240 && old.is(c"dataUrl", url))
+            || (!old.id().is_empty() && old.id().count_bytes() <= 240 && same_image(*old, photo))
     })
 }
 
@@ -1687,8 +1734,7 @@ impl PictureTransfer {
         }
         let items = dest.field(c"textures");
         let same = items.find_id(photo.id());
-        let url = photo.text(c"dataUrl");
-        if !same.is_null() && (source == PictureSource::Local || same.is(c"dataUrl", url)) {
+        if !same.is_null() && (source == PictureSource::Local || same_image(same, photo)) {
             return items
                 .child_index(same.as_ptr().cast_mut())
                 .map(Self::Existing);
@@ -1704,7 +1750,7 @@ impl PictureTransfer {
         }
         if !matches!(items.kind(), NIL | ARRAY)
             || items.count() >= TEXTURE_COUNT_LIMIT
-            || !texture_fits(texture_bytes(dest), url.count_bytes())
+            || !texture_fits(texture_bytes(dest), picture_bytes(photo))
         {
             return None;
         }
@@ -2685,6 +2731,7 @@ fn save_pending_picture(mut data: PlanEdit<'_>, mut work: PlanEdit<'_>) -> bool 
     let list = data.view().field(c"customMaterials");
     let full = (!list.is_null() && list.kind() != ARRAY)
         || (list.find_id(work.view().id()).is_null() && list.count() >= CUSTOM_MATERIAL_LIMIT);
+    let work_id = work.view().id().to_owned();
     let photo = pending_picture(work.reborrow());
     if photo.is_null() {
         return true;
@@ -2694,10 +2741,23 @@ fn save_pending_picture(mut data: PlanEdit<'_>, mut work: PlanEdit<'_>) -> bool 
     }
     if let Some(old) = same_picture(data.view().field(c"textures"), photo) {
         work.set_text(c"texture", &bounded_label(&[c"asset:", old.id()], 255));
-        true
-    } else {
-        install_picture(data.reborrow(), photo)
+        return true;
     }
+    // A redrawn material takes over the slot of its own previous image.
+    let drawing = data.view();
+    let before = drawing
+        .field(c"customMaterials")
+        .find_id(work_id.as_c_str());
+    let slot = picture_id(before).and_then(|id| generated_picture(drawing, id, 1));
+    if let Some(slot) = slot.filter(|_| photo.flag(c"generated")) {
+        let old = picture_bytes(drawing.field(c"textures").at(slot));
+        let Some(copy) = photo.copy_as_item() else {
+            return false;
+        };
+        return texture_fits(texture_bytes(drawing) - old, picture_bytes(photo))
+            && data.field(c"textures").exchange(slot, copy).is_some();
+    }
+    install_picture(data.reborrow(), photo)
 }
 
 fn texture_name(file: &CStr) -> CString {
@@ -2799,7 +2859,7 @@ impl FinishImage {
     }
 }
 
-fn start_finish(library: PlanRef<'_>, mut work: PlanEdit<'_>) {
+pub(crate) fn start_finish(library: PlanRef<'_>, mut work: PlanEdit<'_>) {
     let input = work.view();
     let touched = !input.is(c"name", c"Custom Material")
         || !input.text(c"basedOn").is_empty()
@@ -3280,6 +3340,21 @@ unsafe fn inspect_finish(
     mut manager: Option<&mut FinishManager>,
     importing: bool,
 ) -> Option<PendingFinish> {
+    if !importing && crate::material_generator::is_generated(draft.view()) {
+        use crate::material_generator::Editor;
+        let mark = unsafe { FinishRevision::capture() }?;
+        let choice = unsafe { crate::material_generator::choose_editor(owner) };
+        if !unsafe { mark.current() } {
+            return None;
+        }
+        match choice {
+            Editor::Cancel => return None,
+            Editor::Generator => {
+                return unsafe { crate::material_generator::edit_generated(owner, draft) }
+            }
+            Editor::Properties => {}
+        }
+    }
     let revision = unsafe { FinishRevision::capture() }?;
     let user = manager.as_ref().is_some_and(|e| e.user);
     let textures = InspectorChoices::new(unsafe {
@@ -3363,6 +3438,16 @@ unsafe fn inspect_finish(
 pub(crate) struct PendingFinish(json::Owned);
 
 impl PendingFinish {
+    /// The draft holds its new image, if any, as `_edit.photo`.
+    pub(crate) fn new(draft: json::Owned) -> Self {
+        Self(draft)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_for_test(self, dest: PlanEdit<'_>) -> Option<json::Owned> {
+        self.install(dest)
+    }
+
     fn install(mut self, dest: PlanEdit<'_>) -> Option<json::Owned> {
         if !save_pending_picture(dest, self.0.edit()) {
             return None;
@@ -3673,6 +3758,16 @@ fn prepare_catalog(
     Some(next)
 }
 
+/// Save one stored material to the User Catalog without another dialog.
+pub(crate) unsafe fn commit_material_catalog(name: &CStr, folder: &CStr) -> bool {
+    let next = unsafe {
+        with_finish_sources(|sources| {
+            prepare_catalog(sources, CatalogSelection::Material(name), folder)
+        })
+    };
+    next.is_some_and(|next| unsafe { commit_catalog(next) })
+}
+
 pub(crate) unsafe fn save_to_catalog(selected: Option<CString>) {
     let Some(revision) = (unsafe { FinishRevision::capture() }) else {
         return;
@@ -3845,7 +3940,7 @@ impl Definition {
     }
 }
 
-fn store_definition(
+pub(crate) fn store_definition(
     mut drawing: PlanEdit<'_>,
     catalog: PlanRef<'_>,
     source: Option<json::Owned>,

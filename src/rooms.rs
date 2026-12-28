@@ -175,7 +175,7 @@ fn area_label(area: f64, u: i32) -> CString {
     CString::new(area_text(area, u >= MM).as_bytes()).unwrap_or_default()
 }
 
-fn size_label(size: V, u: i32) -> CString {
+pub(crate) fn size_label(size: V, u: i32) -> CString {
     let (x, y) = (size.x, size.y);
     let mut text = match u {
         FEET => {
@@ -937,6 +937,17 @@ pub unsafe extern "C" fn assign_room_type(tag: *mut Json, key: *mut i8) {
     let materials = drawing.field(c"materials").as_ptr().cast_mut();
     let (room, materials) = unsafe { (PlanEdit::from_raw(tag), PlanEdit::from_raw(materials)) };
     profiles.assign(room, materials, &key);
+}
+
+/// Change the type of a saved room with the same defaults as the editor.
+pub(crate) fn set_room_type(library: PlanRef, mut drawing: PlanEdit, index: i32, key: &CStr) {
+    drawing.default_object(c"materials");
+    let Some([mut tags, materials, edits]) =
+        drawing.split_fields([c"roomTags", c"materials", c"roomTypeEdits"])
+    else {
+        return;
+    };
+    RoomProfiles::with_edits(library, edits.view()).assign(tags.at(index), materials, key);
 }
 
 fn numeric_room_option(o: &mut PlanEdit<'_>, key: &CStr, lo: f64, hi: f64) {

@@ -404,6 +404,96 @@ fn rough_frame(plan: PlanRef<'_>, o: PlanRef<'_>, base: f64) -> Rough {
     };
 }
 
+fn header_plies(settings: PlanRef<'_>, size: FramingStock) -> i32 {
+    clamp(
+        round(settings.number(c"headerPlies", 2.)),
+        1.,
+        fmin(4., floor(size.depth() / 1.5 + 1e-5)),
+    ) as i32
+}
+
+/// Rough opening and header, exactly as the wall framing builds them.
+/// Heights are measured from the floor of the wall.
+pub(crate) struct RoughOpening {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) sill: f64,
+    pub(crate) head: f64,
+    pub(crate) header: FramingStock,
+    pub(crate) plies: i32,
+    pub(crate) kings: i32,
+    pub(crate) jacks: i32,
+}
+
+pub(crate) fn rough_opening(plan: PlanRef<'_>, opening: PlanRef<'_>) -> RoughOpening {
+    let rough = rough_frame(plan, opening, 0.);
+    let wall = plan.field(c"walls").find_id(opening.text(c"wallId"));
+    let level = plan.field(c"levels").find_id(wall.text(c"levelId"));
+    let strip = wall_strip(plan, level, wall, exterior_side(plan, wall));
+    RoughOpening {
+        width: rough.b - rough.a,
+        height: rough.head - rough.sill,
+        sill: rough.sill,
+        head: rough.head,
+        header: rough.header,
+        plies: header_plies(plan.settings(), strip.size),
+        kings: rough.kings,
+        jacks: rough.jacks,
+    }
+}
+
+/// Only walls without a type use the exterior stud size, so rooms are
+/// detected for those alone.
+fn exterior_side(plan: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    let definition = plan.field(c"wallTypes").find_id(wall.text(c"typeId"));
+    if definition.field(c"layers").count() > 0 {
+        return false;
+    }
+    !wall.text(c"extSide").is_empty()
+        || DetectedFaces::new(plan, wall.text(c"levelId"))
+            .edges()
+            .iter()
+            .any(|e| e.wall == wall.as_ptr().cast_mut() && (e.left < 0) != (e.right < 0))
+}
+
+/// Stud stock and spacing of a framed wall.
+pub(crate) fn wall_framing(plan: PlanRef<'_>, wall: PlanRef<'_>) -> Option<(FramingStock, f64)> {
+    if !has_wall_frame(plan, wall) {
+        return None;
+    }
+    let level = plan.field(c"levels").find_id(wall.text(c"levelId"));
+    let strip = wall_strip(plan, level, wall, exterior_side(plan, wall));
+    Some((strip.size, strip.spacing))
+}
+
+/// Joist stock and spacing of the floor or ceiling of one level.
+pub(crate) fn platform_framing(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    ceiling: bool,
+) -> (FramingStock, f64) {
+    let key = if ceiling {
+        c"ceilingSpacing"
+    } else {
+        c"floorSpacing"
+    };
+    let common = plan.settings().number(c"joistSpacing", 16.);
+    (
+        FramingStock::joist(plan, level, ceiling),
+        clamp(level.field(c"framing").number(key, common), 8., 48.),
+    )
+}
+
+/// Rafter stock, spacing and whether a roof plane uses trusses.
+pub(crate) fn roof_framing(plan: PlanRef<'_>, plane: PlanRef<'_>) -> (FramingStock, f64, bool) {
+    let pitch = pitch_frame(plane);
+    (pitch.stock, rafter_spacing(plan.settings()), pitch.truss)
+}
+
+fn rafter_spacing(settings: PlanRef<'_>) -> f64 {
+    clamp(settings.number(c"rafterSpacing", 24.), 8., 48.)
+}
+
 /// The panel borrows its wall, profile and openings during generation.
 /// Its stud list is local to this one segment.
 struct PanelFrame<'r> {
@@ -577,11 +667,7 @@ fn opening_frame(f: &mut FrameDraft, pf: &mut PanelFrame, r: Rough, settings: Pl
     } else {
         stock.depth()
     };
-    let plies = clamp(
-        round(settings.number(c"headerPlies", 2.)),
-        1.,
-        fmin(4., floor(st.size.depth() / 1.5 + 1e-5)),
-    ) as i32;
+    let plies = header_plies(settings, st.size);
     if depth >= 0.5 {
         for j in 0..plies {
             let offset = if plies == 1 {
@@ -2474,6 +2560,7 @@ fn platform_group(
     if bear.is_empty() {
         bear = s.text(c"bearJoists");
     }
+    let (stock, spacing) = platform_framing(plan, level, ceiling);
     let mut g = Platform {
         plan,
         level: if !ceiling && !below.is_null() {
@@ -2483,19 +2570,8 @@ fn platform_group(
         },
         owner: level,
         holes,
-        stock: FramingStock::joist(plan, level, ceiling),
-        spacing: clamp(
-            cfg.number(
-                if ceiling {
-                    c"ceilingSpacing"
-                } else {
-                    c"floorSpacing"
-                },
-                s.number(c"joistSpacing", 16.),
-            ),
-            8.,
-            48.,
-        ),
+        stock,
+        spacing,
         lap: if bear == c"butt" { 0. } else { 4. },
         group: if ceiling { FRAME_CEILING } else { FRAME_FLOOR },
         rims: !ceiling && cfg.option(c"rims", s.option(c"rimJoists", true)),
@@ -3369,7 +3445,7 @@ fn frame_roofs(
         level,
         settings,
         plate: frame_plate(plan, level, faces),
-        spacing: clamp(settings.number(c"rafterSpacing", 24.), 8., 48.),
+        spacing: rafter_spacing(settings),
         ridge: settings.option(c"ridgeBoard", true),
         fascia: settings.option(c"subfascia", true),
         ..RoofLayout::default()

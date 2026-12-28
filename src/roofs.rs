@@ -4073,6 +4073,11 @@ struct RoofReadings {
     eave_surface: CString,
 }
 
+/// Area measured along the slope, including the eaves.
+pub(crate) fn roof_surface_area(plane: PlanRef<'_>) -> f64 {
+    plane_footprint_area(plane) * hypot(1., plane.num(c"pitch") / 12.)
+}
+
 impl RoofReadings {
     fn of(plane: PlanRef<'_>, units: LengthFormat, metric: bool) -> Self {
         let pitch = plane.num(c"pitch");
@@ -4084,7 +4089,7 @@ impl RoofReadings {
             angle: CString::new(format!("{angle:.2} degrees")).unwrap_or_default(),
             perimeter: CString::new(units.text(perimeter).as_bytes()).unwrap_or_default(),
             area: area(fabs(ring_signed_area(plane.field(c"outline")))),
-            surface: area(plane_footprint_area(plane) * sec),
+            surface: area(roof_surface_area(plane)),
             eaves: area(over),
             eave_surface: area(over * sec),
         }

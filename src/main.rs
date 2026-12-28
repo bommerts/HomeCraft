@@ -200,6 +200,9 @@ pub unsafe extern "C" fn native_file(
     dlg.lpstrFile = path;
     dlg.nMaxFile = PATH_CHARS as u32;
     dlg.Flags = (((8 | 2048) | 524288) | (if (save as i32) != 0 { 2 } else { 4096 })) as u32;
+    if !save && CHOOSE_SEVERAL.load(std::sync::atomic::Ordering::Relaxed) {
+        dlg.Flags |= 512;
+    }
     return (if (save as i32) != 0 {
         GetSaveFileNameW(&raw mut dlg)
     } else {
@@ -354,6 +357,7 @@ pub unsafe extern "system" fn wWinMain(
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
         return serve_design_agent();
     }
+    clean_assistant_files();
     if !bind_editor_thread() {
         return 1;
     }

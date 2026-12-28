@@ -4412,6 +4412,27 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
     true
 }
 
+/// A new door or window with the drawing's defaults, not yet placed.
+pub(crate) fn opening_defaults(
+    drawing: PlanRef,
+    library: PlanRef,
+    faces: &DetectedFaces,
+    index: i32,
+    offset: f64,
+    window: bool,
+) -> Option<json::Owned> {
+    OpeningTool {
+        drawing,
+        library,
+        faces: FaceView::detected(faces),
+        tool: if window { WINDOW_TOOL } else { DOOR },
+        variant: 0,
+        style: PlanRef::empty(),
+        options: PlanRef::empty(),
+    }
+    .draft(drawing.field(c"walls").at(index), offset)
+}
+
 pub(crate) fn import_opening(
     result: &mut json::Owned,
     library: PlanRef,
@@ -4423,16 +4444,7 @@ pub(crate) fn import_opening(
 ) -> bool {
     let drawing = result.view();
     let wall = drawing.field(c"walls").at(index);
-    let setup = OpeningTool {
-        drawing,
-        library,
-        faces: FaceView::detected(faces),
-        tool: if window { WINDOW_TOOL } else { DOOR },
-        variant: 0,
-        style: PlanRef::empty(),
-        options: PlanRef::empty(),
-    };
-    let Some(mut draft) = setup.draft(wall, offset) else {
+    let Some(mut draft) = opening_defaults(drawing, library, faces, index, offset, window) else {
         return false;
     };
     draft.edit().set_number(c"width", width);

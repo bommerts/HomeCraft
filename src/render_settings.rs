@@ -1156,7 +1156,7 @@ const BACKDROP_FILTER:&str="Backdrop images\0*.png;*.jpg;*.jpeg;*.webp;*.hdr;*.t
 const BACKDROP_LIMIT: i32 = 64;
 const BACKDROP_BYTES: usize = 16 * 1024 * 1024;
 
-fn read_backdrop(path: &DrawingPath) -> Option<json::Owned> {
+pub(crate) fn read_backdrop(path: &DrawingPath) -> Option<json::Owned> {
     if path.has_extension(".hdr") {
         panorama_from_file(path)
     } else {
@@ -1164,7 +1164,7 @@ fn read_backdrop(path: &DrawingPath) -> Option<json::Owned> {
     }
 }
 
-struct BackdropChoice {
+pub(crate) struct BackdropChoice {
     id: std::ffi::CString,
     spherical: bool,
 }
@@ -1183,7 +1183,7 @@ impl BackdropChoice {
     }
 }
 
-fn add_backdrop(mut drawing: PlanEdit<'_>, image: PlanRef<'_>) -> Option<BackdropChoice> {
+pub(crate) fn add_backdrop(mut drawing: PlanEdit<'_>, image: PlanRef<'_>) -> Option<BackdropChoice> {
     let data = image.text(c"dataUrl");
     let assets = drawing.view().field(c"renderBackdrops");
     if data.is_empty() || (!assets.is_null() && assets.kind() != ARRAY) {

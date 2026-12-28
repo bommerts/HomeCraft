@@ -89,6 +89,7 @@ fn expand_sheet_text(
     layout: PlanRef<'_>,
     sheet: PlanRef<'_>,
     today: &[u8],
+    live: &dyn Fn(&[u8]) -> Option<String>,
 ) -> [i8; 4096] {
     let mut out = [0i8; 4096];
     let pages = layout.field(c"sheets");
@@ -122,6 +123,7 @@ fn expand_sheet_text(
     while !input.is_empty() && !dest.is_empty() {
         let mut take = 1;
         let mut text = &input[..1];
+        let value;
         if input[0] == b'%' {
             if let Some((key, value)) = fields.iter().find(|(key, _)| {
                 input.get(1 + key.len()) == Some(&b'%')
@@ -129,6 +131,12 @@ fn expand_sheet_text(
             }) {
                 text = value;
                 take = key.len() + 2;
+            } else if let Some(n) = macro_token(input) {
+                if let Some(found) = live(&input[1..=n]) {
+                    value = found;
+                    text = value.as_bytes();
+                    take = n + 2;
+                }
             }
         }
         let size = text.len().min(dest.len());
@@ -147,7 +155,22 @@ fn sheet_words(input: &CStr, layout: PlanRef<'_>, sheet: PlanRef<'_>) -> [i8; 40
         layout,
         sheet,
         local_calendar_date().as_bytes(),
+        &|name| {
+            // SAFETY: the editor thread owns the plan, which stays
+            // unchanged while one page is measured or drawn.
+            unsafe { sheet_plan(layout) }.and_then(|plan| smart_macros::sheet_value(plan, name))
+        },
     )
+}
+
+/// The plan that owns this layout. Drafts of other plans have none.
+unsafe fn sheet_plan<'a>(layout: PlanRef<'_>) -> Option<PlanRef<'a>> {
+    if !editor_available() || rendering_copy() {
+        return None;
+    }
+    // SAFETY: the caller keeps the active plan alive and unchanged.
+    let plan = unsafe { PlanRef::from_raw(plan()) };
+    (!layout.is_null() && plan.field(c"layout").same_node(layout)).then_some(plan)
 }
 
 /// # Safety
@@ -180,7 +203,7 @@ pub unsafe extern "C" fn page_macros(
 fn page_fields_keep_unrecognized_text_and_do_not_expand_a_value_twice() {
     let layout=json::Owned::from_bytes(br#"{"titleBlock":{"notes":"%page%","date":"12/18","client":"Kay"},"sheets":[{},{"number":"X-9","name":"Roof","items":[{"kind":"plan","scale":"1:20"},{"kind":"elevation","scale":"1:50"}]}]}"#).unwrap();
     let page = layout.view().field(c"sheets").at(1);
-    let result=expand_sheet_text(b"%page%/%NUMPAGES% %sheet_NUMBER% %sHeet_Name% %date% %today% %scale% %unknown% %notes% %%client%",layout.view(),page,b"12/19");
+    let result=expand_sheet_text(b"%page%/%NUMPAGES% %sheet_NUMBER% %sHeet_Name% %date% %today% %scale% %unknown% %notes% %%client%",layout.view(),page,b"12/19",&|_|None);
     assert_eq!(
         fixed_cstr(&result),
         c"2/2 X-9 Roof 12/18 12/19 AS NOTED %unknown% %page% %Kay"
@@ -190,6 +213,7 @@ fn page_fields_keep_unrecognized_text_and_do_not_expand_a_value_twice() {
         layout.view().field(c"sheets"),
         PlanRef::empty(),
         b"1/1",
+        &|_| None,
     );
     assert_eq!(fixed_cstr(&text), c"1/1 1 ");
 }
@@ -198,7 +222,7 @@ fn page_fields_keep_unrecognized_text_and_do_not_expand_a_value_twice() {
 fn expanded_sheet_text_reserves_its_terminator_even_inside_a_substitution() {
     let mut source = vec![b'-'; 4093];
     source.extend_from_slice(b"%today% too long");
-    let text = expand_sheet_text(&source, PlanRef::empty(), PlanRef::empty(), b"2026-01-01");
+    let text = expand_sheet_text(&source, PlanRef::empty(), PlanRef::empty(), b"2026-01-01", &|_| None);
     assert_eq!(fixed_cstr(&text).count_bytes(), 4095);
     assert_eq!(&text[4093..], &[50, 48, 0]);
     let mixed = json::Owned::from_bytes(
@@ -1902,6 +1926,10 @@ pub(crate) unsafe fn compose_page(
             InflateRect(&mut r, 6, 6);
             border(dc, r);
         }
+    }
+    if output {
+        let whole = box_(0., 0., frame.w, frame.h);
+        crate::redlines::draw_on_sheet(dc, page.id(), frame, whole, true);
     }
     ok
 }

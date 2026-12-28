@@ -1,14 +1,20 @@
-HomeCraft 0.2.1 brings in more of your Chief Architect workspace and adds a floor plan preview for compatible local assistants.
+HomeCraft 0.2.2 brings in whole Chief Architect projects, tracks PDF markups, reads priced materials lists and lets a local assistant suggest edits that you review.
 
-Fix: The Detail Browser now finds CAD details stored in named views, including supported polylines and text notes. Choose one view or import all named views together.
+Fix: Imported Chief Architect shortcuts for Find/Replace, Build Foundation, Floor Overview, Point to Point Dimension and about 40 others now run the right command. Shortcuts that share a key are no longer dropped silently.
 
-- Open a `.caproj` archive, select a plan and save the result as a new `.house` file. Import is partial. Check the drawing against the original.
-- Choose **Customize > Import Workspace** to review XML hotkeys, `.toolbar` files and JSON macros. Use **Map Tool** to assign an equivalent command, then activate the saved workspace under **Customize > Workspaces**.
-- Assign two or three keys in order, such as `W, A`. Review skipped shortcuts and buttons before switching workspaces.
-- Selected text and measurement macros can be translated. Scripts never run. Object and schedule values may need manual entry.
-- A compatible local assistant can request a PNG preview and check room labels before submitting a draft. See the [guide](https://github.com/bommerts/HomeCraft/blob/v0.2.1/README.md#optional-local-design-assistant-connection).
+Fix: Imported shortcuts show readable names, list the built-in shortcuts they replace and ask before overriding one of yours.
 
-- After you approve a future update, HomeCraft can install it quietly and reopen automatically.
+Fix: Saving a drawing, picture or export no longer fails when HomeCraft is reading a PDF or ZIP at the same moment.
+
+Fix: Materials list amounts are rounded to the cent on every line, so subtotals always add up. Totals in older plans can shift slightly.
+
+- **Smart Macros:** Choose **CAD > Text > Smart Macros** to add text that follows openings, walls, framing, rooms, schedules and project details. Supported Chief macros import as live text. Scripts never run, and anything skipped is listed with the reason.
+- **Whole projects:** Choose **File > Import > Import Chief Project** to bring in the plans, layout pages, CAD details and pictures from a `.caproj`. A summary lists anything missing or not supported. Import is partial. Check each drawing against the original.
+- **PDF markups:** **CAD > Redline Manager** lists the comments on review PDFs, jumps to each one on your sheets or floors and tracks corrections to completion.
+- **Estimating:** **Tools > Materials List > Import Priced Materials List** reviews every line before anything changes and avoids counting items twice. See subtotals by category, floor, supplier or accounting code.
+- **Wall insulation:** **Tools > Wall Insulation Calculator** estimates effective R, RSI and U-values and prints a summary. It is a calculation aid, not a code compliance finding.
+- **Materials:** **3D > Materials > Material Generator** makes seamless wood, masonry, stone and tile finishes at real size.
+- **Design assistant:** Share a drawing with a compatible local assistant, then accept or skip each suggested change in **Tools > Review Assistant Changes**. One Undo reverses them all. See the [guide](https://github.com/bommerts/HomeCraft/blob/v0.2.2/README.md#optional-local-design-assistant-connection).
 
 ## Downloads
 

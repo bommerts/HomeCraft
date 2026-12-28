@@ -1008,7 +1008,8 @@ static void test_costs(void) {
         json("{\"unitCost\":10,\"labor\":2,\"equipment\":1,\"extra\":5,\"markup\":10}"));
     r = estimate(plan(), NULL);
     floor0 = get(get(r, "rows"), "flooring/floor-oak");
-    CLOSE_TO(num(floor0, "subtotal"), (square + 5) * 14);
+    /* Material, markup, labor and equipment are each rounded to cents. */
+    CHECK(fabs(num(floor0, "subtotal") - (square + 5) * 14) <= .02 + 1e-9);
     drop(r);
 }
 static uint16_t read16(FILE *f) {

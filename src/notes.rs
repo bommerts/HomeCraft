@@ -1,6 +1,7 @@
 use crate::*;
 use core::ffi::CStr;
 use std::ffi::CString;
+use std::rc::Rc;
 
 // Workers may use their own render snapshot. Queries from any other
 // thread must not touch the editor, even when no custom styles exist.
@@ -204,17 +205,15 @@ pub(crate) fn annotation_rows(
     let mut rows = json::Owned::empty_array();
     let mut result = rows.edit();
     let mut budget = 32usize * 1024 * 1024;
-    let mut out = Expansion {
-        text: Vec::new(),
-        tokens: 0,
-        macros: plan.settings().field(c"textMacros"),
-    };
+    let mut out = Expansion::new(plan.settings().field(c"textMacros"), PlanRef::empty());
     for (i, o) in list.children().enumerate() {
         if !scheduled_note(o, schedule) {
             continue;
         }
         out.text.clear();
         out.tokens = 0;
+        out.note = o;
+        out.live = out.live.as_ref().map(|live| live.renewed());
         expand_part(
             &mut out,
             plan,
@@ -353,6 +352,25 @@ struct Expansion<'a> {
     text: Vec<u8>,
     tokens: i32,
     macros: PlanRef<'a>,
+    /// The text being shown. Live macros describe the object it points to.
+    note: PlanRef<'a>,
+    /// An object chosen by the live macro around this text.
+    bound: PlanRef<'a>,
+    /// Limits and lookups shared by all live macros in one text.
+    live: Option<Rc<smart_macros::Session>>,
+}
+
+impl<'a> Expansion<'a> {
+    fn new(macros: PlanRef<'a>, note: PlanRef<'a>) -> Self {
+        Self {
+            text: Vec::new(),
+            tokens: 0,
+            macros,
+            note,
+            bound: PlanRef::empty(),
+            live: None,
+        }
+    }
 }
 
 /// Longest prefix of `s` that fits in `room` bytes without cutting a UTF-8 sequence.
@@ -374,7 +392,7 @@ fn append_text(out: &mut Vec<u8>, s: &[u8]) {
 }
 
 /// Length of the macro name after the `%` at `s[0]`, if a second `%` closes it.
-fn macro_token(s: &[u8]) -> Option<usize> {
+pub(crate) fn macro_token(s: &[u8]) -> Option<usize> {
     let mut end = 1;
     while end <= 255 && s.get(end).is_some_and(|&c| macro_char(c, end == 1)) {
         end += 1;
@@ -481,6 +499,17 @@ fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: 
             if let Some(text) = floor_text(custom, level) {
                 // Floor text is literal. It cannot refer to other macros.
                 append_text(&mut out.text, text.to_bytes());
+            } else if custom.flag(smart_macros::LIVE) {
+                let live = out.live.get_or_insert_with(smart_macros::Session::new);
+                let value = smart_macros::live_text(
+                    plan,
+                    macros,
+                    level,
+                    (out.note, out.bound),
+                    custom,
+                    live.clone(),
+                );
+                append_text(&mut out.text, value.as_bytes());
             } else if depth < 4 {
                 expand_part(out, plan, level, value, depth + 1);
             } else {
@@ -501,13 +530,43 @@ pub(crate) fn expanded_with(
     source: &CStr,
     macros: PlanRef<'_>,
 ) -> CString {
-    let mut out = Expansion {
-        text: Vec::new(),
-        tokens: 0,
-        macros,
-    };
+    expanded_for(plan, level, source, macros, PlanRef::empty())
+}
+
+/// Expand text that belongs to a note, so live macros can describe the
+/// object the note points to.
+pub(crate) fn expanded_for(
+    plan: PlanRef<'_>,
+    level: &CStr,
+    source: &CStr,
+    macros: PlanRef<'_>,
+    note: PlanRef<'_>,
+) -> CString {
+    let mut out = Expansion::new(macros, note);
     expand_part(&mut out, plan, level, source.to_bytes(), 0);
     CString::new(out.text).unwrap_or_default()
+}
+
+/// Text of one named macro used by a live macro. None if there is no such
+/// name. The work counts toward the limits of the text being shown.
+pub(crate) fn expanded_inside(
+    plan: PlanRef<'_>,
+    level: &CStr,
+    name: &CStr,
+    macros: PlanRef<'_>,
+    (note, bound): (PlanRef<'_>, PlanRef<'_>),
+    live: Rc<smart_macros::Session>,
+) -> Option<(String, usize)> {
+    let token = [b"%", name.to_bytes(), b"%"].concat();
+    let mut out = Expansion::new(macros, note);
+    out.bound = bound;
+    out.live = Some(live);
+    expand_part(&mut out, plan, level, &token, 0);
+    if out.text == token && !macros.children().any(|m| m.is(c"name", name)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.text).into_owned();
+    Some((text, out.tokens.max(0) as usize))
 }
 
 pub(crate) fn expanded_text(plan: PlanRef<'_>, level: &CStr, source: &CStr) -> CString {
@@ -589,7 +648,14 @@ const LABEL_SETS: [&CStr; 29] = [
 ];
 
 pub(crate) fn linked_item<'a>(plan: PlanRef<'a>, note: PlanRef<'_>) -> PlanRef<'a> {
-    let target = note.field(c"target");
+    target_row(plan, note.field(c"target")).map_or(PlanRef::empty(), |(_, row)| row)
+}
+
+/// The collection and row a stored `{type, id}` link points to.
+pub(crate) fn target_row<'a>(
+    plan: PlanRef<'a>,
+    target: PlanRef<'_>,
+) -> Option<(&'static CStr, PlanRef<'a>)> {
     let kind = target.text(c"type");
     for group in LABEL_SETS {
         if !kind.is_empty()
@@ -601,10 +667,10 @@ pub(crate) fn linked_item<'a>(plan: PlanRef<'a>, note: PlanRef<'_>) -> PlanRef<'
         }
         let item = plan.field(group).find_id(target.id());
         if !item.is_null() {
-            return item;
+            return Some((group, item));
         }
     }
-    PlanRef::empty()
+    None
 }
 
 /// # Safety
@@ -686,7 +752,8 @@ pub(crate) fn note_content(lib: PlanRef<'_>, plan: PlanRef<'_>, note: PlanRef<'_
             }
         };
     }
-    expanded_text(plan, note.text(c"levelId"), source)
+    let macros = plan.settings().field(c"textMacros");
+    expanded_for(plan, note.text(c"levelId"), source, macros, note)
 }
 
 /// # Safety

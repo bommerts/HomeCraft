@@ -3242,18 +3242,49 @@ const AMOUNT_KEYS: [&std::ffi::CStr; 5] = [
     c"subtotal",
 ];
 
+/// Round an amount to whole cents, halves away from zero. The small
+/// allowance keeps 1.005 from landing on the wrong side in binary.
+pub(crate) fn cents(amount: f64) -> f64 {
+    let scaled = amount * 100.;
+    if !scaled.is_finite() || scaled.abs() >= 9e15 {
+        return amount;
+    }
+    (scaled + scaled.signum() * (scaled.abs() * 1e-12 + 1e-9)).round() / 100. + 0.
+}
+
+/// Counts in the earlier portions of a line that is split by floor or room.
+const BEFORE_QTY: &CStr = c"beforeQty";
+pub(crate) const BEFORE_EXTRA: &CStr = c"beforeExtra";
+
+/// The one cost rule: (count + extra) x (price x (1 + markup) + labor +
+/// equipment). Each part is rounded to cents, so every way of grouping the
+/// lines adds up to the same total.
+pub(crate) fn cost_amounts(qty: f64, price: f64, markup: f64, labor: f64, equipment: f64) -> [f64; 5] {
+    let material = cents(qty * price);
+    let markup = cents(qty * price * markup / 100.);
+    let labor = cents(qty * labor);
+    let equipment = cents(qty * equipment);
+    let subtotal = cents(material + markup + labor + equipment);
+    [material, markup, labor, equipment, subtotal]
+}
+
+/// Price one line. A line split by floor or room remembers the count that
+/// came before it. It gets the difference between the two rounded running
+/// amounts, so the portions add up to the unsplit line to the cent.
 pub(crate) fn price_row(row: &mut PlanEdit<'_>) {
     let r = row.view();
-    let qty = r.num(c"qty") + r.num(c"extra");
-    let material = qty * r.num(c"unitCost");
-    let markup = material * r.num(c"markup") / 100.;
-    let labor = qty * r.num(c"labor");
-    let equipment = qty * r.num(c"equipment");
-    let subtotal = material + markup + labor + equipment;
-    for (key, amount) in AMOUNT_KEYS
-        .into_iter()
-        .zip([material, markup, labor, equipment, subtotal])
-    {
+    let rates = [c"unitCost", c"markup", c"labor", c"equipment"].map(|key| r.num(key));
+    let [price, markup, labor, equipment] = rates;
+    let count = r.num(c"qty") + r.num(c"extra");
+    let before = r.num(BEFORE_QTY) + r.num(BEFORE_EXTRA);
+    let mut amounts = cost_amounts(before + count, price, markup, labor, equipment);
+    if before != 0. {
+        let earlier = cost_amounts(before, price, markup, labor, equipment);
+        for (amount, earlier) in amounts.iter_mut().zip(earlier) {
+            *amount = cents(*amount - earlier)
+        }
+    }
+    for (key, amount) in AMOUNT_KEYS.into_iter().zip(amounts) {
         row.set_number(key, amount);
     }
 }
@@ -3422,7 +3453,9 @@ impl<'a> PriceBooks<'a> {
             lookup_price(self.built_in, code, Some((unit, item.text(c"description"))))
         };
         let priced = |entry: PlanRef<'_>| entry.number(c"unitCost", f64::NAN).is_finite();
-        let source = if manual {
+        let source = if manual && item.has(c"importFile") {
+            c"Imported"
+        } else if manual {
             c"Manual"
         } else if priced(local.rate) {
             c"Plan"
@@ -3498,6 +3531,7 @@ impl<'a> PriceBooks<'a> {
             c"sku",
             c"size",
             c"notes",
+            c"accounting",
         ]
         .into_iter()
         .enumerate()
@@ -3521,6 +3555,7 @@ pub(crate) fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
             *sum += row.num(key);
         }
     }
+    let totals = totals.map(cents);
     for (key, amount) in AMOUNT_KEYS.into_iter().zip(totals) {
         if !amount.is_finite() {
             report.set_flag(c"limited", true);
@@ -3529,8 +3564,8 @@ pub(crate) fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
     }
     report.set_number(c"missing", missing as f64);
     report.set_number(c"taxRate", tax);
-    report.set_number(c"tax", totals[0] * tax / 100.);
-    let total = report.view().num(c"subtotal") + report.view().num(c"tax");
+    report.set_number(c"tax", cents(totals[0] * tax / 100.));
+    let total = cents(report.view().num(c"subtotal") + report.view().num(c"tax"));
     report.set_number(c"total", total);
     if !report.view().num(c"total").is_finite() {
         report.set_flag(c"limited", true);
@@ -4689,6 +4724,42 @@ fn add_manual_rows(mut rows: PlanEdit<'_>, drawing: PlanRef<'_>, floor: Option<&
     }
 }
 
+/// Leave out the calculated lines that an imported line stands in for. An
+/// import names one cost code, or takes over its whole category. A code
+/// that only took its price from the file always keeps its quantity.
+fn drop_replaced(rows: &mut PlanEdit<'_>, drawing: PlanRef<'_>) -> i32 {
+    let mut codes = std::collections::HashSet::new();
+    let mut categories = std::collections::HashSet::new();
+    for line in drawing.field(c"materialsListRows").children() {
+        let code = line.text(c"replacesCode");
+        if !code.is_empty() {
+            codes.insert(code);
+        }
+        if line.flag(c"replacesCategory") {
+            categories.insert(line.text(c"category").to_bytes().to_ascii_lowercase());
+        }
+    }
+    if codes.is_empty() && categories.is_empty() {
+        return 0;
+    }
+    let costs = drawing.field(c"costs");
+    let mut dropped = 0;
+    for index in (0..rows.view().count()).rev() {
+        let row = rows.view().at(index);
+        let code = row.text(c"code");
+        if row.has(c"manualIndex") {
+            continue;
+        }
+        let whole = categories.contains(&row.text(c"category").to_bytes().to_ascii_lowercase())
+            && !costs.field(code).flag(c"priceMatch");
+        if whole || codes.contains(code) {
+            rows.remove(index);
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
 fn label_floor(mut row: PlanEdit<'_>, levels: PlanRef<'_>, floor: Option<&CStr>) {
     let line = row.view();
     let manual = line.has(c"manualIndex");
@@ -4706,10 +4777,11 @@ fn label_floor(mut row: PlanEdit<'_>, levels: PlanRef<'_>, floor: Option<&CStr>)
     if !level.is_null() && !manual {
         row.set_text(c"levelId", level.id());
     }
+    let imported_floor = row.view().text(c"floorText").to_owned();
     let name = if !level.is_null() {
         level.text(c"name")
     } else if manual {
-        c""
+        &imported_floor
     } else {
         c"All floors"
     };
@@ -4877,7 +4949,11 @@ fn calculate(
         label_floor(row.reborrow(), levels, floor);
         prices.price(row);
     }
-    rows.sort_rows(category_order);
+    if selection.is_null() && !catalog {
+        let replaced = drop_replaced(&mut rows, drawing);
+        report.set_number(c"replaced", f64::from(replaced));
+    }
+    report.field(c"rows").sort_rows(category_order);
     summarize(&mut report, tax_rate(drawing));
     result
 }
@@ -5052,11 +5128,26 @@ fn share_order(parts: &mut PlanEdit<'_>, line: PlanRef<'_>) {
             }
         }
     }
+    for (key, before) in [(c"qty", BEFORE_QTY), (c"extra", BEFORE_EXTRA)] {
+        let mut sum = 0.;
+        for k in 0..n {
+            let count = parts.view().at(k).num(key);
+            if sum > 0. {
+                parts.at(k).set_number(before, sum)
+            }
+            sum += count;
+        }
+    }
 }
 
 fn apply_order(plan: PlanRef<'_>, mut row: PlanEdit<'_>, part: PlanRef<'_>) {
     for key in [c"qty", c"extra"] {
         row.set_number(key, part.num(key));
+    }
+    for key in [BEFORE_QTY, BEFORE_EXTRA] {
+        if part.has(key) {
+            row.set_number(key, part.num(key))
+        }
     }
     row.set_text(c"floor", part.text(c"floor"));
     for key in [c"levelId", c"roomId"] {

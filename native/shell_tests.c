@@ -4946,6 +4946,491 @@ static void import_commands(const wchar_t *dir) {
     CHECK(DeleteFileW(path));
     check_ui_idle();
 }
+static int review_shortcuts(HWND h) {
+    HWND list = GetDlgItem(h, 11);
+    CHECK(ListBox_FindString(list, -1, L"New Project   Ctrl+Alt+N   (skipped)") >= 0);
+    CHECK(ListBox_FindString(list, -1, L"Released: Ctrl+F   Build Foundation") >= 0);
+    CHECK(ListBox_FindString(list, -1, L"Window   Ctrl+J   (conflict)") >= 0);
+    CHECK(ListBox_FindString(list, -1, L"Find/Replace Text   Ctrl+F") >= 0);
+    return 1;
+}
+static int settle_shortcuts(HWND h) {
+    wchar_t option[120];
+    CHECK(ListBox_GetCount(GetDlgItem(h, 10)) == 2);
+    CHECK(IsDlgButtonChecked(h, 11) && !IsDlgButtonChecked(h, 12));
+    dialog_press(h, 12);
+    CHECK(!IsDlgButtonChecked(h, 11) && IsDlgButtonChecked(h, 12));
+    /* Your own shortcut stays unless you pick the imported one. */
+    dialog_pick(h, 10, 1);
+    CHECK(!IsDlgButtonChecked(h, 11) && IsDlgButtonChecked(h, 12));
+    CHECK(GetDlgItemTextW(h, 12, option, COUNT(option)) && !wcscmp(option, L"Keep mine: Hinged Door"));
+    dialog_press(h, 13);
+    CHECK(IsDlgButtonChecked(h, 11));
+    dialog_pick(h, 10, 0);
+    CHECK(IsDlgButtonChecked(h, 12));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int settled_shortcuts(HWND h) {
+    HWND list = GetDlgItem(h, 11);
+    CHECK(ListBox_FindString(list, -1, L"Window   Ctrl+J   (conflict)") < 0);
+    CHECK(ListBox_FindString(list, -1, L"Released: Ctrl+J   Hinged Door") >= 0);
+    CHECK(ListBox_FindString(list, -1, L"Transform/Replicate Object   F11   (skipped)") >= 0);
+    return 1;
+}
+static int use_workspace(HWND h) {
+    dialog_pick(h, 12, 0);
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static void import_shortcuts(const wchar_t *dir) {
+    command(NEW_PLAN);
+    CHECK(!get(app.prefs, "hotkeys") && !get(app.prefs, "workspaces"));
+    Json *mine = node(ARRAY);
+    push(mine, string_value("Ctrl+J"));
+    put(app.prefs, "hotkeys", node(OBJECT));
+    put(get(app.prefs, "hotkeys"), "door", mine);
+    const uint64_t before = json_stamp(0, get(app.prefs, "hotkeys"));
+    wchar_t path[1024];
+    swprintf(path, COUNT(path), L"%ls\\shortcuts.xml", dir);
+    static const struct {
+        int id;
+        const char *keys;
+    } keys[] = {{21000, "Ctrl+F"}, {683, "Ctrl+0"}, {394, "Shift+G"}, {757, "D, M"}, {360, "W, A"},
+                {791, "K, W"}, {240, "Shift+M"}, {20056, "Shift+M"}, {202, "L"}, {492, "L"},
+                {341, "Ctrl+J"}, {762, "F11"}, {4001, "F11"}, {23958, "Ctrl+Alt+N"}};
+    char xml[2048] = "<UserHotkeys>";
+    for (int i = 0; i < COUNT(keys); i++) {
+        size_t n = strlen(xml);
+        snprintf(xml + n, sizeof xml - n, "<command><id>%d</id><keyCodes>%s</keyCodes></command>",
+                 keys[i].id, keys[i].keys);
+    }
+    CHECK(strlen(xml) + 15 < sizeof xml);
+    strcat(xml, "</UserHotkeys>");
+    CHECK(save_bytes(path, xml));
+    const int find = command_id("edit.findReplace"), foundation = command_id("foundation.build");
+    CHECK(find && foundation && shortcut_token(PLAN_VIEW, "Ctrl+F") == foundation);
+    expect_file(false, L"zip", path);
+    expect_step((DialogStep){206, L"Review Workspace Import", NULL, review_shortcuts});
+    expect_step((DialogStep){257, L"Shortcut Conflicts", NULL, settle_shortcuts});
+    expect_step((DialogStep){206, L"Review Workspace Import", NULL, settled_shortcuts});
+    expect_prompt(L"Import Workspace", L"Save 12", IDYES);
+    command(command_id("customize.import"));
+    CHECK(!step_count && count(get(app.prefs, "workspaces")) == 1);
+    /* Nothing changes until the workspace is used. */
+    CHECK(before == json_stamp(0, get(app.prefs, "hotkeys")));
+    CHECK(shortcut_token(PLAN_VIEW, "Ctrl+F") == foundation && shortcut_token(PLAN_VIEW, "Ctrl+J") == DOOR);
+    expect_step((DialogStep){239, L"Workspaces", NULL, use_workspace});
+    command(command_id("customize.workspaces"));
+    CHECK(shortcut_command('F', true, false, false) == find);
+    CHECK(shortcut_command('0', true, false, false) == foundation);
+    CHECK(shortcut_command('G', false, true, false) == FLOOR_VIEW);
+    CHECK(shortcut_command('J', true, false, false) == WINDOW_TOOL);
+    CHECK(shortcut_command(VK_F11, false, false, false) == command_id("window.tileH"));
+    CHECK(shortcut_token(PLAN_VIEW, "Shift+M") == DOWN_FLOOR && shortcut_token(SHEETS, "Shift+M") == LY_NEXT);
+    CHECK(shortcut_token(PLAN_VIEW, "L") == LINE_TOOL && shortcut_token(SHEETS, "L") == LY_LINE);
+    CHECK(shortcut_token(ORBIT_VIEW, "L") == command_id("view3d.moveLeft"));
+    command(SELECT_TOOL);
+    key_event(app.canvas, 'D', false, false, false);
+    CHECK(app.tool == SELECT_TOOL);
+    key_event(app.canvas, 'M', false, false, false);
+    CHECK(app.tool == DIMENSION && app.variant == DIM_POINTS);
+    command(SELECT_TOOL);
+    key_event(app.canvas, 'W', false, false, false);
+    key_event(app.canvas, 'A', false, false, false);
+    CHECK(app.tool == EXTERIOR);
+    command(SELECT_TOOL);
+    /* K waits for K, W. Another key first finishes K on its own. */
+    key_event(app.canvas, 'K', false, false, false);
+    CHECK(app.tool == SELECT_TOOL);
+    key_event(app.canvas, 'Z', false, false, false);
+    CHECK(app.tool == CIRCLE_TOOL);
+    command(SELECT_TOOL);
+    key_event(app.canvas, 'K', false, false, false);
+    key_event(app.canvas, 'W', false, false, false);
+    CHECK(app.tool == INTERIOR);
+    command(SELECT_TOOL);
+    key_event(app.canvas, 'K', false, false, false);
+    key_event(app.canvas, 'L', false, false, false);
+    CHECK(app.tool == LINE_TOOL);
+    command(SELECT_TOOL);
+    /* Shift makes a different shortcut, not the first key of a sequence. */
+    CHECK(!shortcut_command('W', false, true, false));
+    key_event(app.canvas, 'W', false, true, false);
+    key_event(app.canvas, 'A', false, false, false);
+    CHECK(app.tool != EXTERIOR);
+    command(SELECT_TOOL);
+    expect_step((DialogStep){239, NULL, NULL, delete_workspace});
+    command(command_id("customize.workspaces"));
+    unset(app.prefs, "hotkeys");
+    CHECK(!dirty(&app.doc) && !get(app.prefs, "workspaces"));
+    CHECK(DeleteFileW(path));
+    check_ui_idle();
+}
+/* Synthetic project archives for whole project imports. */
+typedef struct {
+    BYTE data[40000], list[2000];
+    size_t n, listed;
+    int count;
+} TestZip;
+static void zip_add(TestZip *zip, const char *name, const void *bytes, size_t n) {
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= ((const BYTE *)bytes)[i];
+        for (int k = 0; k < 8; k++)
+            crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
+    }
+    size_t len = strlen(name), at = zip->n;
+    CHECK(at + n + len + 200 < sizeof zip->data && zip->listed + len + 46 < sizeof zip->list);
+    BYTE info[26] = {20};
+    put32(info + 10, ~crc);
+    put32(info + 14, (uint32_t)n);
+    put32(info + 18, (uint32_t)n);
+    info[22] = (BYTE)len;
+    memcpy(zip->data + at, "PK\3\4", 4);
+    memcpy(zip->data + at + 4, info, 26);
+    memcpy(zip->data + at + 30, name, len);
+    memcpy(zip->data + at + 30 + len, bytes, n);
+    zip->n += 30 + len + n;
+    BYTE *row = zip->list + zip->listed;
+    memcpy(row, "PK\1\2\24\0", 6);
+    memcpy(row + 6, info, 26);
+    put32(row + 42, (uint32_t)at);
+    memcpy(row + 46, name, len);
+    zip->listed += 46 + len;
+    zip->count++;
+}
+static void zip_save(TestZip *zip, const wchar_t *path) {
+    BYTE end[22] = {'P', 'K', 5, 6};
+    end[8] = end[10] = (BYTE)zip->count;
+    put32(end + 12, (uint32_t)zip->listed);
+    put32(end + 16, (uint32_t)zip->n);
+    FILE *f = _wfopen(path, L"wb");
+    CHECK(f && fwrite(zip->data, 1, zip->n, f) == zip->n);
+    CHECK(fwrite(zip->list, 1, zip->listed, f) == zip->listed && fwrite(end, 1, 22, f) == 22 && !fclose(f));
+}
+static size_t project_plan_bytes(BYTE out[8300]) {
+    static const BYTE first_floor[16] = {0x39, 0xbb, 0xcf, 0x49, 0x05, 0x67, 0xf0, 0x4c,
+                                         0x91, 0x67, 0x97, 0xa5, 0xff, 0x26, 0xca, 0x52};
+    BYTE room[8192];
+    int n = binary_plan_room_bytes(room), at = 14;
+    while (memcmp(room + at, "\xcd\xab\x1e\0", 4))
+        CHECK(++at < n);
+    memcpy(out, room, (size_t)at + 24);
+    memset(out + at + 24, 0, 16);
+    memcpy(out + at + 12, first_floor, 16);
+    memcpy(out + at + 40, room + at + 24, (size_t)(n - at - 24));
+    binary_plan_record(out + at, 30, (unsigned)(n - at + 16));
+    return (size_t)n + 16;
+}
+/* One page with a quarter inch floor plan in a 10 x 8 inch box. */
+static size_t project_layout_bytes(BYTE out[2000]) {
+    memset(out, 0, 2000);
+    out[1] = 0xca;
+    out[0] = 1;
+    put32(out + 2, 4122);
+    put64f(out + 40, 24);
+    put64f(out + 48, 36);
+    int n = 57;
+    n += binary_plan_text(out + n, "SHEET");
+    out[n] = out[n + 2] = 1;
+    n += 19;
+    n += binary_plan_text(out + n, "in") + 30;
+    int floor = n, box = n + 60;
+    BYTE *view = out + box + 60, *link = view + 220;
+    out[box + 46] = 1;
+    double scale = 1. / 48;
+    put64f(view + 66, scale);
+    put64f(view + 82, 5 - 100 * scale);
+    put64f(view + 98, -scale);
+    put64f(view + 106, 4 - 70 * scale);
+    binary_plan_record(view, 84, 140);
+    link[-23] = 1;
+    memset(link, 9, 16);
+    const V p[] = {v(-16, -4), v(-6, -4), v(-6, 4), v(-16, 4)};
+    for (int i = 0; i < 4; i++) {
+        BYTE *run = link + 56 + 90 * i;
+        V a = p[i], b = p[(i + 1) % 4], u = unit(sub(b, a));
+        run[0] = 31;
+        put64f(run + 44, a.x);
+        put64f(run + 52, a.y);
+        put64f(run + 60, u.x);
+        put64f(run + 68, u.y);
+        put64f(run + 76, dist(a, b));
+    }
+    n = (int)(link - out) + 56 + 360 + 20;
+    binary_plan_record(out + box, 39, (unsigned)(n - box));
+    binary_plan_record(out + floor, 30, (unsigned)(n - floor));
+    n += 12;
+    put32(out + n, 2);
+    n += 4 + 2 + 12 + 29;
+    out[n] = 1;
+    n += 2;
+    n += binary_plan_text(out + n, "A-1");
+    n += binary_plan_text(out + n, "FLOOR PLAN");
+    n += 4 + 29;
+    memset(out + n, 9, 16);
+    n += 41;
+    n += binary_plan_text(out + n, "C:\\work\\House.plan");
+    return (size_t)n + 16;
+}
+static int skip_project_notes(HWND h) {
+    int row = (int)SendDlgItemMessageW(h, 11, LB_FINDSTRING, (WPARAM)-1, (LPARAM)L"Document: Notes");
+    CHECK(row >= 0);
+    SendDlgItemMessageW(h, 11, LB_SETCURSEL, (WPARAM)row, 0);
+    int code = 1 + (int)SendDlgItemMessageW(h, 11, LB_GETITEMDATA, (WPARAM)row, 0);
+    dialog_press(h, 13);
+    return code;
+}
+static bool exists_in(const wchar_t *dir, const wchar_t *name) {
+    wchar_t path[1300];
+    swprintf(path, COUNT(path), L"%ls\\%ls", dir, name);
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+static void project_import_commands(const wchar_t *dir) {
+    command(NEW_PLAN);
+    wchar_t path[1100], out[1100], file[1300];
+    swprintf(path, COUNT(path), L"%ls\\Lake Home.caproj", dir);
+    swprintf(out, COUNT(out), L"%ls\\Lake Home", dir);
+    TestZip *zip = calloc(1, sizeof *zip);
+    CHECK(zip);
+    BYTE bytes[8300];
+    size_t n = project_plan_bytes(bytes);
+    zip_add(zip, "House.plan", bytes, n);
+    n = project_layout_bytes(bytes);
+    zip_add(zip, "House.layout", bytes, n);
+    zip_add(zip, "Notes.pdf", "%PDF-1.4", 8);
+    zip_add(zip, "Extra.csv", "a,b", 3);
+    zip_add(zip, "../Escape.pdf", "%PDF-1.4", 8);
+    zip_save(zip, path);
+    free(zip);
+
+    // Cancel first. Nothing is created.
+    expect_file(false, L"caproj", path);
+    expect_step((DialogStep){206, L"Review Project Import", NULL, NULL});
+    command(command_id("file.importProject"));
+    CHECK(!exists_in(dir, L"Lake Home") && !dirty(&app.doc));
+
+    // Skip one file, import the others, and open the new plan.
+    expect_file(false, L"caproj", path);
+    expect_step((DialogStep){206, L"Review Project Import", NULL, skip_project_notes});
+    expect_choice(L"Review Project Import", L"Save to");
+    expect_choice(L"Project Import Summary", L"Plan: House.plan");
+    command(command_id("file.importProject"));
+    swprintf(file, COUNT(file), L"%ls\\House.house", out);
+    CHECK(!wcscmp(app.path, file) && !dirty(&app.doc));
+    CHECK(count(get(plan(), "walls")) == 5 && app.faces.n == 2);
+    Json *sheets = get(get(plan(), "layout"), "sheets");
+    CHECK(count(sheets) == 1 && is(at(sheets, 0), "number", "A-1") && is(at(sheets, 0), "name", "FLOOR PLAN"));
+    Json *view = at(get(at(sheets, 0), "items"), 0);
+    CHECK(is(view, "kind", "plan") && num(view, "x") == 2 && num(view, "y") == 8 && num(view, "w") == 10);
+    CHECK(is(view, "levelId", str(get(at(get(plan(), "levels"), 0), "id"))));
+    CHECK(exists_in(out, L"Lake Home Import Summary.txt") && exists_in(out, L"Project Files\\Extra.csv"));
+    CHECK(!exists_in(out, L"Project Files\\Notes.pdf") && !exists_in(dir, L"Escape.pdf"));
+    command(SHEETS);
+    check_ui_idle();
+
+    // File > Open offers the same import. Existing files are kept.
+    command(NEW_PLAN);
+    expect_file(false, L"house", path);
+    expect_choice(L"Open Project", L"Whole project");
+    expect_choice(L"Review Project Import", L"Save to");
+    expect_prompt(L"Import Project", L"House.house", IDNO);
+    expect_choice(L"Project Import Summary", L"Plan: House.plan");
+    command(OPEN_PLAN);
+    CHECK(wcsstr(app.path, L"House (2).house") && count(get(plan(), "walls")) == 5);
+    CHECK(exists_in(out, L"House.house") && exists_in(out, L"Project Files\\Notes.pdf"));
+
+    // One plan can still be opened by itself.
+    command(NEW_PLAN);
+    expect_file(false, L"house", path);
+    expect_choice(L"Open Project", L"One plan");
+    expect_choice(L"Choose Project Plan", L"House.plan");
+    expect_prompt(L"Import Binary Plan", L"2 cabinets, 1 fixtures", IDOK);
+    command(OPEN_PLAN);
+    CHECK(!*app.path && dirty(&app.doc) && count(get(plan(), "walls")) == 5);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    const wchar_t *made[] = {L"House.house", L"House (2).house", L"Lake Home Import Summary.txt",
+                             L"Lake Home Import Summary (2).txt", L"Project Files\\Extra.csv",
+                             L"Project Files\\Extra (2).csv", L"Project Files\\Notes.pdf"};
+    for (int i = 0; i < COUNT(made); i++) {
+        swprintf(file, COUNT(file), L"%ls\\%ls", out, made[i]);
+        CHECK(DeleteFileW(file));
+    }
+    swprintf(file, COUNT(file), L"%ls\\Project Files", out);
+    CHECK(RemoveDirectoryW(file) && RemoveDirectoryW(out) && DeleteFileW(path));
+    check_ui_idle();
+}
+static const wchar_t *estimate_relation;
+static int estimate_lines;
+static int review_estimate(HWND h) {
+    HWND list = GetDlgItem(h, 14);
+    wchar_t text[512];
+    CHECK(ListView_GetItemCount(list) == estimate_lines);
+    ListView_GetItemText(list, 0, 0, text, COUNT(text));
+    CHECK(!wcscmp(text, estimate_relation ? L"In drawing" : L"Ready"));
+    CHECK(SetDlgItemTextW(h, 12, L"gravel"));
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(12, EN_CHANGE), (LPARAM)GetDlgItem(h, 12));
+    CHECK(ListView_GetItemCount(list) == 1);
+    ListView_GetItemText(list, 0, 13, text, COUNT(text));
+    CHECK(!wcscmp(text, L"$148.50"));
+    dialog_press(h, 18);
+    ListView_GetItemText(list, 0, 0, text, COUNT(text));
+    CHECK(!wcscmp(text, L"Skipped"));
+    dialog_press(h, 18);
+    CHECK(SetDlgItemTextW(h, 12, L""));
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(12, EN_CHANGE), (LPARAM)GetDlgItem(h, 12));
+    CHECK(ListView_GetItemCount(list) == estimate_lines);
+    if (estimate_relation)
+        expect_choice(L"Lines Already in the Drawing", estimate_relation);
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int press_ok(HWND h) {
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int review_master_prices(HWND h) {
+    combo_select(h, 20, 1);
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int estimate_subtotals(HWND h) {
+    HWND list = GetDlgItem(h, 11);
+    wchar_t text[512];
+    combo_select(h, 10, 3);
+    bool found = false;
+    for (int i = 0; i < ListView_GetItemCount(list); i++) {
+        ListView_GetItemText(list, i, 0, text, COUNT(text));
+        if (!wcscmp(text, L"310 - Site")) {
+            ListView_GetItemText(list, i, 6, text, COUNT(text));
+            CHECK(!wcscmp(text, L"$148.50"));
+            found = true;
+        }
+    }
+    CHECK(found);
+    dialog_press(h, 13);
+    return IDCANCEL;
+}
+static int framing_rows(HWND h, bool imported) {
+    HWND list = GetDlgItem(h, 10);
+    int n = 0, category = grid_column(h, L"Category"), name = grid_column(h, L"Description");
+    for (int i = 0; i < ListView_GetItemCount(list); i++) {
+        wchar_t text[512];
+        ListView_GetItemText(list, i, category, text, COUNT(text));
+        if (wcscmp(text, L"Framing"))
+            continue;
+        ListView_GetItemText(list, i, name, text, COUNT(text));
+        n += (wcsstr(text, L"Bid stud") != NULL) == imported;
+    }
+    return n;
+}
+static void estimate_import_commands(const wchar_t *dir) {
+    const int import = command_id("estimating.importPriced");
+    CHECK(import > 0);
+    command(NEW_PLAN);
+    V corners[] = {{0, 0}, {168, 0}, {168, 132}, {0, 132}};
+    for (int i = 0; i < 4; i++)
+        CHECK(wall_add(plan(), level_id(), corners[i], corners[(i + 1) % 4], 6, "wall"));
+    changed(true);
+    command(ESTIMATE);
+    HWND h = workspace_find(ESTIMATE);
+    int drawn = framing_rows(h, false), all = ListView_GetItemCount(GetDlgItem(h, 10));
+    CHECK(drawn > 0);
+    wchar_t path[1024], full[1024], totals[1024];
+    swprintf(path, COUNT(path), L"%ls\\bid.csv", dir);
+    swprintf(full, COUNT(full), L"%ls\\full.csv", dir);
+    swprintf(totals, COUNT(totals), L"%ls\\totals.csv", dir);
+    // 11 x (10.00 + 10% + 2.50) = 110.00 + 11.00 + 27.50 = 148.50
+    const char *head = "ID,Floor,Supplier,Code,Size,Description,Count,Extra,Unit,Price,% Markup,Labor,Equipment,"
+                       "Total Cost,Comment,Accounting Code\n";
+    char bid[2048];
+    snprintf(bid, sizeof bid, "%sFraming,,,,,,,,,,,,,,,\n"
+        "F1,1,Yard,,2x4,Bid stud,40,,ea,$4.25,,,,$170.00,=note,100 - Wood\n"
+        ",,,,,,,,,,,,,$170.00,,\nSite Work,,,,,,,,,,,,,,,\n"
+        "S1,1,,GR-1,,Gravel,10,1,ea,$10.00,10%%,2.50,,$148.50,,310 - Site\n"
+        ",,,,,,,,,,,,,$148.50,,\n,,,,,,,,,,Total:,,,$318.50,,\n", head);
+    CHECK(save_bytes(path, bid));
+    estimate_lines = 2;
+    // Closing the review changes nothing.
+    uint64_t stamp = json_stamp(0, plan());
+    expect_file(false, L"csv", path);
+    expect_step((DialogStep){249, L"Review Priced Materials", NULL, NULL});
+    command(import);
+    CHECK(json_stamp(0, plan()) == stamp);
+    estimate_relation = L"Use the imported lines";
+    expect_file(false, L"csv", path);
+    expect_step((DialogStep){249, L"Review Priced Materials", NULL, review_estimate});
+    expect_prompt(L"Import Priced Materials List", L"Section 'bid': add 2 lines, update 0, remove 0", IDYES);
+    command(import);
+    Json *rows = get(plan(), "materialsListRows");
+    CHECK(count(rows) == 2 && is(at(rows, 0), "importFile", "bid") && flag(at(rows, 0), "replacesCategory"));
+    CHECK(is(at(rows, 0), "levelId", level_id()) && is(at(rows, 1), "accounting", "310 - Site"));
+    CHECK(framing_rows(h, true) == 1 && !framing_rows(h, false));
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 10)) == all - drawn + 2);
+    command(UNDO);
+    CHECK(!count(get(plan(), "materialsListRows")) && !count(get(plan(), "estimateImports")));
+    CHECK(count(get(plan(), "walls")) == 4);
+    SendMessageW(h, WORKSPACE_REFRESH, 0, 0);
+    CHECK(framing_rows(h, false) == drawn && !framing_rows(h, true));
+    command(REDO);
+    SendMessageW(h, WORKSPACE_REFRESH, 0, 0);
+    CHECK(count(get(plan(), "materialsListRows")) == 2 && !framing_rows(h, false));
+    // The same file again is an update and keeps the earlier choice.
+    stamp = json_stamp(0, plan());
+    estimate_relation = NULL;
+    expect_choice(L"Import Priced Materials List", L"Choose a CSV file");
+    expect_file(false, L"csv", path);
+    expect_step((DialogStep){249, L"Review Priced Materials", NULL, review_estimate});
+    expect_prompt(L"Import Priced Materials List", L"add 0 lines, update 0, remove 0", IDYES);
+    command(import);
+    CHECK(json_stamp(0, plan()) == stamp);
+    SendMessageW(h, WORKSPACE_REFRESH, 0, 0);
+    expect_step((DialogStep){250, L"Estimate Subtotals", NULL, estimate_subtotals});
+    expect_file(true, L"csv", totals);
+    SendMessageW(h, WM_COMMAND, 35, 0);
+    CHECK(DeleteFileW(totals));
+    expect_choice(L"Export Materials List", L"Full estimate CSV (.csv)");
+    expect_file(true, L"csv", full);
+    SendMessageW(h, WM_COMMAND, 17, 0);
+    // HomeCraft's own file changes nothing when it comes back unchanged.
+    estimate_lines = ListView_GetItemCount(GetDlgItem(h, 10));
+    expect_choice(L"Import Priced Materials List", L"Choose a CSV file");
+    expect_file(false, L"csv", full);
+    expect_step((DialogStep){249, L"Review Priced Materials", NULL, press_ok});
+    expect_prompt(L"Import Priced Materials List", L"add 0 lines", IDYES);
+    command(import);
+    CHECK(count(get(plan(), "materialsListRows")) == 2 && !framing_rows(h, false));
+    // Master List prices leave the plan alone.
+    stamp = json_stamp(0, plan());
+    expect_choice(L"Import Priced Materials List", L"Choose a CSV file");
+    expect_file(false, L"csv", path);
+    expect_step((DialogStep){249, L"Review Priced Materials", NULL, review_master_prices});
+    expect_prompt(L"Import Priced Materials List", L"Update 2 prices in the Master List", IDYES);
+    command(import);
+    CHECK(num(get(get(app.prefs, "estimatingMasterList"), "GR-1"), "unitCost") == 10);
+    CHECK(json_stamp(0, plan()) == stamp);
+    // The section survives a save and can be taken out again.
+    wchar_t house[1024];
+    swprintf(house, COUNT(house), L"%ls\\bid.house", dir);
+    expect_file(true, L"house", house);
+    command(SAVE_AS);
+    CHECK(!dirty(&app.doc));
+    Json *stored = read_plan(house);
+    CHECK(count(get(stored, "materialsListRows")) == 2 &&
+          is(at(get(stored, "materialsListRows"), 0), "importFile", "bid"));
+    drop(stored);
+    expect_choice(L"Import Priced Materials List", L"Remove 'bid'");
+    command(import);
+    SendMessageW(h, WORKSPACE_REFRESH, 0, 0);
+    CHECK(!count(get(plan(), "materialsListRows")) && framing_rows(h, false) == drawn);
+    CHECK(DeleteFileW(path) && DeleteFileW(full) && DeleteFileW(house));
+    unset(app.prefs, "estimatingMasterList");
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static void customization_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -9257,6 +9742,217 @@ static void macro_commands(void) {
     check_ui_idle();
 }
 
+static void expect_note(const char *note, const char *expected, int line) {
+    char *shown = note_text(plan(), find_id(get(plan(), "annotations"), note));
+    if (!SAME(shown, expected))
+        fprintf(stderr, "Line %d expected '%s' but saw '%s'\n", line, expected, shown);
+    CHECK(SAME(shown, expected));
+    free(shown);
+}
+static int create_smart_macro(HWND h) {
+    wchar_t text[512];
+    CHECK(SetDlgItemTextW(h, 10, L"door_size"));
+    CHECK(SetDlgItemTextW(h, 16, L"system(\"calc\")"));
+    dialog_press(h, IDOK);
+    CHECK(GetDlgItemTextW(h, 17, text, COUNT(text)) && wcsstr(text, L"system"));
+    CHECK(SetDlgItemTextW(h, 16, L""));
+    dialog_press(h, 15);
+    check_control_text(h, 16, L"width");
+    check_control_text(h, 14, L"3' 0\"");
+    CHECK(SetDlgItemTextW(h, 16, L"\"DOOR #{width}\r\nRO #{rough_width}\""));
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(16, EN_CHANGE), (LPARAM)GetDlgItem(h, 16));
+    check_control_text(h, 14, L"DOOR 3' 0\"\r\nRO 3' 2\"");
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int create_schedule_macro(HWND h) {
+    CHECK(SetDlgItemTextW(h, 10, L"d1_width"));
+    dialog_press(h, 15);
+    check_control_text(h, 16, L"schedule(\"door\", \"D1\").width");
+    check_control_text(h, 14, L"3' 0\"");
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int create_door_macro(HWND h) {
+    CHECK(SetDlgItemTextW(h, 10, L"door_wall"));
+    CHECK(SetDlgItemTextW(h, 16, L"join(wall.layers, \"\\n\", \"- \")"));
+    dialog_press(h, 18);
+    wchar_t text[512];
+    CHECK(GetDlgItemTextW(h, 12, text, COUNT(text)) && !wcsncmp(text, L"Door", 4));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int manage_smart_macros(HWND h) {
+    expect_prompt(L"Help for Smart Macros", L"%name%", IDOK);
+    dialog_press(h, IDHELP);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 16)) && !IsWindowEnabled(GetDlgItem(h, 19)));
+    dialog_press(h, 15);
+    dialog_press(h, 15);
+    dialog_press(h, 15);
+    CHECK(ListBox_GetCount(GetDlgItem(h, 11)) == 3);
+    pick_macro(h, L"door_size");
+    check_control_text(h, 14, L"DOOR 3' 0\"\r\nRO 3' 2\"");
+    CHECK(!count(get(settings(plan()), "textMacros")));
+    dialog_press(h, 19);
+    return IDOK;
+}
+static int preview_smart_cycle(HWND h) {
+    CHECK(SetDlgItemTextW(h, 10, L"cycle"));
+    CHECK(SetDlgItemTextW(h, 16, L"%cycle_2%"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int close_smart_cycle(HWND h) {
+    check_control_text(h, 10, L"cycle_2");
+    CHECK(SetDlgItemTextW(h, 16, L"%cycle% + 1"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int manage_smart_cycle(HWND h) {
+    dialog_press(h, 15);
+    pick_macro(h, L"cycle");
+    dialog_press(h, 17);
+    wchar_t text[512];
+    CHECK(GetDlgItemTextW(h, 14, text, COUNT(text)) && wcsstr(text, L"[circular macro]"));
+    pick_macro(h, L"cycle");
+    dialog_press(h, 18);
+    CHECK(ListBox_GetCount(GetDlgItem(h, 11)) == 4);
+    return IDCANCEL;
+}
+static int delete_smart_macro(HWND h) {
+    pick_macro(h, L"d1_width");
+    dialog_press(h, 18);
+    CHECK(ListBox_GetCount(GetDlgItem(h, 11)) == 2);
+    return IDOK;
+}
+/* Report the line that failed rather than the helper. */
+#define SHOWS(note, expected) (expect_note(note, expected, __LINE__))
+static void smart_macro_commands(const wchar_t *dir) {
+    int cmd = command_id("annotate.smartMacros");
+    CHECK(cmd);
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    room_box(0, 0, 240, 180);
+    Json *p = plan(), *wall = at(get(p, "walls"), 0), *types = get(p, "wallTypes");
+    Json *type = copy(at(types, 0)), *layers = node(ARRAY);
+    const char *names[] = {"Brick", "Studs", "Drywall"};
+    for (int i = 0; i < 3; i++) {
+        Json *layer = node(OBJECT);
+        setstr(layer, "name", names[i]);
+        setnum(layer, "thickness", i == 1 ? 3.5 : 1);
+        push(layers, layer);
+    }
+    setstr(type, "id", "smart-wall");
+    setstr(type, "name", "Smart Wall");
+    put(type, "layers", layers);
+    push(types, type);
+    setstr(wall, "typeId", "smart-wall");
+    setnum(wall, "thickness", 5.5);
+    unset(wall, "typeAuto");
+    Json *door = create(p, "openings", NULL);
+    setstr(door, "wallId", id(wall));
+    setstr(door, "kind", "door");
+    setnum(door, "width", 36);
+    setnum(door, "height", 80);
+    setnum(door, "offset", 90);
+    Json *note = create(p, "annotations", level_id()), *other = create(p, "annotations", level_id());
+    setstr(note, "kind", "text");
+    setpt(note, "at", v(10, 120));
+    setstr(note, "text", "Note:");
+    setstr(other, "kind", "text");
+    setpt(other, "at", v(10, 60));
+    setstr(other, "text", "%d1_width%\n%door_wall%");
+    changed(true);
+    char note_id[80], other_id[80], door_id[80];
+    snprintf(note_id, sizeof note_id, "%s", id(note));
+    snprintf(other_id, sizeof other_id, "%s", id(other));
+    snprintf(door_id, sizeof door_id, "%s", id(door));
+    int step = app.doc.current;
+    select_one(note);
+    CHECK(toggle_selection(door) && selection_count() == 2);
+    expect_step((DialogStep){243, L"Smart Macros", NULL, manage_smart_macros});
+    expect_step((DialogStep){244, L"New Smart Macro", NULL, create_smart_macro});
+    expect_choice(L"Insert Value", L"Object property");
+    expect_choice(L"Object Property", L"Width");
+    expect_step((DialogStep){244, L"New Smart Macro", NULL, create_schedule_macro});
+    expect_choice(L"Insert Value", L"Schedule value");
+    expect_choice(L"Schedule", L"Doors");
+    expect_choice(L"Schedule Row", L"D1");
+    expect_choice(L"Schedule Value", L"width");
+    expect_step((DialogStep){244, L"New Smart Macro", NULL, create_door_macro});
+    expect_choice(L"Choose Object", L"Door");
+    command(cmd);
+    CHECK(app.doc.current == step + 1 && count(get(settings(plan()), "textMacros")) == 3);
+    SHOWS(note_id, "Note: DOOR 3' 0\"\nRO 3' 2\"");
+    SHOWS(other_id, "3' 0\"\n- Brick\n- Studs\n- Drywall");
+
+    /* Ordinary edits to the door, its wall type and the schedule. */
+    setnum(find_id(get(plan(), "openings"), door_id), "width", 32);
+    changed(true);
+    SHOWS(note_id, "Note: DOOR 2' 8\"\nRO 2' 10\"");
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs\n- Drywall");
+    layers = get(find_id(get(plan(), "wallTypes"), "smart-wall"), "layers");
+    setnum(at(layers, 0), "thickness", 2);
+    remove_at(layers, 2);
+    changed(true);
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs");
+    Json *specs = put(plan(), "scheduleSpecs", node(OBJECT));
+    setstr(put(specs, "door-schedule", node(OBJECT)), "prefix", "X");
+    changed(true);
+    SHOWS(other_id, "[missing D1]\n- Brick\n- Studs");
+    command(UNDO);
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs");
+    command(UNDO);
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs\n- Drywall");
+    command(UNDO);
+    SHOWS(note_id, "Note: DOOR 3' 0\"\nRO 3' 2\"");
+    SHOWS(other_id, "3' 0\"\n- Brick\n- Studs\n- Drywall");
+    command(UNDO);
+    CHECK(app.doc.current == step && !count(get(settings(plan()), "textMacros")));
+    SHOWS(note_id, "Note:");
+    command(REDO);
+    command(REDO);
+    SHOWS(note_id, "Note: DOOR 2' 8\"\nRO 2' 10\"");
+
+    /* The macros and the links are part of the saved plan. */
+    wchar_t file[1024];
+    swprintf(file, COUNT(file), L"%ls\\Smart.house", dir);
+    expect_file(true, L"house", file);
+    command(SAVE_PLAN);
+    CHECK(!dirty(&app.doc));
+    command(NEW_PLAN);
+    expect_file(false, L"house", file);
+    command(OPEN_PLAN);
+    CHECK(count(get(settings(plan()), "textMacros")) == 3);
+    SHOWS(note_id, "Note: DOOR 2' 8\"\nRO 2' 10\"");
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs\n- Drywall");
+
+    /* A macro that needs itself is stopped, and Cancel changes nothing. */
+    step = app.doc.current;
+    uint64_t stamp = json_stamp(0, plan());
+    expect_step((DialogStep){243, L"Smart Macros", NULL, manage_smart_cycle});
+    expect_step((DialogStep){244, L"New Smart Macro", NULL, preview_smart_cycle});
+    expect_step((DialogStep){244, L"Copy Smart Macro", NULL, close_smart_cycle});
+    command(cmd);
+    CHECK(app.doc.current == step && stamp == json_stamp(0, plan()));
+
+    /* A deleted door leaves a marker, never its old size. */
+    select_one(find_id(get(plan(), "openings"), door_id));
+    command(command_id("edit.delete"));
+    CHECK(!count(get(plan(), "openings")));
+    SHOWS(other_id, "[missing D1]\n[missing object]");
+    command(UNDO);
+    SHOWS(other_id, "2' 8\"\n- Brick\n- Studs\n- Drywall");
+    expect_step((DialogStep){243, L"Smart Macros", NULL, delete_smart_macro});
+    command(cmd);
+    SHOWS(other_id, "%d1_width%\n- Brick\n- Studs\n- Drywall");
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    CHECK(DeleteFileW(file));
+    check_ui_idle();
+}
+#undef SHOWS
+
 static HWND pending_macro_parent;
 static int nested_macro_edit(HWND h) {
     CHECK(!GetWindowLongPtrW(h, DWLP_USER));
@@ -9705,6 +10401,224 @@ static void verify_table_page(HENHMETAFILE page0, int i) {
     CHECK(printed_text(page0, i < 2 ? L"B2" : L"D4"));
 }
 static const PrintArea letter_area = {1020, 1320, 120, 120, 1020, 1320, 0, 0};
+static void insulation_status(HWND h, const wchar_t *want) {
+    wchar_t msg[300];
+    GetDlgItemTextW(h, 30, msg, COUNT(msg));
+    if (!wcsstr(msg, want)) {
+        fwprintf(stderr, L"FAILED insulation status '%ls', wanted '%ls'\n", msg, want);
+        exit(1);
+    }
+}
+static void insulation_result(HWND h, int id0, const wchar_t *want) {
+    wchar_t msg[300];
+    GetDlgItemTextW(h, id0, msg, COUNT(msg));
+    if (!wcsstr(msg, want)) {
+        fwprintf(stderr, L"FAILED insulation field %d '%ls', wanted '%ls'\n", id0, msg, want);
+        exit(1);
+    }
+}
+static int insulation_wall_choice(HWND h) {
+    // The selected wall comes first, whatever order the plan uses.
+    dialog_pick(h, 11, 0);
+    wchar_t row[300];
+    CHECK(SendDlgItemMessageW(h, 11, LB_GETTEXT, 0, (LPARAM)row) > 0 && wcsstr(row, L"Siding-6"));
+    return 1;
+}
+static int insulation_siding(HWND h) {
+    insulation_result(h, 10, L"Lap Siding");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 15)) && !IsWindowEnabled(GetDlgItem(h, 18)));
+    combo_select(h, 14, 1);
+    CHECK(SetDlgItemTextW(h, 15, L"many"));
+    dialog_press(h, IDOK);
+    insulation_result(h, 20, L"Enter an insulating value.");
+    CHECK(SetDlgItemTextW(h, 15, L"0.62"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int insulation_batt(HWND h) {
+    insulation_result(h, 10, L"2x6 Studs");
+    insulation_result(h, 13, L"5 1/2\"");
+    CHECK(IsWindowEnabled(GetDlgItem(h, 18)) && IsDlgButtonChecked(h, 16));
+    combo_select(h, 14, 1);
+    CHECK(SetDlgItemTextW(h, 15, L"R-22"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static bool insulation_copy(const char *s) {
+    CHECK(strstr(s, "WALL INSULATION: Test wall") && strstr(s, "Effective\t2.99\t17.0"));
+    CHECK(strstr(s, "not a code compliance finding") && strstr(s, "R-3 below your target."));
+    return true;
+}
+static void insulation_page(HENHMETAFILE sheet, int page_number) {
+    CHECK(!page_number && printed_text(sheet, L"Lap Siding") && printed_text(sheet, L"17.0"));
+}
+static int insulation_session(HWND h) {
+    HWND grid = GetDlgItem(h, 10);
+    CHECK(SendDlgItemMessageW(h, 12, CB_GETCOUNT, 0, 0) > 18);
+    combo_select(h, 12, 1);
+    insulation_result(h, 11, L"2x4 wall, R-12, 16 in");
+    insulation_result(h, 24, L"Isothermal planes");
+    // Every control recalculates, and a wrong framing type is explained.
+    combo_select(h, 13, 1);
+    insulation_result(h, 15, L"19");
+    dialog_press(h, 22);
+    dialog_press(h, 21);
+    int n = ListView_GetItemCount(grid);
+    dialog_press(h, 20);
+    CHECK(ListView_GetItemCount(grid) == n - 1);
+    dialog_press(h, 23);
+    CHECK(ListView_GetItemCount(grid) == 6 && !IsWindowEnabled(GetDlgItem(h, 33)));
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 34)) && !IsWindowEnabled(GetDlgItem(h, 37)));
+    insulation_status(h, L"Needs a value: Lap Siding; 2x6 Studs");
+    CHECK(ListView_GetNextItem(grid, -1, LVNI_SELECTED) == 1);
+    dialog_press(h, 19);
+    insulation_status(h, L"Needs a value: 2x6 Studs");
+    ListView_SetItemState(grid, 1, 0, LVIS_SELECTED);
+    ListView_SetItemState(grid, 3, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    dialog_press(h, 19);
+    insulation_result(h, 25, L"2.99");
+    insulation_result(h, 26, L"17.0");
+    CHECK(SetDlgItemTextW(h, 28, L"20"));
+    insulation_result(h, 29, L"R-3 below your target.");
+    combo_select(h, 17, 1);
+    insulation_result(h, 28, L"3.522");
+    insulation_result(h, 29, L"RSI 0.53 below your target.");
+    insulation_result(h, 27, L"0.334");
+    combo_select(h, 17, 0);
+    insulation_result(h, 27, L"0.059");
+    // A half-typed percentage hides the old result.
+    SendDlgItemMessageW(h, 16, BM_SETCHECK, BST_CHECKED, 0);
+    dialog_press(h, 16);
+    CHECK(SetDlgItemTextW(h, 15, L"230"));
+    insulation_status(h, L"from 0 to 100");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 33)) && !GetWindowTextLengthW(GetDlgItem(h, 25)));
+    CHECK(SetDlgItemTextW(h, 15, L"100"));
+    CHECK(IsWindowEnabled(GetDlgItem(h, 33)));
+    SendDlgItemMessageW(h, 16, BM_SETCHECK, BST_UNCHECKED, 0);
+    dialog_press(h, 16);
+    insulation_result(h, 15, L"23");
+    insulation_result(h, 25, L"2.99");
+    CHECK(SetDlgItemTextW(h, 11, L"Test wall"));
+    int start = app.doc.current;
+    verify_copy = insulation_copy;
+    dialog_press(h, 34);
+    insulation_status(h, L"Copied.");
+    print_test = (PrintTest){L"Drawings", letter_area, 0, insulation_page};
+    dialog_press(h, 35);
+    CHECK(print_test.pages == 1);
+    dialog_press(h, 36);
+    insulation_status(h, L"PDF saved.");
+    CHECK(app.doc.current == start);
+    dialog_press(h, 31);
+    insulation_status(h, L"Saved in this plan.");
+    CHECK(app.doc.current == start + 1);
+    dialog_press(h, 33);
+    insulation_status(h, L"Attached.");
+    CHECK(app.doc.current == start + 2);
+    dialog_press(h, 37);
+    insulation_status(h, L"Note added");
+    CHECK(app.doc.current == start + 3);
+    SendMessageW(h, WM_COMMAND, IDCANCEL, 0);
+    return IDCANCEL;
+}
+static int insulation_delete_choice(HWND h) {
+    dialog_pick(h, 11, 0);
+    dialog_press(h, 13);
+    return 1;
+}
+static int insulation_saved_session(HWND h) {
+    dialog_press(h, 32);
+    insulation_result(h, 11, L"Test wall");
+    insulation_result(h, 28, L"20");
+    insulation_result(h, 26, L"17.0");
+    dialog_press(h, 32);
+    insulation_status(h, L"Deleted from this plan.");
+    dialog_press(h, 33);
+    insulation_status(h, L"Result removed");
+    // Edits outside this window stop every later change to the plan.
+    setstr(settings(plan()), "note", "changed elsewhere");
+    changed(true);
+    int step = app.doc.current;
+    dialog_press(h, 31);
+    insulation_status(h, L"The plan changed");
+    CHECK(app.doc.current == step);
+    CHECK(SetDlgItemTextW(h, 11, L"Renamed"));
+    SendMessageW(h, WM_COMMAND, IDCANCEL, 0);
+    return IDCANCEL;
+}
+static int insulation_wall_line(HWND h) {
+    inspector_page(h, L"Wall type");
+    HWND box = NULL;
+    bool found = false;
+    while ((box = FindWindowExW(h, box, NULL, NULL)) != NULL) {
+        wchar_t s[300];
+        GetWindowTextW(box, s, COUNT(s));
+        found |= wcsstr(s, L"Effective R-17.0 (RSI 2.99)") != NULL;
+    }
+    CHECK(found);
+    return IDCANCEL;
+}
+static void insulation_commands(const wchar_t *dir) {
+    command(NEW_PLAN);
+    Json *w = wall_add(plan(), level_id(), v(0, 0), v(200, 0), 7.1875, "wall");
+    CHECK(w);
+    setstr(w, "typeId", "siding-6");
+    unset(w, "typeAuto");
+    changed(true);
+    select_one(w);
+    int start = app.doc.current, tool = command_id("tools.wallInsulation");
+    wchar_t pdf[1024], house[1024];
+    swprintf(pdf, COUNT(pdf), L"%ls\\Insulation.pdf", dir);
+    swprintf(house, COUNT(house), L"%ls\\Insulation.house", dir);
+    expect_step((DialogStep){251, L"Wall Insulation Calculator", NULL, insulation_session});
+    expect_prompt(L"Wall Insulation Calculator", L"Replace the layers", IDYES);
+    expect_step((DialogStep){206, L"Use Wall Layers", NULL, insulation_wall_choice});
+    expect_step((DialogStep){252, L"Wall Insulation Layer", NULL, insulation_siding});
+    expect_step((DialogStep){252, L"Wall Insulation Layer", NULL, insulation_batt});
+    expect_file(true, L"pdf", pdf);
+    expect_choice(L"Attach Result to Wall Type", L"Siding-6");
+    command(tool);
+    check_ui_idle();
+    CHECK(DeleteFileW(pdf) && app.doc.current == start + 3);
+    Json *saved = get(settings(plan()), "insulationAssemblies");
+    Json *kind = find_id(get(plan(), "wallTypes"), "siding-6"), *result = get(kind, "insulation");
+    CHECK(count(saved) == 1 && is(at(saved, 0), "name", "Test wall"));
+    CHECK(fabs(num(result, "effective") - 2.99429) < 1e-4 && count(get(result, "layers")) == 6);
+    Json *notes = get(plan(), "annotations");
+    CHECK(count(notes) == 1 && is(at(notes, 0), "kind", "text"));
+    CHECK(strstr(text(at(notes, 0), "text"), "Effective R-17.0 (RSI 2.99)"));
+    command(UNDO);
+    CHECK(!count(get(plan(), "annotations")));
+    command(UNDO);
+    CHECK(!get(find_id(get(plan(), "wallTypes"), "siding-6"), "insulation"));
+    command(UNDO);
+    CHECK(!get(settings(plan()), "insulationAssemblies") && app.doc.current == start);
+    for (int i = 0; i < 3; i++)
+        command(REDO);
+    wcscpy(app.path, house);
+    command(SAVE_PLAN);
+    Json *file = read_plan(house);
+    CHECK(count(get(settings(file), "insulationAssemblies")) == 1);
+    CHECK(num(get(find_id(get(file, "wallTypes"), "siding-6"), "insulation"), "effective") > 2.9);
+    drop(file);
+    CHECK(DeleteFileW(house));
+    select_one(at(get(plan(), "walls"), 0));
+    expect_inspector(L"Wall", insulation_wall_line);
+    command(SPEC);
+    expect_step((DialogStep){251, L"Wall Insulation Calculator", NULL, insulation_saved_session});
+    expect_choice(L"Saved Assemblies", L"Test wall");
+    expect_step((DialogStep){206, L"Saved Assemblies", NULL, insulation_delete_choice});
+    expect_prompt(L"Wall Insulation Calculator", L"Delete this saved assembly", IDYES);
+    expect_step((DialogStep){206, L"Attach Result to Wall Type", NULL, insulation_delete_choice});
+    expect_prompt(L"Wall Insulation Calculator", L"Close without saving", IDYES);
+    command(tool);
+    check_ui_idle();
+    CHECK(!get(settings(plan()), "insulationAssemblies"));
+    CHECK(!get(find_id(get(plan(), "wallTypes"), "siding-6"), "insulation"));
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static const wchar_t *expected_view_title;
 static void verify_view_title(HENHMETAFILE sheet, int page_number) {
     CHECK(!page_number && printed_text(sheet, expected_view_title));
@@ -9715,6 +10629,243 @@ static void print_view_title(Json *layout, const wchar_t *expected) {
     print_test = (PrintTest){L"Drawings", letter_area, 0, verify_view_title};
     CHECK(print_pages(app.main, layout, &first, 1, false, (SheetStyle){0}) && print_test.pages == 1);
     expected_view_title = NULL;
+}
+static bool redline_pdf(const wchar_t *path, const char *words) {
+    char pdf[2048];
+    snprintf(pdf, sizeof pdf, "%%PDF-1.4\n"
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 792 612]>>endobj\n"
+        "3 0 obj<</Type/Page/Parent 2 0 R/Annots[4 0 R 5 0 R]>>endobj\n"
+        "4 0 obj<</Subtype/Line/NM(one)/T(Reviewer)/C[1 0 0]/L[72 72 300 72]/Rect[72 60 300 80]>>endobj\n"
+        "5 0 obj<</Subtype/FreeText/NM(two)/T(Reviewer)/DA(1 0 0 rg /Helv 14 Tf)/Contents(%s)"
+        "/Rect[300 300 460 340]>>endobj\n"
+        "trailer<</Root 1 0 R>>\n%%%%EOF\n", words);
+    return save_bytes(path, pdf);
+}
+static void redline_row(HWND h, int row) {
+    HWND list = GetDlgItem(h, 14);
+    ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == row);
+}
+static Json *redline_file(void) {
+    return at(get(get(plan(), "redlines"), "files"), 0);
+}
+static int import_redlines(HWND h) {
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)) && !IsWindowEnabled(GetDlgItem(h, 25)));
+    dialog_press(h, 20);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 2);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDCANCEL;
+}
+static int cancel_redline_import(HWND h) {
+    dialog_press(h, 20);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 0);
+    return IDCANCEL;
+}
+static int redline_details(HWND h) {
+    inspector_choose(h, 0, L"In progress");
+    inspector_change(h, 1, L"Drafting");
+    inspector_change(h, 2, L"Check the header");
+    return IDOK;
+}
+static int track_redlines(HWND h) {
+    wchar_t words[400];
+    redline_row(h, 0);
+    dialog_press(h, 30);
+    redline_row(h, 1);
+    dialog_press(h, 21);
+    GetDlgItemTextW(h, 17, words, COUNT(words));
+    CHECK(wcsstr(words, L"1 finished of 2 (50%)") && wcsstr(words, L"in progress 1"));
+    GetDlgItemTextW(h, 16, words, COUNT(words));
+    CHECK(wcsstr(words, L"Check the header") && wcsstr(words, L"Linked to sheet"));
+    CHECK(ComboBox_SetCurSel(GetDlgItem(h, 12), 4) == 4);
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(12, CBN_SELCHANGE), (LPARAM)GetDlgItem(h, 12));
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 1);
+    CHECK(ComboBox_SetCurSel(GetDlgItem(h, 12), 0) == 0);
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(12, CBN_SELCHANGE), (LPARAM)GetDlgItem(h, 12));
+    CHECK(SetDlgItemTextW(h, 13, L"move"));
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 1);
+    CHECK(SetDlgItemTextW(h, 13, L""));
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 2);
+    return IDCANCEL;
+}
+static int update_redlines(HWND h) {
+    dialog_press(h, 20);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 14)) == 2);
+    dialog_press(h, 25);
+    dialog_press(h, 26);
+    return IDCANCEL;
+}
+static int hide_redlines(HWND h) {
+    CHECK(IsDlgButtonChecked(h, 27) && !IsDlgButtonChecked(h, 28));
+    CheckDlgButton(h, 27, BST_UNCHECKED);
+    dialog_press(h, 27);
+    CheckDlgButton(h, 28, BST_CHECKED);
+    dialog_press(h, 28);
+    return IDCANCEL;
+}
+static int go_to_redline(HWND h) {
+    redline_row(h, 1);
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+// Paint an owner-drawn picture and count the colors that are not gray.
+static int redline_picture(HWND h, int id0) {
+    HWND view = GetDlgItem(h, id0);
+    DRAWITEMSTRUCT item = {.CtlType = ODT_STATIC, .CtlID = (UINT)id0, .hwndItem = view};
+    GetClientRect(view, &item.rcItem);
+    HDC screen = GetDC(NULL);
+    item.hDC = CreateCompatibleDC(screen);
+    HBITMAP picture = CreateCompatibleBitmap(screen, item.rcItem.right, item.rcItem.bottom);
+    HGDIOBJ old = SelectObject(item.hDC, picture);
+    SendMessageW(h, WM_DRAWITEM, (WPARAM)id0, (LPARAM)&item);
+    int red = 0;
+    for (int y = 0; y < item.rcItem.bottom; y++)
+        for (int x = 0; x < item.rcItem.right; x++) {
+            COLORREF c = GetPixel(item.hDC, x, y);
+            red += GetRValue(c) > 200 && GetGValue(c) < 90 && GetBValue(c) < 90;
+        }
+    SelectObject(item.hDC, old);
+    DeleteObject(picture);
+    DeleteDC(item.hDC);
+    ReleaseDC(NULL, screen);
+    return red;
+}
+static int cancel_floor_link(HWND h) {
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(redline_picture(h, 10) > 10 && !redline_picture(h, 11));
+    dialog_press(h, 15);
+    dialog_press(h, 16);
+    dialog_press(h, 14);
+    return IDCANCEL;
+}
+static int try_floor_link(HWND h) {
+    CHECK(redline_picture(h, 15) > 10);
+    dialog_press(h, 23);
+    return IDCANCEL;
+}
+static bool redlines_printed;
+static void verify_redline_print(HENHMETAFILE sheet, int page) {
+    CHECK(!page && printed_text(sheet, L"Move the wall back") == redlines_printed);
+}
+static void print_redline_sheet(bool expected) {
+    int first = 0;
+    redlines_printed = expected;
+    print_test = (PrintTest){L"Drawings", letter_area, 0, verify_redline_print};
+    CHECK(print_pages(app.main, get(plan(), "layout"), &first, 1, false, (SheetStyle){0}));
+}
+static void redline_commands(const wchar_t *dir) {
+    const int redlines = command_id("cad.redlines");
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *walls = plan();
+    for (int i = 0; i < 2; i++) {
+        Json *wall = create(walls, "walls", level_id());
+        setpt(wall, "a", v(0, i * 120));
+        setpt(wall, "b", v(240, i * 120));
+        setnum(wall, "thickness", 6);
+    }
+    Json *layout = layout_draft(plan()), *sheet = insert_sheet(layout, 0, NULL, false);
+    setstr(sheet, "paper", "letter");
+    put(plan(), "layout", layout);
+    changed(true);
+    char sheet_id[128];
+    snprintf(sheet_id, sizeof sheet_id, "%s", text(sheet, "id"));
+    wchar_t path[1024], list[1024], saved[1024];
+    swprintf(path, COUNT(path), L"%ls\\Review.pdf", dir);
+    swprintf(list, COUNT(list), L"%ls\\Corrections.csv", dir);
+    swprintf(saved, COUNT(saved), L"%ls\\Redlines.house", dir);
+
+    CHECK(save_bytes(path, "Not a PDF"));
+    expect_step((DialogStep){247, L"Redline Manager", NULL, cancel_redline_import});
+    expect_file(false, L"pdf", path);
+    expect_prompt(L"HomeCraft", L"Review.pdf", IDOK);
+    command(redlines);
+    CHECK(!get(plan(), "redlines"));
+
+    CHECK(redline_pdf(path, "Move this wall"));
+    expect_step((DialogStep){247, L"Redline Manager", NULL, import_redlines});
+    expect_file(false, L"pdf", path);
+    expect_prompt(L"Redline Manager", L"1 page seems to match", IDYES);
+    command(redlines);
+    Json *file = redline_file();
+    CHECK(is(file, "name", "Review.pdf") && count(get(file, "marks")) == 2);
+    CHECK(is(get(at(get(file, "pages"), 0), "link"), "sheet", sheet_id));
+    command(UNDO);
+    CHECK(!get(plan(), "redlines"));
+    command(REDO);
+    CHECK(count(get(redline_file(), "marks")) == 2);
+
+    expect_step((DialogStep){247, NULL, NULL, track_redlines});
+    expect_inspector(L"Update Markup", redline_details);
+    command(redlines);
+    Json *mark = at(get(redline_file(), "marks"), 1);
+    CHECK(is(mark, "status", "progress") && is(mark, "assignee", "Drafting"));
+    mark = at(get(redline_file(), "marks"), 0);
+    CHECK(is(mark, "status", "done") && strlen(text(mark, "done")) == 10);
+    command(UNDO);
+    CHECK(!get(at(get(redline_file(), "marks"), 1), "status"));
+    CHECK(is(at(get(redline_file(), "marks"), 0), "status", "done"));
+    command(REDO);
+
+    // A newer file with other wording keeps the tracking.
+    CHECK(redline_pdf(path, "Move the wall back"));
+    expect_step((DialogStep){247, NULL, NULL, update_redlines});
+    expect_file(false, L"pdf", path);
+    expect_file(true, L"csv", list);
+    print_test = (PrintTest){L"Correction List", letter_area};
+    command(redlines);
+    CHECK(count(get(get(plan(), "redlines"), "files")) == 1);
+    mark = at(get(redline_file(), "marks"), 1);
+    CHECK(is(mark, "text", "Move the wall back") && is(mark, "status", "progress"));
+    CHECK(print_test.pages >= 1);
+    CHECK(DeleteFileW(list));
+
+    print_redline_sheet(false);
+    expect_step((DialogStep){247, NULL, NULL, hide_redlines});
+    command(redlines);
+    CHECK(flag(get(plan(), "redlines"), "hide") && flag(get(plan(), "redlines"), "print"));
+    print_redline_sheet(true);
+
+    expect_file(true, L"house", saved);
+    command(SAVE_AS);
+    CHECK(!dirty(&app.doc));
+    command(NEW_PLAN);
+    CHECK(!get(plan(), "redlines"));
+    expect_file(false, L"house", saved);
+    command(OPEN_PLAN);
+    mark = at(get(redline_file(), "marks"), 1);
+    CHECK(is(mark, "assignee", "Drafting") && flag(get(plan(), "redlines"), "print"));
+
+    expect_step((DialogStep){247, NULL, NULL, go_to_redline});
+    command(redlines);
+    HWND sheets = workspace_find(SHEETS);
+    CHECK(sheets && workspace_active() == sheets);
+    command(VIEW_CLOSE);
+
+    // Cancel the two-point window, then follow a floor link.
+    wchar_t floor_name[128] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, text(at(get(plan(), "levels"), app.level), "name"), -1, floor_name, 100);
+    expect_step((DialogStep){247, NULL, NULL, try_floor_link});
+    expect_choice(L"Link PDF Page", floor_name);
+    expect_step((DialogStep){248, L"Place PDF Page", NULL, cancel_floor_link});
+    int step = app.doc.current;
+    command(redlines);
+    CHECK(app.doc.current == step);
+    Json *link = put(at(get(redline_file(), "pages"), 0), "link", node(OBJECT));
+    setstr(link, "floor", level_id());
+    setnum(link, "scale", 0.5);
+    setnum(link, "x", 1000);
+    setnum(link, "y", 2000);
+    changed(true);
+    expect_step((DialogStep){247, NULL, NULL, go_to_redline});
+    command(redlines);
+    CHECK(app.view == PLAN_VIEW && fabs(app.center.x - 1190) < 1 && fabs(app.center.y - 2146) < 1);
+    CHECK(DeleteFileW(path) && DeleteFileW(saved));
+    if (dirty(&app.doc))
+        expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
 }
 static void automatic_title_commands(void) {
     command(NEW_PLAN);
@@ -16511,6 +17662,156 @@ static LRESULT CALLBACK change_active_paint(HWND h, UINT msg, WPARAM wp, LPARAM 
     browser_refresh(P_MATERIALS, false);
     return result;
 }
+static int cancel_generator(HWND h) {
+    inspector_page(h, L"General");
+    inspector_choose(h, 0, L"Buff brick");
+    inspector_change(h, 1, L"Never kept");
+    return IDCANCEL;
+}
+static int make_garden_brick(HWND h) {
+    inspector_page(h, L"General");
+    inspector_choose(h, 0, L"Flemish bond brick");
+    check_control_text(h, 301, L"Flemish bond brick");
+    inspector_change(h, 1, L"Garden brick");
+    inspector_change(h, 7, L"42");
+    inspector_page(h, L"Size");
+    inspector_change(h, 0, L"8 in");
+    inspector_change(h, 1, L"2 1/2 in");
+    inspector_change(h, 3, L"1/2 in");
+    inspector_page(h, L"Output");
+    inspector_choose(h, 0, L"256 pixels");
+    inspector_choose(h, 1, L"Selected walls, both sides");
+    inspector_check(h, 2, true);
+    return IDOK;
+}
+static int make_garden_ledge(HWND h) {
+    inspector_page(h, L"General");
+    check_control_text(h, 301, L"Garden brick");
+    inspector_choose(h, 2, L"Ledge stone");
+    inspector_page(h, L"Output");
+    inspector_choose(h, 1, L"Keep it in the plan only");
+    return IDOK;
+}
+static int make_plank_floor(HWND h) {
+    inspector_page(h, L"General");
+    inspector_choose(h, 0, L"Oak herringbone");
+    inspector_page(h, L"Output");
+    inspector_choose(h, 0, L"256 pixels");
+    inspector_choose(h, 1, L"Paint with this material");
+    return IDOK;
+}
+static void check_wall_sides(Json *wall, const char *key) {
+    const char *sides[] = {"left", "right"};
+    for (int i = 0; i < 2; i++) {
+        char slot[256];
+        snprintf(slot, sizeof slot, "%s:%s", id(wall), sides[i]);
+        CHECK(is(get(plan(), "materials"), slot, key));
+    }
+}
+/* Undo and reopening may reorder the plan's own fields. */
+static uint64_t finish_stamp(void) {
+    const char *parts[] = {"walls", "customMaterials", "textures", "materials"};
+    uint64_t stamp = (uint64_t)plan()->n;
+    for (int i = 0; i < COUNT(parts); i++)
+        stamp = json_stamp(stamp, get(plan(), parts[i]));
+    return stamp;
+}
+static void material_generator_commands(const wchar_t *dir) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *prior = copy(get(app.prefs, "materials")), *library = copy(app.catalog);
+    wall_add(plan(), level_id(), v(0, 0), v(144, 0), 6, "wall");
+    changed(true);
+    int catalog = count(get(app.catalog, "customMaterials"));
+    int step = app.doc.current;
+    uint64_t before = finish_stamp();
+    select_one(at(get(plan(), "walls"), 0));
+    /* Closing either dialog leaves the plan alone. */
+    expect_step((DialogStep){206, L"Material Generator", NULL, NULL});
+    command(command_id("materials.generator"));
+    expect_choice(L"Material Generator", L"Masonry and Stone");
+    expect_inspector(L"Material Generator: Masonry and Stone", cancel_generator);
+    command(command_id("materials.generator"));
+    check_ui_idle();
+    CHECK(finish_stamp() == before && !step_count);
+    expect_choice(L"Material Generator", L"Masonry and Stone");
+    expect_inspector(L"Material Generator: Masonry and Stone", make_garden_brick);
+    command(command_id("materials.generator"));
+    Json *made = at(get(plan(), "customMaterials"), 0), *set = get(made, "generator");
+    CHECK(count(get(plan(), "customMaterials")) == 1 && count(get(plan(), "textures")) == 1);
+    CHECK(is(made, "name", "Garden brick") && is(set, "layout", "flemish") && num(set, "seed") == 42);
+    CHECK(num(set, "length") == 8 && num(set, "width") == 2.5 && num(set, "joint") == 0.5);
+    char key[128];
+    snprintf(key, sizeof key, "%s", id(made));
+    check_wall_sides(at(get(plan(), "walls"), 0), key);
+    CHECK(count(get(app.catalog, "customMaterials")) == catalog + 1 && app.doc.current == step + 1);
+    Json *picture = at(get(plan(), "textures"), 0);
+    CHECK(!strncmp(text(picture, "dataUrl"), "data:image/", 11) &&
+          !strncmp(text(picture, "reliefUrl"), "data:image/", 11));
+    size_t bytes = strlen(text(picture, "dataUrl")) + strlen(text(picture, "reliefUrl"));
+    CHECK(bytes > 4096 && bytes < 1 << 20);
+    uint64_t after = finish_stamp();
+    /* The material, its picture and both wall sides are one step. */
+    command(UNDO);
+    CHECK(finish_stamp() == before);
+    command(REDO);
+    CHECK(finish_stamp() == after);
+    wchar_t file[MAX_PATH];
+    swprintf(file, COUNT(file), L"%ls\\Generated finish.house", dir);
+    expect_file(true, L"house", file);
+    command(SAVE_AS);
+    CHECK(!dirty(&app.doc));
+    command(NEW_PLAN);
+    CHECK(!count(get(plan(), "customMaterials")));
+    expect_file(false, L"house", file);
+    command(OPEN_PLAN);
+    CHECK(!dirty(&app.doc) && finish_stamp() == after);
+    /* Reopened settings can be edited, and the new picture takes the place
+       of the old one. */
+    expect_choice(L"Material Generator", L"Edit: Garden brick");
+    expect_inspector(L"Material Generator: Masonry and Stone", make_garden_ledge);
+    command(command_id("materials.generator"));
+    made = at(get(plan(), "customMaterials"), 0);
+    CHECK(count(get(plan(), "customMaterials")) == 1 && count(get(plan(), "textures")) == 1);
+    CHECK(!strcmp(id(made), key) && is(get(made, "generator"), "layout", "ledge"));
+    check_wall_sides(at(get(plan(), "walls"), 0), key);
+    CHECK(finish_stamp() != after);
+    command(UNDO);
+    CHECK(finish_stamp() == after);
+    /* A copied wall brings the picture, relief and settings along. */
+    clear_clipboard();
+    select_one(at(get(plan(), "walls"), 0));
+    command(COPY_ITEM);
+    command(NEW_PLAN);
+    CHECK(paste_selection(v(0, 0)));
+    changed(true);
+    CHECK(count(get(plan(), "walls")) == 1 && count(get(plan(), "textures")) == 1);
+    made = at(get(plan(), "customMaterials"), 0);
+    CHECK(count(get(plan(), "customMaterials")) == 1 && is(get(made, "generator"), "layout", "flemish"));
+    CHECK(*text(at(get(plan(), "textures"), 0), "reliefUrl"));
+    check_wall_sides(at(get(plan(), "walls"), 0), id(made));
+    /* With nothing selected, the new material can go to the painter. */
+    select_one(NULL);
+    expect_choice(L"Material Generator", L"Wood");
+    expect_inspector(L"Material Generator: Wood", make_plank_floor);
+    command(command_id("materials.generator"));
+    CHECK(paint_current() && is(get(paint_current(), "generator"), "layout", "herringbone"));
+    CHECK(count(get(plan(), "customMaterials")) == 2 && count(get(plan(), "textures")) == 2);
+    command(SELECT_TOOL);
+    clear_clipboard();
+    if (prior)
+        put(app.prefs, "materials", prior);
+    else
+        unset(app.prefs, "materials");
+    preferences_save();
+    drop(app.catalog);
+    app.catalog = library;
+    refresh();
+    CHECK(DeleteFileW(app.catalog_path) && DeleteFileW(file));
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static void painter_scope_commands(const wchar_t *dir) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -18362,6 +19663,226 @@ static void dispatch_control_work(void) {
     }
 }
 
+/* The assistant only sees what is shared, and only the review applies it. */
+static wchar_t assistant_dir[1024];
+static char *assistant_file(const wchar_t *name) {
+    wchar_t path[1200];
+    swprintf(path, COUNT(path), L"%ls\\%ls", assistant_dir, name);
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return NULL;
+    DWORD size = GetFileSize(file, NULL), got = 0;
+    CHECK(size < 16 * 1024 * 1024);
+    char *s = calloc(size + 1, 1);
+    CHECK(s && ReadFile(file, s, size, &got, NULL) && got == size);
+    CloseHandle(file);
+    return s;
+}
+/* Run the server mode of the built program with files for its input and
+   output. It ends when the input does. */
+static char *assistant_session(const char *input) {
+    wchar_t in[1200], out[1200], exe[1024], line[1100];
+    swprintf(in, COUNT(in), L"%ls\\in.txt", assistant_dir);
+    swprintf(out, COUNT(out), L"%ls\\out.txt", assistant_dir);
+    CHECK(save_bytes(in, input));
+    CHECK(GetModuleFileNameW(NULL, exe, COUNT(exe)));
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    CHECK(slash && slash - exe < 900);
+    wcscpy(slash + 1, L"homecraft.exe");
+    swprintf(line, COUNT(line), L"\"%ls\" --mcp", exe);
+    SECURITY_ATTRIBUTES shared = {sizeof shared, NULL, TRUE};
+    STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES};
+    start.hStdInput = CreateFileW(in, GENERIC_READ, FILE_SHARE_READ, &shared, OPEN_EXISTING, 0, NULL);
+    start.hStdOutput = CreateFileW(out, GENERIC_WRITE, FILE_SHARE_READ, &shared, CREATE_ALWAYS, 0, NULL);
+    start.hStdError = start.hStdOutput;
+    CHECK(start.hStdInput != INVALID_HANDLE_VALUE && start.hStdOutput != INVALID_HANDLE_VALUE);
+    PROCESS_INFORMATION child = {0};
+    CHECK(CreateProcessW(exe, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &start, &child));
+    CloseHandle(start.hStdInput);
+    CloseHandle(start.hStdOutput);
+    DWORD code = 1;
+    if (WaitForSingleObject(child.hProcess, 60000) != WAIT_OBJECT_0)
+        TerminateProcess(child.hProcess, 1);
+    CHECK(GetExitCodeProcess(child.hProcess, &code) && !code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    char *reply = assistant_file(L"out.txt");
+    CHECK(reply && DeleteFileW(in) && DeleteFileW(out));
+    return reply;
+}
+static void assistant_propose(const char *changes) {
+    char *file = assistant_file(L"Assistant\\shared.json");
+    CHECK(file);
+    Json *shared = parse(file, strlen(file));
+    CHECK(shared && strlen(text(shared, "fingerprint")) == 16);
+    static char input[8192];
+    snprintf(input, sizeof input,
+             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n"
+             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"propose_changes\","
+             "\"arguments\":{\"fingerprint\":\"%s\",\"title\":\"Test\",\"changes\":%s}}}\n",
+             text(shared, "fingerprint"), changes);
+    char *reply = assistant_session(input);
+    if (!strstr(reply, "\"isError\":false"))
+        fprintf(stderr, "%s\n", reply);
+    CHECK(strstr(reply, "\"protocolVersion\":\"2025-06-18\"") && strstr(reply, "\"isError\":false"));
+    free(reply);
+    free(file);
+    drop(shared);
+}
+static bool assistant_row(HWND h, int row, const wchar_t *start) {
+    wchar_t s[600];
+    CHECK(ListBox_GetTextLen(GetDlgItem(h, 12), row) < COUNT(s));
+    ListBox_GetText(GetDlgItem(h, 12), row, s);
+    if (wcsncmp(s, start, wcslen(start)))
+        fwprintf(stderr, L"Row %d: %ls\n", row, s);
+    return !wcsncmp(s, start, wcslen(start));
+}
+static int review_new_room(HWND h) {
+    CHECK(ListBox_GetCount(GetDlgItem(h, 12)) == 7);
+    for (int i = 0; i < 7; i++)
+        CHECK(assistant_row(h, i, L"Apply"));
+    paint_control(h, 10);
+    paint_control(h, 11);
+    /* The door and its finish depend on the first wall. */
+    CHECK(IsDlgButtonChecked(h, 13) == BST_CHECKED);
+    dialog_press(h, 13);
+    CHECK(IsDlgButtonChecked(h, 13) == BST_UNCHECKED);
+    CHECK(assistant_row(h, 0, L"Skip") && assistant_row(h, 4, L"Cannot apply") && assistant_row(h, 5, L"Cannot apply"));
+    dialog_pick(h, 12, 4);
+    wchar_t s[2000];
+    CHECK(GetDlgItemTextW(h, 14, s, COUNT(s)) && wcsstr(s, L"Needs change 1"));
+    dialog_press(h, 16);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    dialog_press(h, 15);
+    CHECK(assistant_row(h, 0, L"Apply") && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    dialog_pick(h, 12, 6);
+    dialog_press(h, 13);
+    CHECK(assistant_row(h, 6, L"Skip"));
+    return IDOK;
+}
+static int review_conflict(HWND h) {
+    CHECK(ListBox_GetCount(GetDlgItem(h, 12)) == 2);
+    CHECK(assistant_row(h, 0, L"Conflict") && assistant_row(h, 1, L"Apply"));
+    CHECK(IsDlgButtonChecked(h, 13) == BST_UNCHECKED);
+    dialog_press(h, 15);
+    CHECK(assistant_row(h, 0, L"Conflict"));
+    return IDOK;
+}
+static int decline_changes(HWND h) {
+    dialog_press(h, 18);
+    return IDOK;
+}
+static int change_during_review(HWND h) {
+    app.doc.revision++;
+    (void)h;
+    return IDOK;
+}
+static void assistant_commands(const wchar_t *dir) {
+    const int cmd = command_id("tools.assistantReview");
+    CHECK(cmd > 0);
+    wchar_t old[1024], path[1200];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", old, COUNT(old));
+    CHECK(n < COUNT(old));
+    swprintf(path, COUNT(path), L"%ls\\local", dir);
+    CHECK(CreateDirectoryW(path, NULL) && SetEnvironmentVariableW(L"LOCALAPPDATA", path));
+    swprintf(assistant_dir, COUNT(assistant_dir), L"%ls\\HomeCraft", path);
+    command(NEW_PLAN);
+    /* Saying no shares nothing. */
+    expect_choice(L"Design Assistant", L"Share this drawing");
+    expect_prompt(L"Share Drawing", L"expires after 24 hours", IDNO);
+    command(cmd);
+    CHECK(!assistant_file(L"Assistant\\shared.json"));
+    expect_choice(L"Design Assistant", L"Share only the current floor");
+    expect_prompt(L"Share Drawing", L"private app data folder", IDYES);
+    expect_prompt(L"HomeCraft", L"The drawing is shared", IDOK);
+    command(cmd);
+    CHECK(!dirty(&app.doc));
+
+    char changes[4096];
+    const char *floor = id(at(get(plan(), "levels"), app.level));
+    snprintf(changes, sizeof changes,
+             "[{\"action\":\"add\",\"ref\":\"a\",\"kind\":\"wall\",\"floor\":\"%s\",\"set\":{\"x1\":0,\"y1\":0,\"x2\":240,\"y2\":0}},"
+             "{\"action\":\"add\",\"kind\":\"wall\",\"floor\":\"%s\",\"set\":{\"x1\":240,\"y1\":0,\"x2\":240,\"y2\":144}},"
+             "{\"action\":\"add\",\"kind\":\"wall\",\"floor\":\"%s\",\"set\":{\"x1\":240,\"y1\":144,\"x2\":0,\"y2\":144}},"
+             "{\"action\":\"add\",\"kind\":\"wall\",\"floor\":\"%s\",\"set\":{\"x1\":0,\"y1\":144,\"x2\":0,\"y2\":0}},"
+             "{\"action\":\"add\",\"ref\":\"d\",\"kind\":\"door\",\"wall\":\"a\",\"set\":{\"offset\":60,\"width\":32}},"
+             "{\"action\":\"set_material\",\"id\":\"d\",\"surface\":\"leaf\",\"material\":\"brick-red\"},"
+             "{\"action\":\"add\",\"kind\":\"note\",\"floor\":\"%s\",\"set\":{\"x\":50,\"y\":50,\"text\":\"Skip me\"}}]",
+             floor, floor, floor, floor, floor);
+    assistant_propose(changes);
+    CHECK(!count(get(plan(), "walls")) && !dirty(&app.doc));
+    /* The first undo of a new plan settles the order of its fields. */
+    setnum(plan(), "marker", 1);
+    changed(true);
+    command(UNDO);
+    char *before = encode(plan());
+    expect_choice(L"Design Assistant", L"Review proposed changes");
+    expect_step((DialogStep){255, L"Review Assistant Changes", NULL, change_during_review});
+    expect_prompt(L"HomeCraft", L"Nothing was applied", IDOK);
+    command(cmd);
+    CHECK(!count(get(plan(), "walls")));
+    expect_choice(L"Design Assistant", L"Review proposed changes");
+    expect_step((DialogStep){255, L"Review Assistant Changes", NULL, review_new_room});
+    expect_prompt(L"Design Assistant", L"Share the updated drawing", IDYES);
+    command(cmd);
+    CHECK(count(get(plan(), "walls")) == 4 && count(get(plan(), "openings")) == 1);
+    CHECK(!count(get(plan(), "annotations")) && dirty(&app.doc));
+    CHECK(SAME(app.doc.history[app.doc.current].label, "Apply Assistant Changes"));
+    command(UNDO);
+    char *after = encode(plan());
+    CHECK(before && after && !strcmp(before, after) && !dirty(&app.doc));
+    free(before);
+    free(after);
+    command(REDO);
+    CHECK(count(get(plan(), "walls")) == 4 && !assistant_file(L"Assistant\\changes.json"));
+
+    /* An item edited after sharing is a conflict. The rest still applies. */
+    char door[80], wall[80];
+    snprintf(door, sizeof door, "%s", id(at(get(plan(), "openings"), 0)));
+    snprintf(wall, sizeof wall, "%s", id(at(get(plan(), "walls"), 1)));
+    snprintf(changes, sizeof changes,
+             "[{\"action\":\"update\",\"id\":\"%s\",\"set\":{\"width\":36}},"
+             "{\"action\":\"update\",\"id\":\"%s\",\"set\":{\"height\":120}}]", door, wall);
+    assistant_propose(changes);
+    setnum(at(get(plan(), "openings"), 0), "width", 30);
+    changed(true);
+    expect_choice(L"Design Assistant", L"Review proposed changes");
+    expect_step((DialogStep){255, NULL, NULL, review_conflict});
+    expect_prompt(L"Design Assistant", L"Share the updated drawing", IDYES);
+    command(cmd);
+    CHECK(num(find_id(get(plan(), "openings"), door), "width") == 30);
+    CHECK(num(find_id(get(plan(), "walls"), wall), "height") == 120);
+    assistant_propose(changes);
+    expect_choice(L"Design Assistant", L"Review proposed changes");
+    expect_step((DialogStep){255, NULL, NULL, decline_changes});
+    command(cmd);
+    CHECK(num(find_id(get(plan(), "openings"), door), "width") == 30);
+
+    /* The assistant can read how its proposals ended. */
+    char *reply = assistant_session("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+                                    "\"params\":{\"name\":\"drawing_status\",\"arguments\":{}}}\n");
+    CHECK(strstr(reply, "accepted") && strstr(reply, "conflict") && strstr(reply, "declined"));
+    CHECK(!strstr(reply, "waitingForReview"));
+    free(reply);
+    expect_choice(L"Design Assistant", L"Stop sharing");
+    expect_prompt(L"HomeCraft", L"Sharing has stopped", IDOK);
+    command(cmd);
+    CHECK(!assistant_file(L"Assistant\\shared.json"));
+
+    command(UNDO);
+    command(UNDO);
+    command(UNDO);
+    CHECK(!count(get(plan(), "walls")) && !dirty(&app.doc));
+    swprintf(path, COUNT(path), L"%ls\\Assistant\\history.json", assistant_dir);
+    CHECK(DeleteFileW(path));
+    swprintf(path, COUNT(path), L"%ls\\Assistant", assistant_dir);
+    CHECK(RemoveDirectoryW(path) && RemoveDirectoryW(assistant_dir));
+    swprintf(path, COUNT(path), L"%ls\\local", dir);
+    CHECK(RemoveDirectoryW(path) && SetEnvironmentVariableW(L"LOCALAPPDATA", n ? old : NULL));
+    check_ui_idle();
+}
+
 int main(int argc, char **argv) {
     CHECK(argc <= 2);
     int runs = 0;
@@ -18428,6 +19949,10 @@ int main(int argc, char **argv) {
     RUN_TEST(help_commands());
     RUN_TEST(customization_commands());
     RUN_TEST(import_commands(dir));
+    RUN_TEST(import_shortcuts(dir));
+    RUN_TEST(project_import_commands(dir));
+    RUN_TEST(estimate_import_commands(dir));
+    RUN_TEST(redline_commands(dir));
     RUN_TEST(object_report_commands());
     RUN_TEST(search_commands());
     RUN_TEST(family_defaults_commands());
@@ -18456,6 +19981,7 @@ int main(int argc, char **argv) {
     RUN_TEST(placement_tools());
     RUN_TEST(placement_default_commands());
     RUN_TEST(wall_type_commands());
+    RUN_TEST(insulation_commands(dir));
     RUN_TEST(walkthrough_commands(dir));
     RUN_TEST(panorama_commands(dir));
     RUN_TEST(picture_commands(dir));
@@ -18498,6 +20024,7 @@ int main(int argc, char **argv) {
     RUN_TEST(electrical_placement_commands());
     RUN_TEST(cad_chain_commands());
     RUN_TEST(painter_scope_commands(dir));
+    RUN_TEST(material_generator_commands(dir));
     RUN_TEST(import_defaults_commands(dir));
     RUN_TEST(convert_trim_commands());
     RUN_TEST(fence_commands());
@@ -18555,6 +20082,8 @@ int main(int argc, char **argv) {
     RUN_TEST(damaged_list_commands());
     RUN_TEST(profile_commands(dir));
     RUN_TEST(survey_commands(dir));
+    RUN_TEST(assistant_commands(dir));
+    RUN_TEST(smart_macro_commands(dir));
 #undef RUN_TEST
     CHECK(runs > 0);
     SendMessageW(host, WM_CLOSE, 0, 0);

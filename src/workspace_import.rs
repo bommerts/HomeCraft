@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "chief_workspace.rs"]
 mod chief;
+#[path = "workspace_keys.rs"]
+mod keys;
 
 #[derive(Default, Clone)]
 struct Input {
@@ -12,6 +14,12 @@ struct Input {
     buttons: Vec<(String, String)>,
     notes: Vec<(String, String)>,
     skipped: Vec<String>,
+    /// Keys that already do the same in HomeCraft and cannot be reassigned.
+    fixed: Vec<String>,
+    /// The shortcuts come from a Chief export, not from a list of names.
+    native_keys: bool,
+    /// How the user settled each shortcut conflict: true for its first option.
+    choices: HashMap<String, bool>,
 }
 fn string(c: &CStr) -> String {
     c.to_string_lossy().into_owned()
@@ -68,10 +76,9 @@ impl Input {
                         return Err("Limit the import to 2,048 entries.");
                     }
                     let key = string(m.text(c"Name"));
-                    if let Some(value) = chief::macro_value(m) {
-                        self.notes.push((key, value));
-                    } else {
-                        self.skipped.push(format!("{key} (unsupported expression)"))
+                    match chief::macro_value(m) {
+                        Ok(value) => self.notes.push((key, value)),
+                        Err(reason) => self.skipped.push(format!("{key} ({reason})")),
                     }
                 }
                 for b in x.field(c"hotkeys").children() {
@@ -112,8 +119,13 @@ impl Input {
                     .children()
                     .chain(x.settings().field(c"textMacros").children())
                 {
-                    self.notes
-                        .push((string(m.text(c"name")), string(m.text(c"value"))))
+                    let sign = if m.flag(crate::smart_macros::LIVE) {
+                        crate::smart_macros::LIVE_SIGN
+                    } else {
+                        ""
+                    };
+                    let value = format!("{sign}{}", string(m.text(c"value")));
+                    self.notes.push((string(m.text(c"name")), value))
                 }
             }
         } else {
@@ -266,6 +278,8 @@ struct Review {
     rows: Vec<ListChoice>,
     notes: Vec<(CString, CString)>,
     changes: usize,
+    conflicts: Vec<keys::Conflict>,
+    released: usize,
 }
 impl Review {
     fn new(t: Tables, input: Input, drawing: PlanRef, view: &'static CStr) -> Self {
@@ -295,33 +309,31 @@ impl Review {
             (toolbar_command(t.library, &id) > 0).then_some(id)
         };
         let mut report = |name: String, ok: bool, note: &str| {
-            let text = CString::new(name.chars().take(160).collect::<String>()).unwrap_or_default();
-            let detail =
-                CString::new(format!("{}   {note}", if ok { "Ready" } else { "Skipped" })).unwrap();
-            rows.push(ListChoice::new(&text, &detail, rows.len() as i32, true))
+            let state = if ok { "" } else { "   (skipped)" };
+            let name = name.chars().take(160).collect::<String>() + state;
+            let detail = format!("{}   {note}", if ok { "Ready" } else { "Skipped" });
+            rows.push(ListChoice::new(
+                &CString::new(name).unwrap_or_default(),
+                &CString::new(detail).unwrap_or_default(),
+                rows.len() as i32,
+                true,
+            ))
         };
-        let mut seen = HashSet::new();
-        for (name, keys) in input.keys {
-            let ok = lookup(&name).is_some_and(|id| {
-                !seen.contains(&id)
-                    && crate::commands::import_key(
-                        t.library,
-                        draft.current.edit(),
-                        &id,
-                        &CString::new(keys.as_str()).unwrap_or_default(),
-                    )
-                    && seen.insert(id)
-            });
-            changes += usize::from(ok);
-            report(
-                format!("{name}   {keys}"),
-                ok,
-                if ok {
-                    "Keyboard shortcut"
-                } else {
-                    "Unknown or duplicate command, invalid shortcut or conflict"
-                },
-            )
+        let shown = |name: &str| match lookup(name) {
+            Some(id) => keys::action_name(t.library, &id),
+            None => chief::title(name).to_owned(),
+        };
+        let assigned = keys::assign(t, &mut draft.current, &input, lookup);
+        for ((name, keys), status) in input.keys.iter().zip(&assigned.rows) {
+            let title = format!("{}   {keys}", shown(name));
+            match status {
+                keys::Status::Ready(note) => {
+                    changes += 1;
+                    report(title, true, format!("Keyboard shortcut. {note}").trim_end());
+                }
+                keys::Status::Conflict(note) => report(title + "   (conflict)", false, note),
+                keys::Status::Skipped(note) => report(title, false, note),
+            }
         }
         let native = input.configuration.is_some();
         if let Some((_, config)) = &input.configuration {
@@ -367,6 +379,11 @@ impl Review {
                 .strip_prefix(&format!("{}:", string(&bars.key)))
                 .unwrap_or(&name);
             let mut ok = false;
+            let mut problem = if chief::is_unmapped(&label) {
+                "HomeCraft has no matching tool. Choose Map Tool to assign one."
+            } else {
+                "Different view, or an unknown toolbar or tool."
+            };
             let count = bars.count();
             if let Some(s) = bars.sections.iter_mut().find(|s| {
                 string(&s.id) == group
@@ -382,8 +399,15 @@ impl Review {
                     .then_some(key)
                 }) {
                     let first = !touched.contains(&s.id);
+                    problem = if !first && s.keys.contains(&id) {
+                        "This tool is already on the toolbar."
+                    } else {
+                        "This toolbar is full."
+                    };
                     if (count < BUTTON_LIMIT || first && !s.keys.is_empty())
-                        && (first || s.keys.len() < SECTION_LIMIT && !s.keys.contains(&id))
+                        && (first
+                            || s.keys.len() < SECTION_LIMIT && !s.keys.contains(&id)
+                            || id.to_bytes().starts_with(b"@"))
                     {
                         if first {
                             if native {
@@ -393,7 +417,10 @@ impl Review {
                             }
                             touched.insert(s.id.clone());
                         }
-                        s.keys.push(id);
+                        // Built-in fields such as the saved view list stay in place.
+                        if !s.keys.contains(&id) {
+                            s.keys.push(id);
+                        }
                         s.visible = true;
                         ok = true
                     }
@@ -401,13 +428,9 @@ impl Review {
             }
             changes += usize::from(ok);
             report(
-                format!("{name}   {label}"),
+                format!("{name}   {}", shown(&label)),
                 ok,
-                if ok {
-                    "Toolbar button"
-                } else {
-                    "Different view, unknown toolbar or tool, duplicate or full toolbar"
-                },
+                if ok { "Toolbar button" } else { problem },
             );
         }
         if !touched.is_empty() {
@@ -431,26 +454,52 @@ impl Review {
             .children()
             .map(|m| norm(&string(m.text(c"name"))))
             .collect();
+        // Names the imported macros use but nobody defines yet.
+        let defined: HashSet<_> = input
+            .notes
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(
+                drawing
+                    .settings()
+                    .field(c"textMacros")
+                    .children()
+                    .map(|m| string(m.text(c"name"))),
+            )
+            .chain(GLOBAL_MACROS.iter().map(|(name, _)| string(name)))
+            .collect();
         for (name, value) in input.notes {
             let mut row = json::Owned::empty_object();
             let key = CString::new(name.as_str()).unwrap_or_default();
             let text = CString::new(value.as_str()).unwrap_or_default();
             row.edit().set_text(c"name", &key);
             row.edit().set_text(c"value", &text);
+            let live = value.starts_with(crate::smart_macros::LIVE_SIGN);
+            let blank = crate::standards::references(&text)
+                .iter()
+                .map(|used| string(used))
+                .find(|used| !defined.contains(used));
             let ok = existing.len() < 1024
+                && (!live || crate::smart_macros::live_source(&text).is_some())
                 && crate::standards::transferable_macro(row.view())
                 && existing.insert(norm(&name));
             if ok {
                 notes.push((key, text))
             }
+            let kind = if live {
+                "Smart macro, follows the plan"
+            } else {
+                "Plan text macro"
+            };
+            let note = match blank {
+                _ if !ok => "Reserved, existing or invalid text macro".to_owned(),
+                Some(used) => format!("{kind}. Add a text macro named {used} for its missing part."),
+                None => kind.to_owned(),
+            };
             report(
-                format!("{name}   {value}"),
+                format!("{name}   {}", value.trim_start_matches(crate::smart_macros::LIVE_SIGN)),
                 ok,
-                if ok {
-                    "Plan text macro"
-                } else {
-                    "Reserved, existing or invalid text macro"
-                },
+                &note,
             )
         }
         for skipped in input.skipped {
@@ -460,11 +509,21 @@ impl Review {
                 "Skipped. This file, tool or expression needs manual conversion.",
             )
         }
+        // These extra rows only inform. They have no import entry behind them.
+        for name in input.fixed {
+            report(name, true, "HomeCraft already uses this key for the same action.")
+        }
+        let released = assigned.released.len();
+        for (name, note) in assigned.released {
+            report(name, true, &note)
+        }
         Self {
             draft,
             rows,
             changes,
             notes,
+            conflicts: assigned.conflicts,
+            released,
         }
     }
 }
@@ -515,7 +574,15 @@ unsafe fn run() -> Result<(), &'static str> {
             return Ok(());
         }
         if action == ChoiceButton::Primary {
-            break (review, stamp);
+            if !review.conflicts.iter().any(keys::Conflict::undecided) {
+                break (review, stamp);
+            }
+            // Show the outcome in the review before anything is saved.
+            unsafe { keys::resolve(review.conflicts, &mut data.choices) };
+            if !unsafe { mark.current() } {
+                return Ok(());
+            }
+            continue;
         }
         let index = i as usize;
         let a = data.keys.len();
@@ -535,6 +602,7 @@ unsafe fn run() -> Result<(), &'static str> {
         }
         if index >= b {
             unsafe { notice(wide_ptr!("Choose a shortcut or toolbar button to map.")) };
+            selected = i;
             continue;
         }
         let (rows, ids) = unsafe {
@@ -607,6 +675,12 @@ unsafe fn run() -> Result<(), &'static str> {
             review.changes,
             string(&name)
         );
+        if review.released > 0 {
+            msg += &format!(
+                "{} existing shortcut assignments change in this workspace. Your current shortcuts stay the same until you use it.\n\n",
+                review.released
+            );
+        }
     }
     if !review.notes.is_empty() {
         msg += &format!(

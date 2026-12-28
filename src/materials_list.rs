@@ -3,7 +3,7 @@ use crate::*;
 use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
 const MAX_LISTS: i32 = 128;
-const MAX_COST_ROWS: i32 = 4096;
+pub(crate) const MAX_COST_ROWS: i32 = 4096;
 const MAX_PRICE_FIELD: i32 = 4096;
 const COST_UNITS: [&CStr; 10] = [
     c"ea", c"lf", c"sf", c"sy", c"cy", c"bf", c"sq", c"gal", c"lb", c"hr",
@@ -24,7 +24,7 @@ fn list_scope(kind: &CStr) -> json::Owned {
     scope
 }
 
-fn all_floors() -> json::Owned {
+pub(crate) fn all_floors() -> json::Owned {
     live_list(c"All floors", list_scope(c"all"))
 }
 
@@ -154,7 +154,7 @@ struct CostColumn {
     numeric: bool,
     hidden: bool,
 }
-const COLUMNS: &[CostColumn; 19] = &[
+const COLUMNS: &[CostColumn; 20] = &[
     CostColumn {
         id: c"category",
         key: c"category",
@@ -307,6 +307,14 @@ const COLUMNS: &[CostColumn; 19] = &[
         numeric: true,
         hidden: true,
     },
+    CostColumn {
+        id: c"accounting",
+        key: c"accounting",
+        label: c"Accounting Code",
+        width: 150,
+        numeric: false,
+        hidden: true,
+    },
 ];
 fn column_index(id: &CStr) -> Option<usize> {
     COLUMNS.iter().position(|col| col.id == id)
@@ -354,7 +362,7 @@ fn shown_columns(spec: PlanRef<'_>, exporting: bool) -> Vec<CostColumn> {
 }
 
 /// The text shown in a column. A calculated line shows its SKU as the code.
-fn shown_text<'a>(r: PlanRef<'a>, key: &CStr) -> &'a CStr {
+pub(crate) fn shown_text<'a>(r: PlanRef<'a>, key: &CStr) -> &'a CStr {
     if key == c"code" && !r.flag(c"_master") && !r.text(c"sku").is_empty() {
         return r.text(c"sku");
     }
@@ -387,7 +395,7 @@ fn cost_floor(levels: PlanRef<'_>, row: PlanRef<'_>) -> i32 {
 
 /// Built-in categories come first in their fixed order, then other names
 /// alphabetically. Names match without regard to ASCII case.
-fn cost_category_order(a: &CStr, b: &CStr) -> Ordering {
+pub(crate) fn cost_category_order(a: &CStr, b: &CStr) -> Ordering {
     let named = caseless_order(a, b);
     if named.is_eq() {
         return named;
@@ -521,7 +529,10 @@ impl ListFilter<'_> {
             target.set_number(c"rowIndex", i as f64);
             if !row.flag(c"_master") {
                 for &key in &disabled {
-                    target.set_number(key, 0.0)
+                    target.set_number(key, 0.0);
+                    if key == c"extra" {
+                        target.unset(crate::estimate::BEFORE_EXTRA)
+                    }
                 }
                 crate::estimate::price_row(&mut target)
             }
@@ -537,6 +548,11 @@ impl ListFilter<'_> {
             shown.sort_rows(|a, b| compare_cost(&order, a, b))
         }
         report.set_number(c"hidden", f64::from(rows.count() - count));
+        report.set_number(c"replaced", raw.num(c"replaced"));
+        let left_out = rows
+            .children()
+            .any(|row| disabled.iter().any(|key| row.num(key) != 0.));
+        report.set_flag(c"costsHidden", left_out);
         crate::estimate::summarize(&mut report, raw.num(c"taxRate"));
         out
     }
@@ -579,7 +595,14 @@ pub unsafe extern "C" fn materials_view(
 const LISTS: &CStr = c"materialsLists";
 const MANUAL_ROWS: &CStr = c"materialsListRows";
 const PRICE_NUMBERS: [&CStr; 5] = [c"unitCost", c"labor", c"equipment", c"markup", c"waste"];
-const PRICE_INFO: [&CStr; 5] = [c"supplier", c"manufacturer", c"size", c"sku", c"notes"];
+const PRICE_INFO: [&CStr; 6] = [
+    c"supplier",
+    c"manufacturer",
+    c"size",
+    c"sku",
+    c"notes",
+    c"accounting",
+];
 
 fn copy_cost_fields(dest: &mut PlanEdit<'_>, source: PlanRef<'_>, fields: &[&CStr]) {
     for &key in fields {
@@ -612,6 +635,7 @@ fn saved_line(row: PlanRef<'_>) -> json::Owned {
             c"labor",
             c"equipment",
             c"notes",
+            c"accounting",
         ],
     );
     dest.set_text(c"item", row.text(c"description"));
@@ -708,7 +732,7 @@ pub unsafe extern "C" fn store_list(
         .map_or(null_mut(), |mut item| item.as_mut_ptr())
 }
 
-fn price_code(code: &CStr) -> bool {
+pub(crate) fn price_code(code: &CStr) -> bool {
     !code.is_empty()
         && code.count_bytes() < MAX_PRICE_FIELD as usize
         && !matches!(
@@ -719,13 +743,22 @@ fn price_code(code: &CStr) -> bool {
 
 /// Entries without a code use their trimmed description. Match the C
 /// locale's whitespace and case folding without altering UTF-8 bytes.
-fn master_key(row: PlanRef<'_>) -> std::borrow::Cow<'_, CStr> {
+pub(crate) fn master_key(row: PlanRef<'_>) -> std::borrow::Cow<'_, CStr> {
     use std::borrow::Cow;
     let code = row.text(c"code");
     if !code.is_empty() {
         return Cow::Borrowed(code);
     }
-    let mut description = row.text(c"description").to_bytes();
+    // Imported lines share short names like "2SPF" across many sizes.
+    let sized = CString::new(
+        [row.text(c"description"), row.text(c"size")].map(CStr::to_bytes).join(&b' '),
+    )
+    .expect("joined C strings");
+    let mut description = if row.has(c"importFile") {
+        sized.to_bytes()
+    } else {
+        row.text(c"description").to_bytes()
+    };
     let space = |&b: &u8| matches!(b, b' ' | b'\t'..=b'\r');
     while description.first().is_some_and(space) {
         description = &description[1..]
@@ -873,7 +906,7 @@ pub unsafe extern "C" fn transfer_costs(
     }
 }
 
-const PRICE_COLUMNS: [&CStr; 13] = [
+const PRICE_COLUMNS: [&CStr; 14] = [
     c"code",
     c"description",
     c"unit",
@@ -887,6 +920,7 @@ const PRICE_COLUMNS: [&CStr; 13] = [
     c"notes",
     c"size",
     c"sku",
+    c"accounting",
 ];
 
 fn price_rows(out: &mut impl std::io::Write, prices: PlanRef<'_>) -> std::io::Result<()> {
@@ -938,18 +972,18 @@ fn price_exports_preserve_header_order_limits_and_escape_text() {
     let mut out = Vec::new();
     price_rows(&mut out, prices.view()).unwrap();
     let text = std::str::from_utf8(&out).unwrap();
-    assert!(text.starts_with("\u{feff}code,description,unit,unitCost,labor,equipment,markup,waste,supplier,manufacturer,notes,size,sku\r\n"));
+    assert!(text.starts_with("\u{feff}code,description,unit,unitCost,labor,equipment,markup,waste,supplier,manufacturer,notes,size,sku,accounting\r\n"));
     assert!(text.contains("\"'+42\",\"a \"\"b\"\"\",\"LF\",1.2345e-05,"));
-    assert!(text.ends_with("\"'=abc\"\r\n"));
+    assert!(text.ends_with("\"'=abc\",\"\"\r\n"));
     assert!(!text.contains("__proto__"));
     let mut short = vec![0; out.len() - 1];
     assert!(price_rows(&mut short.as_mut_slice(), prices.view()).is_err());
 }
 
-const PRICE_FILE_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const PRICE_FILE_LIMIT: usize = 4 * 1024 * 1024;
 const PRICE_CELL_LIMIT: usize = 64;
 
-fn price_unit(value: &[u8]) -> Option<&'static CStr> {
+pub(crate) fn price_unit(value: &[u8]) -> Option<&'static CStr> {
     if let Some(&unit) = COST_UNITS
         .iter()
         .find(|s| s.to_bytes().eq_ignore_ascii_case(value))
@@ -1005,6 +1039,7 @@ fn price_column(value: &[u8]) -> Option<usize> {
         (b"brand", 9),
         (b"note", 10),
         (b"comment", 10),
+        (b"accounting code", 13),
     ];
     PRICE_COLUMNS
         .iter()
@@ -1023,10 +1058,10 @@ fn clean_price_text(mut bytes: &[u8]) -> &[u8] {
     while let [rest @ .., 9..=13 | 32] = bytes {
         bytes = rest;
     }
-    if let [b'\'', second, ..] = bytes {
-        if b"=+-@'\t\r".contains(second) {
-            return &bytes[1..];
-        }
+    // One added apostrophe hides a formula from spreadsheets.
+    let quotes = bytes.iter().take_while(|&&b| b == b'\'').count();
+    if quotes > 0 && bytes.get(quotes).is_some_and(|b| b"=+-@\t\r".contains(b)) {
+        return &bytes[1..];
     }
     bytes
 }
@@ -1899,7 +1934,7 @@ unsafe fn commit_list(e: &mut ListEditor) {
     }
 }
 
-const PRICE_BOOK: &CStr = c"estimatingMasterList";
+pub(crate) const PRICE_BOOK: &CStr = c"estimatingMasterList";
 
 /// A list command can start in the main menu or in a workspace tab.
 /// Keep the tab's identity, since Windows can reuse a closed handle.
@@ -2024,7 +2059,7 @@ fn store_preference(
 /// # Safety
 /// The editor owns its current preferences. Notify other controls only
 /// after the file and the in-memory price book agree.
-unsafe fn save_prices(h: *mut c_void, prices: json::Owned) -> bool {
+pub(crate) unsafe fn save_prices(h: *mut c_void, prices: json::Owned) -> bool {
     if store_prices(
         unsafe { PlanEdit::from_raw(app().prefs.get()) },
         prices,
@@ -2049,7 +2084,7 @@ unsafe fn save_prices(h: *mut c_void, prices: json::Owned) -> bool {
 
 /// # Safety
 /// The editor lends its current preferences while making a private copy.
-unsafe fn draft_prices() -> json::Owned {
+pub(crate) unsafe fn draft_prices() -> json::Owned {
     let prices = unsafe { PlanRef::from_raw(app().prefs.get()) }.field(PRICE_BOOK);
     if prices.kind() == OBJECT {
         if let Some(copy) = prices.duplicate() {
@@ -2388,6 +2423,7 @@ impl PriceKind {
         fields.add(vendor, c"manufacturer", wide_str!("Manufacturer"), LABEL);
         fields.add(vendor, c"size", wide_str!("Size"), LABEL);
         fields.add(vendor, c"notes", wide_str!("Comment"), LABEL);
+        fields.add(vendor, c"accounting", wide_str!("Accounting code"), LABEL);
         if master {
             fields.add(vendor, c"sku", wide_str!("Supplier SKU"), LABEL);
         }
@@ -3742,7 +3778,14 @@ unsafe fn import_prices(h: *mut c_void) {
         return;
     }
     let mut skipped = 0;
-    let entries = read_bounded_file(path.units(), PRICE_FILE_LIMIT)
+    let data = read_bounded_file(path.units(), PRICE_FILE_LIMIT)
+        .and_then(|data| crate::price_import::plain_text(data));
+    // A list with counts and totals gets the full line by line review.
+    if let Some(data) = data.as_ref().filter(|d| crate::price_import::full_list(d)) {
+        unsafe { crate::price_import::review_file(h, &path, data, true) };
+        return;
+    }
+    let entries = data
         .and_then(|data| parse_prices(&data, &mut skipped))
         .filter(|items| items.view().count() > 0);
     let Some(entries) = entries else {
@@ -3793,7 +3836,7 @@ struct ListFormat {
     extension: &'static str,
     filter: &'static str,
 }
-const LIST_FORMATS: [ListFormat; 4] = [
+const LIST_FORMATS: [ListFormat; 5] = [
     ListFormat {
         name: c"Excel spreadsheet (.xls)",
         hint: c"Spreadsheet XML with formulas for counts and costs",
@@ -3818,7 +3861,14 @@ const LIST_FORMATS: [ListFormat; 4] = [
         extension: "txt",
         filter: "Tab-delimited text (*.txt)\0*.txt\0",
     },
+    ListFormat {
+        name: c"Full estimate CSV (.csv)",
+        hint: c"Every column and line, ready to edit and import again",
+        extension: "csv",
+        filter: "CSV files (*.csv)\0*.csv\0",
+    },
 ];
+const FULL_FORMAT: i32 = 4;
 
 /// # Safety
 /// The editor owns a live materials tab or a one-time export draft.
@@ -3838,6 +3888,7 @@ unsafe fn export_materials(h: *mut c_void, e: &ListEditor) {
     let Some(before) = (unsafe { ListPrompt::capture(h) }) else {
         return;
     };
+    let mut full = false;
     let format = if e.master {
         &LIST_FORMATS[1]
     } else {
@@ -3856,6 +3907,7 @@ unsafe fn export_materials(h: *mut c_void, e: &ListEditor) {
         let Some(format) = LIST_FORMATS.get(index as usize) else {
             return;
         };
+        full = index == FULL_FORMAT;
         if !unsafe { before.current() } {
             return;
         }
@@ -3871,7 +3923,9 @@ unsafe fn export_materials(h: *mut c_void, e: &ListEditor) {
     let metric = plan_units(unsafe { PlanRef::from_raw(plan()) }) >= MM;
     let saved = StagedFile::create(&path).is_some_and(|file| {
         file.write_with(|mut out| {
-            if let Some(data) = data {
+            if full {
+                crate::price_import::write_full(&mut out, e.raw.view()).is_ok()
+            } else if let Some(data) = data {
                 let Some(report) = MaterialsReport::read(data.view(), e.spec(), metric) else {
                     return false;
                 };
@@ -3991,7 +4045,18 @@ impl ListEditor {
             };
             let hidden = data.num(c"hidden");
             let missing = data.num(c"missing");
-            let label=format!("Materials ${materials:.2}     Markup ${markup:.2}     Labor ${labor:.2}     Equipment ${equipment:.2}     Tax ${tax:.2}     Total ${total:.2}\n{limit}{count} rows. {hidden:.0} hidden. {missing:.0} missing prices. Check quantities before ordering.");
+            let replaced = data.num(c"replaced");
+            let replaced = if replaced > 0. {
+                format!(" {replaced:.0} calculated lines replaced by imports.")
+            } else {
+                String::new()
+            };
+            let columns = if data.flag(c"costsHidden") {
+                " Hidden cost columns are not in the totals."
+            } else {
+                ""
+            };
+            let label=format!("Materials ${materials:.2}     Markup ${markup:.2}     Labor ${labor:.2}     Equipment ${equipment:.2}     Tax ${tax:.2}     Total ${total:.2}\n{limit}{count} rows. {hidden:.0} hidden. {missing:.0} missing prices.{replaced}{columns} Check quantities before ordering.");
             if !append_wide(&mut summary, &label) {
                 append_wide(&mut summary, "Plan limit reached. List incomplete.");
             }
@@ -4002,7 +4067,7 @@ impl ListEditor {
     fn update_buttons(&self, window: DialogWindow<'_>) {
         let report = self.src.view().is(c"kind", c"report");
         if self.master {
-            for id in [11, 18, 19, 20] {
+            for id in [11, 18, 19, 20, 35] {
                 window.hide_child(id)
             }
             window.show_child(33);
@@ -4024,6 +4089,7 @@ impl ListEditor {
         }
         window.enable_child(24, self.master || !report);
         window.enable_child(26, !self.master && !self.shown.view().flag(c"limited"));
+        window.enable_child(35, !self.master);
         window.check(27, self.sum);
         window.check(28, self.group);
     }
@@ -4508,10 +4574,14 @@ impl CostDraft {
             );
             entries
         } else if column.id == c"unit" {
-            COST_UNITS
+            let mut entries: Vec<_> = COST_UNITS
                 .iter()
                 .map(|unit| CostChoice::new(unit, unit))
-                .collect()
+                .collect();
+            if !key.is_empty() && !COST_UNITS.contains(&key) {
+                entries.push(CostChoice::new(key, key))
+            }
+            entries
         } else if column.id == c"category" {
             let mut entries: Vec<_> = cost_categories()
                 .iter()
@@ -5054,7 +5124,7 @@ unsafe fn reorder_columns(window: DialogWindow<'_>, e: &mut ListEditor) {
 }
 
 unsafe fn list_controls(h: *mut c_void, e: &mut ListEditor) {
-    static anchors: [DialogAnchor; 18] = [
+    static anchors: [DialogAnchor; 19] = [
         DialogAnchor {
             id: 10,
             flags: GROW_X | GROW_Y,
@@ -5121,6 +5191,10 @@ unsafe fn list_controls(h: *mut c_void, e: &mut ListEditor) {
         },
         DialogAnchor {
             id: 34,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 35,
             flags: MOVE_Y,
         },
         DialogAnchor {
@@ -5483,6 +5557,10 @@ unsafe fn list_dialog(
             }
             34 => {
                 reset_prices(window, e);
+            }
+            35 => {
+                crate::price_import::show_subtotals(h, e.shown.view());
+                return 1;
             }
             31 => {
                 reorder_columns(window, e);
@@ -5893,7 +5971,7 @@ mod order_tests {
         let next = form.finish(spec.view());
         assert_eq!(next.view().text(c"_included"), c"keep");
         assert_eq!(next.view().field(c"columns").at(0).id(), c"unit");
-        assert_eq!(next.view().field(c"columns").count(), 18);
+        assert_eq!(next.view().field(c"columns").count(), 19);
         assert!(hidden_category(next.view(), c"Old"));
         assert!(hidden_category(next.view(), c"B"));
         assert!(!hidden_category(next.view(), c"A"));

@@ -616,6 +616,13 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"customize.import", IMPORT_WORKSPACE),
     (c"library.personal", PERSONAL_LIBRARY),
     (c"file.trace", TRACE_PLAN),
+    (c"file.importProject", PROJECT_IMPORT),
+    (c"cad.redlines", REDLINES),
+    (c"tools.wallInsulation", WALL_INSULATION),
+    (c"materials.generator", MATERIAL_GENERATOR),
+    (c"tools.assistantReview", ASSISTANT_REVIEW),
+    (c"estimating.importPriced", ESTIMATE_IMPORT),
+    (c"annotate.smartMacros", SMART_MACROS),
     (c"help.checkUpdates", CHECK_UPDATES),
     (c"help.about", ABOUT),
     (c"openings.flipHinge", HINGE),
@@ -973,7 +980,12 @@ impl<'a> ShortcutMap<'a> {
             }
             let action = actions.find_id(name);
             if !action.is_null() && allowed(action, self.view) {
-                return command_for(self.library, action.id().to_bytes());
+                let cmd = command_for(self.library, action.id().to_bytes());
+                // Lines, arcs and polylines have their own Add Break.
+                if cmd == ADD_BREAK && selected_cad() {
+                    continue;
+                }
+                return cmd;
             }
         }
         let classic = self.prefs.is(c"hotkeyPreset", c"classic");
@@ -2986,6 +2998,34 @@ pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
             unsafe { crate::browsers::personal_library() };
             return true;
         }
+        PROJECT_IMPORT => {
+            unsafe { crate::project_import::show() };
+            return true;
+        }
+        REDLINES => {
+            unsafe { crate::redlines::show() };
+            return true;
+        }
+        WALL_INSULATION => {
+            unsafe { crate::insulation::show() };
+            return true;
+        }
+        MATERIAL_GENERATOR => {
+            unsafe { crate::material_generator::show() };
+            return true;
+        }
+        ASSISTANT_REVIEW => {
+            unsafe { crate::assistant::show() };
+            return true;
+        }
+        ESTIMATE_IMPORT => {
+            unsafe { crate::price_import::show() };
+            return true;
+        }
+        SMART_MACROS => {
+            unsafe { crate::smart_macros::show() };
+            return true;
+        }
         TRACE_PLAN => {
             unsafe { crate::floor_import::show() };
             return true;
@@ -3775,21 +3815,54 @@ mod shortcut_map_tests {
     }
 }
 
-/// Workspace transfers go through the keyboard editor's parser and conflict checks.
-pub(crate) fn import_key(library: PlanRef, mut prefs: PlanEdit, id: &CStr, raw: &CStr) -> bool {
-    let Some(keys) = parse_keys(raw) else {
-        return false;
-    };
-    let map = ShortcutMap::new(library, prefs.view(), PLAN_VIEW);
-    if keys.is_empty()
-        || !map
-            .conflicts(id, &keys, false)
-            .is_some_and(|v| v.is_empty())
-    {
-        return false;
+/// Workspace transfers share the keyboard editor's parser, views and lookup.
+/// None if a key is not assignable. The result has one to four shortcuts.
+pub(crate) fn import_keys(raw: &CStr) -> Option<Vec<CString>> {
+    let keys = parse_keys(raw)?;
+    (!keys.is_empty()).then(|| keys.iter().map(|k| k.as_cstr().into()).collect())
+}
+
+pub(crate) fn assign_keys(mut prefs: PlanEdit, id: &CStr, keys: &[CString]) {
+    if prefs.view().field(c"hotkeys").kind() != OBJECT {
+        prefs.replace(c"hotkeys", json::Owned::empty_object());
     }
-    KeyChange::Assign(id, &keys).apply(prefs.reborrow());
-    true
+    prefs
+        .field(c"hotkeys")
+        .set_strings(id, keys.iter().map(CString::as_c_str));
+}
+
+/// One bit for each of the plan, 3D, layout and materials list views.
+pub(crate) fn action_views(library: PlanRef, id: &CStr) -> u32 {
+    let action = library.field(c"actions").find_id(id);
+    if action.is_null() {
+        0
+    } else {
+        key_mask(action)
+    }
+}
+
+pub(crate) fn view_names(mask: u32) -> CString {
+    key_scope(mask)
+}
+
+/// The shortcuts in effect for an action, custom or built in.
+pub(crate) fn action_bindings(library: PlanRef, prefs: PlanRef, id: &CStr) -> Vec<CString> {
+    let map = ShortcutMap::new(library, prefs, PLAN_VIEW);
+    map.bindings(library.field(c"actions").find_id(id))
+        .children()
+        .map(|k| k.as_text().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// The command that a shortcut or sequence runs in one of the four views.
+pub(crate) fn key_command(library: PlanRef, prefs: PlanRef, view: usize, key: &CStr) -> i32 {
+    let map = ShortcutMap::new(library, prefs, KEY_VIEWS[view]);
+    if key.to_bytes().get(1) == Some(&b',') {
+        map.sequence(key.to_bytes()).1
+    } else {
+        map.resolve(key, || false)
+    }
 }
 
 pub(crate) fn command_views(a: PlanRef) -> CString {

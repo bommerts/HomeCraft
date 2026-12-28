@@ -754,8 +754,8 @@ pub(crate) struct FrameMember<'a> {
     item: PlanRef<'a>,
     level: PlanRef<'a>,
     parent: PlanRef<'a>,
-    role: &'a CStr,
-    size: &'a CStr,
+    pub(crate) role: &'a CStr,
+    pub(crate) size: &'a CStr,
     chord: &'a CStr,
 }
 

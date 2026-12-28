@@ -3775,7 +3775,11 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, radius: f64, facet: f64) -> 
     true
 }
 
-fn wall_controls(plan: PlanRef<'_>, curved: bool) -> InspectorFields {
+fn wall_controls(
+    plan: PlanRef<'_>,
+    curved: bool,
+    insulation: Option<&std::ffi::CStr>,
+) -> InspectorFields {
     let types = plan
         .field(c"wallTypes")
         .duplicate()
@@ -3872,6 +3876,16 @@ fn wall_controls(plan: PlanRef<'_>, curved: bool) -> InspectorFields {
         wide_str!("Cap"),
         CHECK_BOX,
     );
+    if let Some(text) = insulation {
+        fields
+            .add(
+                wide_str!("Wall type"),
+                c"_insulation",
+                wide_str!("Insulation"),
+                READ_FIELD,
+            )
+            .options(text);
+    }
     fields.add(
         wide_str!("Structure"),
         c"bearing",
@@ -4168,7 +4182,12 @@ impl WallForm {
         if !data.view().has(c"typeId") {
             data.set_text(c"typeId", c"");
         }
-        let fields = wall_controls(drawing.view(), curved);
+        let kind = drawing
+            .view()
+            .field(c"wallTypes")
+            .find_id(draft.view().text(c"typeId"));
+        let insulation = crate::insulation::attached_summary(kind);
+        let fields = wall_controls(drawing.view(), curved, insulation.as_deref());
         // A batch visit does not dispatch messages. An interactive resize
         // can depend on other segments, openings, rooms and dimensions.
         let stamp = (!visiting_specs()).then(|| drawing.view().stamp(0));

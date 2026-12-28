@@ -1,6 +1,6 @@
 use crate::*;
 #[path = "workspaces.rs"]
-mod workspaces;
+pub(crate) mod workspaces;
 pub(crate) use workspaces::save_changes as save_profile_changes;
 use std::{
     cell::{Cell, RefCell},

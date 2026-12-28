@@ -738,6 +738,13 @@ pub const TOOL_GUIDE: i32 = 5558;
 pub const IMPORT_WORKSPACE: i32 = 5559;
 pub const PERSONAL_LIBRARY: i32 = 5560;
 pub const TRACE_PLAN: i32 = 5561;
+pub const PROJECT_IMPORT: i32 = 5562;
+pub const REDLINES: i32 = 5563;
+pub const WALL_INSULATION: i32 = 5564;
+pub const MATERIAL_GENERATOR: i32 = 5565;
+pub const ASSISTANT_REVIEW: i32 = 5566;
+pub const ESTIMATE_IMPORT: i32 = 5567;
+pub const SMART_MACROS: i32 = 5568;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;

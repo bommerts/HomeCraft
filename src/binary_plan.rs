@@ -12,6 +12,9 @@ use std::io::Read;
 use std::ops::{Deref, Range};
 use std::os::windows::ffi::OsStringExt;
 
+pub(crate) mod layout_pages;
+use layout_pages::{floor_numbers, view_key, DetailView, ViewKey};
+
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 250_000;
 const MAX_WALLS: usize = 5000;
@@ -3351,6 +3354,13 @@ fn blank_report() -> PlanImportReport {
 struct ImportedDrawing {
     drawing: json::Owned,
     needs_roof: bool,
+    /// The key of the detail view on each level, when only details are read.
+    views: Vec<Option<ViewKey>>,
+    /// The level for each floor number that a layout can name.
+    floors: Vec<(i32, CString)>,
+    shift: V,
+    /// True for a layout, which can only be read for its details.
+    sheet: bool,
 }
 
 fn import(
@@ -3416,13 +3426,17 @@ fn decode_drawing(
         index: 0,
     };
     if details_only {
-        if sheet {
-            return Err(wide_str!(
-                "Choose a .plan drawing instead of a .layout sheet."
-            ));
-        }
         reader.detail_floors(root)?;
+        let views = reader.floors.iter().map(|floor| {
+            (floor.record.kind() == 79)
+                .then(|| view_key(floor.record))
+                .flatten()
+        });
         return Ok(ImportedDrawing {
+            views: views.collect(),
+            floors: Vec::new(),
+            shift: reader.shift,
+            sheet,
             drawing: reader.plan,
             needs_roof: false,
         });
@@ -3441,7 +3455,16 @@ fn decode_drawing(
         .duplicate()
         .ok_or::<Failure>(wide_str!("The blank drawing template is missing."))?;
     let needs_roof = reader.convert(template)?;
+    let numbers = floor_numbers(root);
+    let floors = reader.floors.iter().filter_map(|floor| {
+        let number = numbers.iter().find(|n| n.0 == floor.record.index)?;
+        Some((number.1, floor.id.clone()))
+    });
     Ok(ImportedDrawing {
+        views: Vec::new(),
+        floors: floors.collect(),
+        shift: reader.shift,
+        sheet,
         drawing: reader.plan,
         needs_roof,
     })
@@ -3450,6 +3473,8 @@ fn decode_drawing(
 struct PlanImport {
     report: PlanImportReport,
     result: Result<json::Owned, Failure>,
+    floors: Vec<(i32, CString)>,
+    shift: V,
 }
 
 impl PlanImport {
@@ -3457,20 +3482,30 @@ impl PlanImport {
     /// The editor thread must own the active catalog and roof services.
     unsafe fn decode(bytes: Result<&[u8], Failure>) -> Self {
         let mut report = blank_report();
+        let mut links = (Vec::new(), V::default());
         let result = bytes.and_then(|data| {
             // SAFETY: the catalog is borrowed for the duration of conversion.
             let library = unsafe { PlanRef::from_raw(scene_library().data) };
             let ImportedDrawing {
                 mut drawing,
                 needs_roof,
+                floors,
+                shift,
+                ..
             } = import(data, &mut report, library)?;
             if needs_roof {
                 rebuild_planes(library, drawing.edit(), c"keep");
                 report.rebuilt_roofs = drawing.view().field(c"roofPlanes").count();
             }
+            links = (floors, shift);
             Ok(drawing)
         });
-        Self { report, result }
+        Self {
+            report,
+            result,
+            floors: links.0,
+            shift: links.1,
+        }
     }
 
     /// # Safety
@@ -3515,6 +3550,8 @@ pub(crate) unsafe fn import_binary_plan(
             PlanImport {
                 report: blank_report(),
                 result: Err(reason),
+                floors: Vec::new(),
+                shift: V::default(),
             }
             .describe(out);
             None
@@ -3529,7 +3566,13 @@ pub(crate) fn read_detail_source(path: &[u16]) -> Result<json::Owned, &'static [
     detail_bytes(&bytes)
 }
 pub(crate) fn detail_bytes(bytes: &[u8]) -> Result<json::Owned, Failure> {
-    decode_drawing(bytes, &mut blank_report(), PlanRef::empty(), true).map(|result| result.drawing)
+    let result = decode_drawing(bytes, &mut blank_report(), PlanRef::empty(), true)?;
+    if result.sheet {
+        return Err(wide_str!(
+            "Choose a .plan drawing instead of a .layout sheet."
+        ));
+    }
+    Ok(result.drawing)
 }
 
 /// # Safety
@@ -3737,11 +3780,11 @@ pub unsafe extern "C" fn binary_plan_summary(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A record of `len` bytes, including its header.
-    fn record(kind: u16, len: usize) -> Vec<u8> {
+    pub(crate) fn record(kind: u16, len: usize) -> Vec<u8> {
         let mut r = vec![0; len];
         r[..2].copy_from_slice(&[0xcd, 0xab]);
         r[2..4].copy_from_slice(&kind.to_le_bytes());
@@ -3749,22 +3792,22 @@ mod tests {
         r
     }
 
-    fn seal(r: &mut [u8]) {
+    pub(crate) fn seal(r: &mut [u8]) {
         let size = r.len() as u32 - 4;
         put(r, 4, size.to_le_bytes());
     }
 
-    fn put<const N: usize>(r: &mut [u8], at: usize, value: [u8; N]) {
+    pub(crate) fn put<const N: usize>(r: &mut [u8], at: usize, value: [u8; N]) {
         r[at..at + N].copy_from_slice(&value);
     }
 
-    fn put_run(r: &mut [u8], at: usize, a: V, dir: V, len: f64) {
+    pub(crate) fn put_run(r: &mut [u8], at: usize, a: V, dir: V, len: f64) {
         for (i, x) in [a.x, -a.y, dir.x, -dir.y, len].into_iter().enumerate() {
             put(r, at + 8 * i, x.to_le_bytes());
         }
     }
 
-    fn counted(s: &str) -> Vec<u8> {
+    pub(crate) fn counted(s: &str) -> Vec<u8> {
         let mut out = (s.len() as u32).to_le_bytes().to_vec();
         out.extend_from_slice(s.as_bytes());
         out.push(0);
@@ -4106,6 +4149,8 @@ mod tests {
         let input = PlanImport {
             report: blank_report(),
             result: Err(too_large()),
+            floors: Vec::new(),
+            shift: V::default(),
         };
         let mut message = [7; SUMMARY_CHARS];
         input.describe(&mut message);
@@ -4173,29 +4218,46 @@ mod tests {
     }
 }
 
+/// Ask for one plan of a project archive and read it.
+///
+/// # Safety
+/// Run on the editor thread. The chooser can run other editor commands.
 pub(crate) unsafe fn project_choice(path: &DrawingPath) -> Option<Vec<u8>> {
-    let Some(index) =
-        crate::floor_import::decode(path, -1).and_then(|b| json::Owned::from_bytes(&b))
-    else {
-        unsafe {
-            notice(wide_ptr!("Could not read this project. Choose an archive up to 512 MB with 1 to 256 plans and at most 8,192 entries."))
-        };
-        return None;
+    use crate::project_import::archive::{Archive, MAX_ENTRY};
+    let fail = |reason: &str| {
+        let text: Vec<u16> = reason.encode_utf16().chain([0]).collect();
+        // SAFETY: the text is terminated and lives until the message closes.
+        unsafe { notice(text.as_ptr().cast_mut()) };
     };
-    let rows = index
-        .view()
-        .children()
-        .enumerate()
-        .map(|(i, entry)| {
-            let size = entry.num(c"size");
-            let full = entry.text(c"name").to_string_lossy();
-            let name = c_string(full.rsplit(['/', '\\']).next().unwrap_or("").to_string());
-            let note = c_string(format!("{:.1} MB   {}", size / 1048576., full));
+    let file = OsString::from_wide(path.units());
+    let mut archive = match Archive::open(std::path::Path::new(&file)) {
+        Ok(archive) => archive,
+        Err(reason) => {
+            fail(reason);
+            return None;
+        }
+    };
+    let plans: Vec<usize> = (0..archive.entries.len())
+        .filter(|&i| archive.entries[i].extension() == "plan")
+        .collect();
+    if plans.is_empty() || plans.len() > 256 {
+        fail("Choose a project with 1 to 256 plans.");
+        return None;
+    }
+    let rows = plans
+        .iter()
+        .map(|&i| {
+            let entry = &archive.entries[i];
+            let name = c_string(entry.leaf().replace('\0', ""));
+            let note = entry.problem.map_or_else(
+                || format!("{:.1} MB   {}", entry.size as f64 / 1048576., entry.path),
+                str::to_owned,
+            );
             ListChoice::new(
                 &name,
-                &note,
+                &c_string(note),
                 i as i32,
-                (16.0..=MAX_BYTES as f64).contains(&size),
+                entry.problem.is_none() && (16..=MAX_ENTRY).contains(&entry.size),
             )
         })
         .collect();
@@ -4208,39 +4270,72 @@ pub(crate) unsafe fn project_choice(path: &DrawingPath) -> Option<Vec<u8>> {
         )
         .show(null_mut())
     };
-    if selected < 0 {
-        return None;
-    }
-    let file = crate::floor_import::decode(path, -2 - selected)
-        .filter(|v| v.len() == index.view().at(selected).num(c"size") as usize);
-    if file.is_none() {
-        unsafe {
-            notice(wide_ptr!(
-                "Could not read the selected plan. Check the project and the 64 MB plan limit."
-            ))
+    let index = usize::try_from(selected).ok()?;
+    match archive.read(index) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            fail(reason);
+            None
         }
     }
-    file
 }
 
-fn attach_views(data: &[u8], library: PlanRef, model: &mut Result<json::Owned, Failure>) -> i32 {
-    let Ok(mut source) = detail_bytes(data) else {
-        return 0;
+/// Add the plan's CAD detail views as reusable details. The count is for
+/// views that could not be converted.
+fn attach_views(
+    data: &[u8],
+    library: PlanRef,
+    model: &mut Result<json::Owned, Failure>,
+) -> (Vec<DetailView>, usize) {
+    let none = (Vec::new(), 0);
+    let mut report = blank_report();
+    let Ok(source) = decode_drawing(data, &mut report, PlanRef::empty(), true) else {
+        return none;
     };
-    let views: Vec<_> = source
+    let (mut drawing, keys) = (source.drawing, source.views);
+    let views: Vec<_> = drawing
         .view()
         .field(c"levels")
         .children()
         .enumerate()
         .filter(|(_, level)| level.flag(c"detailView"))
-        .map(|(i, level)| (i as i32, level.text(c"name").to_owned()))
+        .map(|(i, level)| (i, level.text(c"name").to_owned(), level.id().to_owned()))
         .collect();
-    for (i, title) in views {
-        crate::blocks::collect_detail(library, source.edit(), i, &title, false);
+    let mut details = Vec::new();
+    let mut lost = 0;
+    for (i, name, level) in views {
+        let index = crate::blocks::collect_detail(library, drawing.edit(), i as i32, &name, false);
+        let Some(index) = index else {
+            lost += 1;
+            continue;
+        };
+        // One part before and after the move gives the detail's origin.
+        let plan = drawing.view();
+        let def = plan.field(c"cadBlockDefs").at(index);
+        let on_level = |row: &PlanRef<'_>| row.is(c"levelId", &level);
+        let first = plan.field(c"cadShapes").children().find(on_level);
+        let origin = match first {
+            Some(shape) => sub(
+                shape.field(c"pts").at(0).xy(),
+                def.field(c"shapes").at(0).field(c"pts").at(0).xy(),
+            ),
+            None => plan
+                .field(c"annotations")
+                .children()
+                .find(|row| on_level(row) && row.is(c"kind", c"text"))
+                .map_or(V::default(), |note| {
+                    sub(note.point(c"at"), def.field(c"texts").at(0).point(c"at"))
+                }),
+        };
+        details.push(DetailView {
+            key: keys.get(i).copied().flatten(),
+            id: def.id().to_owned(),
+            name,
+            origin,
+        });
     }
-    let defs = source.view().field(c"cadBlockDefs");
-    if defs.count() == 0 {
-        return 0;
+    if details.is_empty() {
+        return (details, lost);
     }
     let Some(mut draft) = model
         .as_ref()
@@ -4248,22 +4343,22 @@ fn attach_views(data: &[u8], library: PlanRef, model: &mut Result<json::Owned, F
         .and_then(|p| p.view().duplicate())
         .or_else(|| library.field(c"templates").at(0).field(c"plan").duplicate())
     else {
-        return 0;
+        return none;
     };
     draft.edit().default_array(c"cadBlockDefs");
-    for item in defs.children() {
+    for item in drawing.view().field(c"cadBlockDefs").children() {
         let Some(copy) = item.duplicate() else {
-            return 0;
+            return none;
         };
         if !draft.edit().field(c"cadBlockDefs").append_owned(copy) {
-            return 0;
+            return none;
         }
     }
     if draft.view().encode_bounded(32 * 1024 * 1024).is_none() {
-        return 0;
+        return (Vec::new(), lost + details.len());
     }
     *model = Ok(draft);
-    defs.count()
+    (details, lost)
 }
 
 pub(crate) unsafe fn project_drawing(
@@ -4273,7 +4368,7 @@ pub(crate) unsafe fn project_drawing(
     let mut loaded = unsafe { PlanImport::decode(Ok(data)) };
     let library = unsafe { PlanRef::from_raw(scene_library().data) };
     let geometry = loaded.result.is_ok();
-    let details = attach_views(data, library, &mut loaded.result);
+    let details = attach_views(data, library, &mut loaded.result).0.len();
     loaded.describe(out);
     if details > 0 {
         let description = if geometry {
@@ -4291,9 +4386,13 @@ pub(crate) unsafe fn project_drawing(
 }
 
 #[cfg(test)]
+pub(crate) fn sample_model(data: &[u8], library: PlanRef<'_>) -> Option<json::Owned> {
+    import(data, &mut blank_report(), library).ok().map(|d| d.drawing)
+}
+
+#[cfg(test)]
 #[test]
 fn project_import_samples() {
-    use std::os::windows::ffi::OsStrExt;
     let Some(root) = std::env::var_os("HOMECRAFT_TEST_PROJECTS") else {
         return;
     };
@@ -4304,12 +4403,12 @@ fn project_import_samples() {
         if file.extension().is_none_or(|e| e != "caproj") {
             continue;
         }
-        let path = DrawingPath::new(&file.as_os_str().encode_wide().collect::<Vec<_>>()).unwrap();
-        let list = crate::floor_import::decode(&path, -1).unwrap();
-        let list = json::Owned::from_bytes(&list).unwrap();
-        for (i, entry) in list.view().children().enumerate() {
-            let data = crate::floor_import::decode(&path, -2 - i as i32).unwrap();
-            assert_eq!(data.len(), entry.num(c"size") as usize);
+        let mut archive = crate::project_import::archive::Archive::open(&file).unwrap();
+        for i in 0..archive.entries.len() {
+            if archive.entries[i].extension() != "plan" {
+                continue;
+            }
+            let data = archive.read(i).unwrap();
             let plan = detail_bytes(&data)
                 .map_err(|s| String::from_utf16_lossy(s))
                 .unwrap();
@@ -4327,14 +4426,10 @@ fn project_import_samples() {
                 report.walls,
                 full.err().map(String::from_utf16_lossy)
             );
-            if entry
-                .text(c"name")
-                .to_string_lossy()
-                .ends_with("All Details.plan")
-            {
+            if archive.entries[i].leaf().ends_with("All Details.plan") {
                 assert!(shapes > 2500);
                 let mut model = Err(nothing_found());
-                let n = attach_views(&data, library.view(), &mut model);
+                let n = attach_views(&data, library.view(), &mut model).0.len();
                 eprintln!("Converted {n} reusable details");
                 assert!(n >= 20);
                 crate::standards::detail_library::check_detail_transfer(

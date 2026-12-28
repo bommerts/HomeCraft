@@ -174,7 +174,7 @@ unsafe fn editor_font(h: *mut c_void, ed: &InlineEditor) {
 
 /// Global definitions are immutable. Per-drawing entries are owned by
 /// the drawing or the macro dialog's detached list.
-const GLOBAL_MACROS: [(&CStr, &CStr); 11] = [
+pub(crate) const GLOBAL_MACROS: [(&CStr, &CStr); 11] = [
     (c"date", c"Date"),
     (c"date.short", c"Short date"),
     (c"date.long", c"Long date"),
@@ -238,6 +238,17 @@ impl MacroChoices {
             for name in PAGE_MACROS {
                 add(macro_token_text(name), c"Filled in on each printed page");
             }
+            for row in custom.children().filter(|m| m.flag(smart_macros::LIVE)) {
+                let name = row.text(c"name");
+                let taken = PAGE_MACROS
+                    .iter()
+                    .any(|page| page.to_bytes().eq_ignore_ascii_case(name.to_bytes()));
+                if skip == Some(name) || taken || !valid_macro_name(name.to_bytes()) {
+                    continue;
+                }
+                let token = macro_token_text(name);
+                add(token.clone(), &expanded_with(drawing, c"", &token, custom));
+            }
         } else {
             let level = note.map_or(level, |n| n.text(c"levelId"));
             let names = GLOBAL_MACROS
@@ -249,7 +260,8 @@ impl MacroChoices {
                     continue;
                 }
                 let token = macro_token_text(name);
-                let hint = expanded_with(drawing, level, &token, custom);
+                let owner = note.unwrap_or(PlanRef::empty());
+                let hint = expanded_for(drawing, level, &token, custom, owner);
                 add(token, &hint);
             }
         }
@@ -1368,7 +1380,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
     }
 }
 
-const MAX_MACROS: i32 = 1024;
+pub(crate) const MAX_MACROS: i32 = 1024;
 
 // Stage only the text fields. One flat list lets rename_references check
 // the entire size budget before changing either plan or detail notes.
@@ -1421,15 +1433,15 @@ fn commit_annotation_draft(mut drawing: PlanEdit<'_>, updated: PlanRef<'_>) {
     }
 }
 
-struct MacroBook {
-    macros: json::Owned,
+pub(crate) struct MacroBook {
+    pub(crate) macros: json::Owned,
     original: u64,
     annotations: Option<(u64, json::Owned)>,
-    dirty: bool,
+    pub(crate) dirty: bool,
 }
 
 impl MacroBook {
-    fn read(drawing: PlanRef<'_>) -> Option<Self> {
+    pub(crate) fn read(drawing: PlanRef<'_>) -> Option<Self> {
         let source = drawing.settings().field(c"textMacros");
         if source.count() > MAX_MACROS {
             return None;
@@ -1447,7 +1459,7 @@ impl MacroBook {
         })
     }
 
-    fn known(&self, skip: Option<i32>, name: &CStr) -> bool {
+    pub(crate) fn known(&self, skip: Option<i32>, name: &CStr) -> bool {
         GLOBAL_MACROS.iter().any(|&(key, _)| key == name)
             || self
                 .macros
@@ -1476,7 +1488,7 @@ impl MacroBook {
         }
     }
 
-    fn draft(&self, command: i32, selected: Option<i32>) -> Option<MacroDraft> {
+    pub(crate) fn draft(&self, command: i32, selected: Option<i32>) -> Option<MacroDraft> {
         let list = self.macros.view();
         if command != 16 && list.count() >= MAX_MACROS {
             return None;
@@ -1500,7 +1512,7 @@ impl MacroBook {
         })
     }
 
-    fn save(
+    pub(crate) fn save(
         &mut self,
         drawing: PlanRef<'_>,
         draft: &MacroDraft,
@@ -1536,7 +1548,7 @@ impl MacroBook {
         Some(index)
     }
 
-    fn commit(self, mut drawing: PlanEdit<'_>) -> bool {
+    pub(crate) fn commit(self, mut drawing: PlanEdit<'_>) -> bool {
         let settings = drawing.view().settings();
         if !self.dirty
             || settings.kind() != OBJECT
@@ -1566,13 +1578,13 @@ impl MacroBook {
     }
 }
 
-struct MacroDraft {
-    item: json::Owned,
-    index: Option<i32>,
-    duplicate: bool,
+pub(crate) struct MacroDraft {
+    pub(crate) item: json::Owned,
+    pub(crate) index: Option<i32>,
+    pub(crate) duplicate: bool,
 }
 
-fn checked_macro_name(text: &[u16]) -> Option<CString> {
+pub(crate) fn checked_macro_name(text: &[u16]) -> Option<CString> {
     let start = text.iter().position(|&c| !wide_space(c))?;
     let end = text.iter().rposition(|&c| !wide_space(c))? + 1;
     let name = String::from_utf16(&text[start..end]).ok()?;
@@ -1645,6 +1657,13 @@ impl MacroEditor {
         let Some(value) = read_note_value(window, c"") else {
             return;
         };
+        if self.draft.item.view().flag(smart_macros::LIVE) {
+            if let Some(error) = smart_macros::problem(&value.to_string_lossy()) {
+                window.child_text(17, &dialog_label(&error));
+                window.focus_edit(16, false);
+                return;
+            }
+        }
         if !window.is_live() || !self.mark.current() {
             window.end(false);
             return;

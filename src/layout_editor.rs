@@ -5151,6 +5151,8 @@ unsafe fn paint_sheet(e: &mut SheetEditor, target: *mut c_void, mut rect: tagREC
         if e.closed.get() {
             return;
         }
+        let frame = frame_of(e.layout.view(), e.page_view());
+        crate::redlines::draw_on_sheet(dc, e.page_view().id(), frame, e.sheet, false);
         if let Some(mut state) = unsafe { gdi::SavedDc::save(dc) } {
             unsafe { overlay(e, &mut state) };
         }
@@ -6562,6 +6564,33 @@ pub unsafe extern "C" fn show_layout_page(page_id: *mut i8) -> bool {
 /// of any layout or browser data that might be replaced during activation.
 pub(crate) unsafe fn open_sheet_key(key: &std::ffi::CStr) -> bool {
     unsafe { present_sheet(key, None, None) }
+}
+
+/// Center part of the open sheet, given by two corners in paper inches.
+/// # Safety
+/// Run on the editor thread after opening the sheet, with no borrow of it.
+pub(crate) unsafe fn center_sheet(a: V, b: V) {
+    let Some(host) = workspace_state::<SheetHost>(workspace_find(SHEETS)) else {
+        return;
+    };
+    unsafe {
+        host.update(|e| {
+            let Some(rect) = e.window().and_then(|window| window.child_client(25)) else {
+                return;
+            };
+            let frame = frame_of(e.layout.view(), e.page_view());
+            let fit = fit_density(rect, frame);
+            // Show at least six inches of paper around a small item.
+            let span = v((b.x - a.x).max(6.), (b.y - a.y).max(6.));
+            let scale = 0.7 * (f64::from(rect.right) / span.x).min(f64::from(rect.bottom) / span.y);
+            e.zoom = clamp(scale, fit, 600.) / fit;
+            let middle = mul(add(a, b), 0.5);
+            e.offset = mul(sub(v(frame.w * 0.5, frame.h * 0.5), middle), fit * e.zoom);
+            if let Some(window) = e.window() {
+                window.invalidate_child(25);
+            }
+        })
+    };
 }
 
 #[test]

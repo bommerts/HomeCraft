@@ -1007,7 +1007,7 @@ impl<'a> PlacementContext<'a> {
 // Use the same placement result for the plan, 3D preview and final edit.
 // Only native callers take ownership of a detached JSON root.
 impl PlacementContext<'_> {
-    fn draft(
+    pub(crate) fn draft(
         self,
         item: PlanRef<'_>,
         pos: V,
@@ -1094,7 +1094,7 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
     draft.map_or(null_mut(), |draft| draft.row.into_raw())
 }
 
-fn commit_placement(
+pub(crate) fn commit_placement(
     mut plan: PlanEdit<'_>,
     lib: PlanRef<'_>,
     draft: PlacementDraft,

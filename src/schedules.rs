@@ -639,6 +639,44 @@ unsafe fn current_table(
     table
 }
 
+/// Every row the drawing's own schedule shows, with the full set of fields
+/// and the marks it prints. Similar rows are not merged any further.
+pub(crate) fn schedule_records(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    key: &CStr,
+    sum: bool,
+) -> json::Owned {
+    let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
+    let (rows, _) = schedule_rows_in(library, drawing, key, sum);
+    let spec = drawing.field(c"scheduleSpecs").field(key);
+    let all = available_columns(drawing, def, rows.item().view(), true);
+    let mut shown = filtered_rows(rows.item(), all.item(), spec, &mut false);
+    let sort = spec.text(c"sortBy");
+    if !sort.is_empty() {
+        sort_table(&mut shown, sort, spec.flag(c"sortDesc"));
+    }
+    let renumber = !spec.field(c"prefix").is_null() || !spec.field(c"start").is_null();
+    let mut result = json::Owned::empty_array();
+    let mut out = result.edit();
+    for (i, row) in shown.iter().enumerate() {
+        let Some(copy) = row.duplicate().into_owned() else {
+            break;
+        };
+        out.append_owned(copy);
+        if renumber {
+            let mut row = out.at(i as i32);
+            let mark = [c"mark", c"no"]
+                .into_iter()
+                .find(|mark| row.view().has(mark));
+            if let Some(mark) = mark {
+                row.set_text(mark, custom_mark(spec, i).text());
+            }
+        }
+    }
+    result
+}
+
 /// # Safety
 /// Called on the editor thread with readable input trees and a
 /// terminated ID. The caller takes ownership of the result.

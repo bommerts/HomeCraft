@@ -933,6 +933,24 @@ pub(crate) fn picture_from_file(
     limit: i32,
     average: bool,
 ) -> Option<(json::Owned, u32)> {
+    read_picture(path, limit, average, false)
+}
+
+/// Pictures without transparency become JPEG images, which take much less
+/// room in a plan when a whole project is imported.
+pub(crate) fn compact_picture_from_file(
+    path: &DrawingPath,
+    limit: i32,
+) -> Option<(json::Owned, u32)> {
+    read_picture(path, limit, true, true)
+}
+
+fn read_picture(
+    path: &DrawingPath,
+    limit: i32,
+    average: bool,
+    compact: bool,
+) -> Option<(json::Owned, u32)> {
     if path.is_empty() || !(1..=4096).contains(&limit) {
         return None;
     }
@@ -947,6 +965,9 @@ pub(crate) fn picture_from_file(
     let (w, h) = (image.width, image.height);
     let mut spec = ImageSpec::new(w, h, PlanRef::empty())?;
     spec.alpha = true;
+    if compact && image.pixels.iter().all(|&pixel| pixel >> 24 == 255) {
+        (spec.alpha, spec.format, spec.quality) = (false, Format::Jpeg, 85.);
+    }
     let mut rows = MemoryRows::new(bgra_bytes(&image.pixels), w, h)?;
     let mut data = json::Owned::empty_object();
     if !embed_picture(data.edit(), &factory, spec, &mut rows) {
@@ -1479,6 +1500,21 @@ pub(crate) fn finish_pattern(material: PlanRef<'_>) -> json::Owned {
     }
     let mut result = json::Owned::empty_object();
     let mut pattern = result.edit();
+    if let Some((kind, size, offset)) = crate::material_generator::line_pattern(material) {
+        pattern.set_text(c"type", kind);
+        pattern.set_number(c"width", round(size.x * 1000.) / 1000.);
+        pattern.set_number(c"height", round(size.y * 1000.) / 1000.);
+        if kind == c"grid-offset" {
+            pattern.set_number(c"rowOffset", offset);
+        }
+        if material.num(c"angle") != 0. {
+            pattern.set_number(c"angle", material.num(c"angle"));
+        }
+        if (0..2).any(|i| material_component(material, c"offset", i, 0.) != 0.) {
+            pattern.copy_field(material, c"offset");
+        }
+        return result;
+    }
     let params = material.field(c"textureParams");
     let units = |key: &CStr, fallback: f64| clamp(round(params.number(key, fallback)), 1., 1024.);
     let tw = material_component(material, c"tile", 0, 48.);
@@ -2507,6 +2543,37 @@ impl TextureImage {
         Self::allocate(side, side, true)
     }
 
+    pub(crate) fn sized(width: i32, height: i32) -> Option<Self> {
+        Self::allocate(width, height, true)
+    }
+
+    /// Stretch a smaller relief picture over the color pixels. A missing or
+    /// damaged one leaves the relief to follow the colors, as in any photo.
+    fn add_relief(&mut self, source: &DecodedPicture) {
+        let (w, h) = (self.width, self.height);
+        let levels: Vec<u8> = source.pixels.iter().map(|&c| (c >> 8) as u8).collect();
+        // SAFETY: the private vector has one level for every decoded pixel.
+        let Some(grid) = (unsafe { Texels::from_raw(levels.as_ptr(), source.width, source.height) })
+            .filter(|grid| grid.data.len() == levels.len())
+        else {
+            return;
+        };
+        let count = w as usize * h as usize;
+        // SAFETY: calloc initializes the whole buffer. The image frees it.
+        let Some(values) = std::ptr::NonNull::new(unsafe { calloc(count, 1) }.cast::<u8>()) else {
+            return;
+        };
+        let out = unsafe { std::slice::from_raw_parts_mut(values.as_ptr(), count) };
+        for (i, level) in out.iter_mut().enumerate() {
+            let uv = v(
+                (f64::from(i as i32 % w) + 0.5) / f64::from(w),
+                (f64::from(i as i32 / w) + 0.5) / f64::from(h),
+            );
+            *level = (grid.height(uv) * 255. + 0.5) as u8;
+        }
+        self.relief = Some(values);
+    }
+
     pub(crate) fn buffers(&mut self) -> (&mut [u32], Option<&mut [u8]>) {
         let n = self.width as usize * self.height as usize;
         // SAFETY: allocate initialized exactly n values per allocation.
@@ -2569,6 +2636,10 @@ pub(crate) fn prepare_texture(
         return false;
     }
     if !linework {
+        if definition.text(c"texture") == crate::material_generator::DRAFT_TEXTURE {
+            return crate::material_generator::texture(definition, pixels, map.tint)
+                .is_some_and(|image| image.install(map));
+        }
         if let Some(id) = picture_id(definition) {
             let mut asset = source.field(c"textures").find_id(id);
             if asset.is_null() && source.is(c"id", id) && source.has(c"dataUrl") {
@@ -2577,7 +2648,9 @@ pub(crate) fn prepare_texture(
             map.width = 0;
             map.height = 0;
             let Some(decoded) = decode_asset(asset, pixels) else {
-                return false;
+                // Generator settings can redraw a picture that was lost.
+                return crate::material_generator::texture(definition, pixels, map.tint)
+                    .is_some_and(|image| image.install(map));
             };
             let Some(mut image) = TextureImage::allocate(decoded.width, decoded.height, false)
             else {
@@ -2589,6 +2662,12 @@ pub(crate) fn prepare_texture(
             }
             for (out, pixel) in colors.iter_mut().zip(decoded.pixels) {
                 *out = (pixel & 0xff000000) | rgb_times(pixel, map.tint);
+            }
+            let relief = asset.text(c"reliefUrl").to_bytes();
+            if !relief.is_empty() {
+                if let Some(relief) = decode_url(relief, pixels.min(512)) {
+                    image.add_relief(&relief);
+                }
             }
             return image.install(map);
         }

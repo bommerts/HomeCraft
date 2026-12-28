@@ -423,6 +423,9 @@ fn room_row(
     let type_ = tag.text(c"type");
     let exterior = kind == c"exterior";
     let open = kind == c"open-below";
+    if !tag.id().is_empty() {
+        r.set_text(c"_id", tag.id());
+    }
     r.set_text(c"name", src.room_name(tag));
     r.set_text(c"floor", l.text(c"name"));
     if type_ != c"unspecified" {
@@ -590,8 +593,10 @@ fn furniture_rows(src: Source<'_>, l: PlanRef<'_>, faces: &DetectedFaces, rows: 
 }
 
 /// Expand macros and put the whole note on one line.
-fn note_line(src: Source<'_>, level: &CStr, text: &CStr) -> CString {
-    let mut bytes = expanded_text(src.plan.view(), level, text).into_bytes();
+fn note_line(src: Source<'_>, level: &CStr, note: PlanRef<'_>) -> CString {
+    let plan = src.plan.view();
+    let macros = plan.settings().field(c"textMacros");
+    let mut bytes = expanded_for(plan, level, note.text(c"text"), macros, note).into_bytes();
     for b in &mut bytes {
         if matches!(b, b'\n' | b'\r') {
             *b = b' ';
@@ -622,7 +627,7 @@ fn notes_for_level(
         let next = f64::from(rows.view().count() + 1);
         let mut r = rows.append_object();
         r.set_number(c"no", numbers.number(o.id(), next));
-        r.set_text(c"note", &note_line(src, l.id(), o.text(c"text")));
+        r.set_text(c"note", &note_line(src, l.id(), o));
         r.set_text(c"floor", l.text(c"name"));
         r.set_text(c"room", src.room_at_label(faces, o.point(c"at")));
     }
@@ -1640,6 +1645,22 @@ pub(crate) unsafe fn schedule_rows_for(drawing: PlanRef<'_>, key: &CStr) -> (Sch
         )
     };
     let rows = build_rows(source, key, sum_openings(prefs), &mut limited);
+    (rows, limited)
+}
+
+/// The same rows without reading the editor's catalog or preferences.
+pub(crate) fn schedule_rows_in(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    key: &CStr,
+    sum: bool,
+) -> (ScheduleTree, bool) {
+    let mut limited = false;
+    let source = Source {
+        plan: PlanItem::from_view(drawing),
+        catalog: library,
+    };
+    let rows = build_rows(source, key, sum, &mut limited);
     (rows, limited)
 }
 

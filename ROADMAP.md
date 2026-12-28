@@ -53,6 +53,7 @@ Completed and planned features for HomeCraft. See the
 - [x] Materials and colors: paint, flooring, tile, siding, roofing, countertops (procedural textures)
 - [x] A "material painter" for clicking any surface to apply a material (component, object, room and plan scopes)
 - [x] Texture library, with the option to import your own
+- [x] Material Generator for seamless wood, masonry, stone and tile
 
 ### Electrical, plumbing and HVAC
 
@@ -78,6 +79,8 @@ Completed and planned features for HomeCraft. See the
 - [x] Layers and layer sets to control what shows on each drawing
 - [x] Door, window, room, cabinet, electrical and fixture schedules
 - [x] Export to PDF
+- [x] PDF redline manager with linked sheets and correction tracking
+- [x] Smart macros that follow live sizes in notes and labels
 
 ### Site and landscape
 
@@ -89,20 +92,25 @@ Completed and planned features for HomeCraft. See the
 
 - [x] Materials lists (lumber, drywall, roofing and so on)
 - [x] Cost estimating from those lists, with CSV and Excel export
+- [x] Priced materials list import with line-by-line review, and subtotals by category, floor, supplier or accounting code
+- [x] Wall insulation calculator with printable summaries
 
 ### File formats
 
 - [x] DWG and DXF import and export (DWG through the free ODA File Converter)
 - [x] OBJ, glTF, STL, COLLADA (for SketchUp) and USDZ export for 3D
 - [x] IFC import and export for other building-design software
+- [x] Whole `.caproj` project import, with a summary of unsupported content
+- [x] Local design assistant that proposes changes for review
 - [x] Plan templates and saved default settings
 
 ### Selling the app
 
 - [x] Saved user preferences, such as feet-and-inches or metric units
+- [x] A Windows installer and automatic update checks
 
 ## Still to do
 
-- [ ] A Windows installer and auto-updates
+- [ ] Read pictures, PDFs and more CAD shapes placed on imported layout pages, and apply imported materials to surfaces
 - [ ] Float side windows and toolbars (they dock left or right today)
 - [ ] Verify DWG conversion with the ODA File Converter installed, and IFC files in Revit/ArchiCAD

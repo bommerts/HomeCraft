@@ -10,9 +10,10 @@ portable ZIP and run **HomeCraft.exe**.
 [![HomeCraft showing the Two-Story Starter in 3D beside its labeled first-floor plan](docs/screenshots/overview.png)](docs/screenshots/overview.png)
 
 **Open a `.plan` or `.caproj` file.** Choose **File > Open Plan**
-or drop the file onto the window. For a project archive, choose the plan
-you want to import. Review the summary, then save a new `.house` file. HomeCraft leaves the original untouched. Import support
-is [partial](#limits-and-operational-caps).
+or drop the file onto the window. For a project archive, bring in the
+[whole project](#bring-in-a-whole-chief-project) or choose one plan. Review
+the summary, then save a new `.house` file. HomeCraft leaves the original
+untouched. Import support is [partial](#limits-and-operational-caps).
 
 HomeCraft is a native Windows desktop application written in Rust.
 See the [roadmap](ROADMAP.md) and [interface reference](docs/UI-REFERENCE.md).
@@ -93,8 +94,8 @@ To package the installer, run `ISCC.exe HomeCraft.iss` with Inno Setup 6
 after building. The installer goes in `release` and uses the version from
 **HomeCraft.exe**.
 
-Use `.\build.ps1 -Test` to build and run the Rust unit tests (1,800+ tests)
-and the **house** (192,000+ checks) and **shell** (25,700+ checks)
+Use `.\build.ps1 -Test` to build and run the Rust unit tests (2,100+ tests)
+and the **house** (3,180,000+ checks) and **shell** (300,000+ checks)
 regression suites. These suites exercise the plan model, geometry,
 importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
@@ -179,6 +180,18 @@ edited in this plan or duplicated. A User Catalog material opens its saved
 definition. Right-click to see the available copy and save commands.
 Use the preview pane to rotate and zoom an object.
 
+### Make a wood, masonry or tile material
+
+Choose **3D > Materials > Material Generator**. Pick a wood, masonry, stone or
+tile preset, then adjust its layout, sizes, joints and colors. The preview
+updates as you work, and the pattern repeats without a visible seam at real
+size. Apply the result to your selection, paint with it or save it to your
+User Catalog.
+
+To change a generated material, run Material Generator again and choose
+**Edit**. Every surface that uses it updates. The live 3D view does not show
+raised texture. Path traced images do.
+
 ### Bring in a workspace
 
 Choose **Customize > Import Workspace**. Select a Chief Architect hotkey
@@ -186,7 +199,10 @@ XML, `.toolbar` configuration, macro JSON, or a CSV, TSV or JSON export.
 A ZIP can combine these. If it has several versions of a file type, choose
 one for this workspace. Open project drawings separately.
 
-Review the ready and skipped rows. Use **Map Tool** to assign a shortcut
+Review the ready and skipped rows. If an imported shortcut clashes with one
+of yours, HomeCraft asks which to keep. A **Released** row shows a built-in
+shortcut that the imported one replaces. Nothing changes until you use the
+workspace. Use **Map Tool** to assign a shortcut
 or button to a different HomeCraft command, or **Skip Row** to leave it
 out. Unknown commands, duplicate buttons and conflicting keys can be
 skipped. Confirm, then open **Customize > Workspaces**, select the saved
@@ -194,11 +210,11 @@ workspace and choose **Use**. Supported toolbar groups take the accepted
 buttons in file order. Check the result before relying on your shortcuts.
 
 Text macros go into the current drawing in one undo step. Existing macros
-are preserved. HomeCraft reads text, references and selected measurement
-expressions without running Ruby. Check the converted values. Supply named
-values such as `width` in inches or `schedule.FLR02` in the plan's text
-macros if referenced. These values do not follow object or schedule edits
-automatically.
+are preserved. HomeCraft never runs Ruby or other scripts. Macros it
+understands become live [Smart Macros](#text-that-follows-your-plan). The rest
+are listed with the reason, including long scripts and properties HomeCraft
+does not have. Some need a value typed in once, such as `schedule.FLR02`. Check
+the converted text.
 
 Example CSV using HomeCraft command IDs
 
@@ -224,6 +240,41 @@ JSON exports can use the same names and IDs
 The importer reads up to 2,048 entries and 4 MB of text. ZIPs can have up to
 512 entries and 64 MB on disk, with up to 2 MB per text file.
 
+### Bring in a whole Chief project
+
+Choose **File > Import > Import Chief Project** and select a `.caproj`. The
+list shows every plan, layout, picture and document, with a reason for
+anything that cannot be used. Skip what you do not need, then choose a
+folder.
+
+- Each readable plan becomes its own `.house` file with its named CAD
+  details.
+- Layout pages become sheets with their paper size, names, CAD, text and
+  linked views. A view that cannot be read becomes a labeled empty frame.
+- Pictures become project materials. DXF and DWG drawings become reusable
+  details. PDF and CSV files are copied beside the plans.
+- A text summary records what came in, what was skipped and what is missing.
+
+The original archive stays unchanged, and existing files are replaced only
+if you agree. Pictures and PDFs placed on layout pages, some CAD shapes and
+layout line styles are not read. Materials are not applied to surfaces. Check
+each sheet against the original.
+
+### Track PDF markups
+
+Choose **CAD > Redline Manager** and add one or more review PDFs. HomeCraft
+lists the lines, ink, text callouts, rectangles and circles drawn on them.
+The PDFs stay unchanged.
+
+1. Link a PDF page to a layout sheet, or place it on a floor by matching two
+   points. HomeCraft suggests sheets with matching numbers or names.
+2. Choose **Go To** to open the sheet or floor centered on the markup.
+3. Set a status, note, assignee and completion date. Print the correction
+   list or export it as CSV.
+
+Adding a newer version of the same PDF keeps the status of each markup.
+Markups print with your sheets only if you ask.
+
 ### Reuse named CAD details
 
 Open **CAD > Detail Browser** and import a `.plan` or `.caproj`. Choose
@@ -232,6 +283,18 @@ available. The Detail Browser skips duplicates with identical content.
 Review the imported shapes and notes. Each selected view can
 contain up to 4,096 items. Verify scale, text placement and linework
 against the original. Use DXF for geometry the importer cannot read.
+
+### Text that follows your plan
+
+Choose **CAD > Text > Smart Macros** to show current sizes, framing, room,
+schedule and project values in your text. Pick a value, name it, then insert
+it into the selected text. The text updates when the plan changes, on plans,
+sheets, prints and DXF exports.
+
+A deleted object shows `[missing object]`, and macros that refer to each
+other in a loop show `[circular macro]`. Schedule values use the printed mark,
+so check them after renumbering. Text on a layout sheet needs a chosen object,
+schedule or project value.
 
 ### Create a floor plan from a PDF or image
 
@@ -255,8 +318,9 @@ is 64 MB. No drawing is sent to an online service by HomeCraft.
 
 ### Optional local design assistant connection
 
-A compatible MCP client can propose geometry from an image or PDF you give
-that client. Check its privacy settings before sharing project files.
+A compatible MCP client can look at a drawing you share and propose changes.
+It can also propose geometry from an image or PDF you give that client.
+Check its privacy settings before sharing project files.
 Configure a local stdio server with the full path to HomeCraft.exe and the
 argument `--mcp`. For example, replace the path below with your own.
 
@@ -271,7 +335,23 @@ argument `--mcp`. For example, replace the path below with your own.
 }
 ~~~
 
-Ask the client to use `validate_floor_plan` to check dimensions, openings
+**Edit an open drawing.** Choose **Tools > Review Assistant Changes** and
+share the drawing or only the current floor. The assistant can then list,
+measure and preview items, search materials and the library, and suggest
+edits, additions, deletions and finishes. Return to the same menu to compare
+before and after pictures and accept or skip each change. One Undo reverses
+them all. Nothing in your drawing changes until you accept it.
+
+Nothing is shared until you choose it. File names, project information,
+pictures, prices and layouts are left out. The copy stays in your private app
+data folder, is limited to 8 MB and expires after 24 hours. Choose **Stop
+sharing** to remove it sooner. Your assistant may send what it reads to its
+own service.
+
+The assistant cannot edit curved walls, joined window units or sloped wall
+heights, or delete rooms.
+
+**Start a new floor plan.** Ask the client to use `validate_floor_plan` to check dimensions, openings
 and room labels, then `preview_floor_plan` for a PNG of the proposed walls,
 openings and room locations. Review the preview and warnings before using
 `propose_floor_plan` to save a draft. Coordinates are inches,
@@ -295,8 +375,7 @@ works as a standalone .hcplan file.
 
 Each successful proposal replaces one local file, up to 1 MB, at
 `%LOCALAPPDATA%/HomeCraft/Latest.hcplan`. Use **File > Create Floor Plan
-from PDF or Image > Review latest local proposal** to inspect it. The
-client cannot edit an open plan through these tools.
+from PDF or Image > Review latest local proposal** to inspect it.
 
 ### Reuse a detail in another project
 
@@ -523,6 +602,18 @@ A classic preset is also available in Preferences.
 - **Materials lists and estimating**: **Tools > Materials and Costs** computes
   whole-project, floor, room or selection takeoffs with editable rates,
   master list sync, markup, tax, waste factors and CSV export.
+- **Priced materials lists**: **Tools > Materials List > Import Priced
+  Materials List** reads a CSV with quantities and prices and shows every line
+  for review. Update the plan, the Master List or both. Imported lines can
+  replace calculated lines, update only their prices, or be added. Importing
+  the same file again updates its lines, so nothing is counted twice. See
+  subtotals by category, floor, supplier or accounting code. **Full estimate
+  CSV** exports every column, ready to edit and import again.
+- **Wall insulation**: **Tools > Wall Insulation Calculator** estimates a
+  wall's effective R, RSI and U-value from its layers and framing. Start from
+  20 common walls or choose **Use Wall**, then save, print or attach the
+  result to a wall type. Steel stud results are approximate. This is a
+  calculation aid, not a code compliance finding.
 - **CAD, BIM and 3D exchange**:
   - **DXF / DWG**: Import ASCII DXF (points, lines, polylines, arcs, circles,
     ellipses, text) and convert selected lines to walls; export 2D/3D DXF in
@@ -550,7 +641,8 @@ A classic preset is also available in Preferences.
     openings, floors, rooms, cabinets, fixtures, devices, roofs and common
     stairs) and capped at 64 MiB, 250,000 binary records, 5,000 source walls
     and 16,000 floor items. A `.caproj` can contain up to 8,192 archive
-    entries and 256 plans within 512 MiB. Only the selected plan is read.
+    entries within 512 MiB. A whole project import reads up to 32 plans, 128
+    sheets and 1,024 pictures.
   - DWG conversion uses AutoCAD 2018 format with a 3-minute timeout and 32 MiB
     limit; automated tests use a converter stand-in rather than the external
     ODA binary.
@@ -559,6 +651,11 @@ A classic preset is also available in Preferences.
     may be simplified or omitted.
   - DXF import handles up to 10,000 entities, 100,000 polyline vertices and
     2,048 converted wall segments.
+- **Redlines and estimates**: A plan holds up to 32 marked-up PDFs (64 MB
+  each) and 4,000 markups. Encrypted PDFs cannot be read. Page pictures are
+  gray and need the original PDF. A priced list can be up to 4 MB, with up to
+  3,000 imported and manual lines per plan. A plan keeps up to 64 saved
+  insulation assemblies.
 - **Rendering, PDF and exports**:
   - Still renders accept up to 1,000,000 triangles and 16 million pixels;
     videos support even dimensions up to 1920 x 1080, 60 fps, 5 minutes and
@@ -588,8 +685,8 @@ cover startup, editing, 3D navigation, memory use and build times.
 | `src/walls.rs`, `openings.rs`, `rooms.rs`, `levels.rs`, `stairs.rs`, `roofs.rs`, `foundations.rs`, `framing.rs`, `decks.rs`, `railings.rs` | Architectural building systems and structural framing |
 | `src/cabinets.rs`, `counters.rs`, `fixtures.rs`, `moldings.rs`, `electrical.rs`, `lighting.rs`, `mep.rs`, `site.rs`, `terrain.rs`, `plants.rs` | Interiors, MEP, site, terrain and landscaping |
 | `src/scene.rs`, `view3d.rs`, `render.rs`, `shadows.rs`, `solar.rs`, `effects.rs`, `textures.rs`, `walkthrough.rs`, `movie.rs`, `vr.rs` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
-| `src/layout.rs`, `layout_editor.rs`, `sheets.rs`, `pdf.rs`, `schedules.rs`, `materials_list.rs`, `estimate.rs` | Layout sheets, PDF/print output, schedules and cost estimating |
-| `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `binary_plan.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `legacy.rs` | CAD, BIM, binary plan, 3D mesh, image and legacy Electron data exchange |
+| `src/layout.rs`, `layout_editor.rs`, `sheets.rs`, `pdf.rs`, `schedules.rs`, `materials_list.rs`, `estimate.rs`, `price_import.rs`, `insulation.rs` | Layout sheets, PDF/print output, schedules and cost estimating |
+| `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `binary_plan.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `project_import.rs`, `pdf_read.rs`, `redlines.rs`, `legacy.rs` | CAD, BIM, binary plan, 3D mesh, image and legacy Electron data exchange |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
 | `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
 | `native/tests.c`, `shell_tests.c`, `*.h` | Regression tests for the editor and Windows interface |

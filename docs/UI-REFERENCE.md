@@ -255,6 +255,7 @@ object or edit handle opens Help on that topic [M p.33].
 | Import Picture… | MISSING (cheap: image as a scalable CAD underlay object) |
 | Import 3D Symbol… | MISSING (cheap: three.js OBJ/GLTF loaders into a library object) |
 | Import Texture as Material… | → `materials.import` (OURS) |
+| Import Chief Project… | → `file.importProject` (OURS: every plan, layout and picture in a `.caproj`) |
 | Import Backdrop… | MISSING (skip) |
 | Import Metafile… · Import Line Styles… · Import Patterns… | MISSING (skip) |
 | Terrain Data… | → `site.importTerrainData` (CSV, TXT, XYZ and P,N,E,Z,D points) |
@@ -496,10 +497,12 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Marker | → `marker` (Point Marker, Test Boring, Level Line; Label (OURS) → `label`) |
 | Text Line with Arrow | → `arrow` (the same tool also appears under Lines) |
 | Note · Leader Line · Note Type Management · Text Macro Management | → `note`, `leader-line`, `annotate.noteTypes`, `annotate.textMacros` (Tools > Schedules > Place Note Schedule → `note-schedule`, the table placed in the plan; Tools > Schedules > Note Schedule → `schedules.note` lists the same Notes in the Schedules dialog) |
+| Smart Macros… | → `annotate.smartMacros` (OURS: text that follows live sizes) |
 | ——— North Pointer | → `north-arrow` |
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |
 | CAD Block Management | → `cad.blockManagement` (rename, insert); the Edit Toolbar has Make CAD Block `cad.makeBlock` and Explode CAD Block `cad.explodeBlock` |
+| Redline Manager… | → `cad.redlines` (OURS: import PDF markups, link pages, track corrections) |
 | CAD Detail Management | `cad.detailManagement` creates, loads, edits, duplicates and places shared details |
 | Detail Designations | `cad.detailDesignations` sets floor-specific wording for shared annotations |
 | Create Detail Sheet | `cad.detailSheet` arranges details on a grid or in a section |
@@ -542,6 +545,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Calculate Materials for Room | | → `estimating.room` |
 | ——— Master List… | | → `estimating.prices` |
 | Materials List Management… | | → `estimating.settings` |
+| Import Priced Materials List… | | → `estimating.importPriced` (OURS) |
 | Materials List Polyline · Structural Member Reporting | | MISSING (skip) |
 | **Layout ▸** Page Up | **Shift+N** [M p.1417] | → `layout.prevSheet` |
 | Page Down | **Shift+M** [M p.1417] | → `layout.nextSheet` |
@@ -560,6 +564,8 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | **Screen Capture ▸** Capture View | | MISSING (cheap: copy the active canvas to the clipboard) |
 | Symbol ▸ · Plan Database ▸ · Loan Calculator · Time Tracker ▸ · Ruby Console | | MISSING (skip) |
 | Project Information… | | MISSING (cheap: plan metadata dialog, used by title-block macros) |
+| Wall Insulation Calculator… | | → `tools.wallInsulation` (OURS) |
+| Review Assistant Changes… | | → `tools.assistantReview` (OURS: share a drawing, review proposals) |
 | ——— **Toolbars and Hotkeys ▸** Customize Toolbars… | | MISSING (skip v1) |
 | Customize Hotkeys… | | MISSING (cheap: §5 keymap editor) |
 | Create Hotkey List | | → `help.keys` |
@@ -612,6 +618,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Material Painter ▸ Blend Colors With Materials | | → `materials.blend` (makes "<texture>--PAINTED: <colour>" plan materials) |
 | **Materials ▸** Plan Materials… | | → `materials.planMaterials` |
 | Materials ▸ Define New Material… | | → `materials.new` |
+| Materials ▸ Material Generator… | | → `materials.generator` (OURS) |
 | Materials ▸ Adjust Material Definition… | | → tool `paint-adjust` (`materials.edit` starts it; own scoping mode, Plan by default) |
 | Materials ▸ Replace Material in Plan… | | → `materials.replace` (OURS alias) |
 | Materials ▸ Remove Unused Textures… | | → `materials.purgeTextures` (OURS) |

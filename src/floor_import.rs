@@ -1,7 +1,7 @@
 //! A raster or local client proposes geometry. Only the review dialog commits it.
 use crate::*;
 use std::ffi::{CStr, CString, OsString};
-use std::io::{BufRead, Read, Write};
+use std::io::Read;
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
     process::CommandExt,
@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
     let file = OsString::from_wide(path.units());
     let metadata = std::fs::metadata(&file).ok()?;
-    if !metadata.is_file() || metadata.len() > (if page < 0 { 512 } else { 64 }) * 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
         return None;
     }
     let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
@@ -30,9 +30,7 @@ pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
         .env("HOMECRAFT_INPUT", file)
         .env(
             "HOMECRAFT_MODE",
-            if page < 0 {
-                "project"
-            } else if page == 0 {
+            if page == 0 {
                 "workspace"
             } else {
                 "raster"
@@ -44,9 +42,7 @@ pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let limit = if page < 0 {
-        64 * 1024 * 1024
-    } else if page == 0 {
+    let limit = if page == 0 {
         26 * 1024 * 1024
     } else {
         2048 * 2048 + 8
@@ -297,18 +293,11 @@ struct Proposal {
     lines: Vec<Line>,
     rooms: Vec<(V, CString)>,
 }
-const MAX_BYTES: usize = 1024 * 1024;
-fn staging() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("HomeCraft")
-            .join("Latest.hcplan"),
-    )
-}
-fn units_of(p: &std::path::Path) -> Vec<u16> {
+pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+pub(crate) fn units_of(p: &std::path::Path) -> Vec<u16> {
     p.as_os_str().encode_wide().collect()
 }
-fn only(node: PlanRef, keys: &[&CStr]) -> bool {
+pub(crate) fn only(node: PlanRef, keys: &[&CStr]) -> bool {
     node.kind() == OBJECT
         && node
             .children()
@@ -563,135 +552,59 @@ fn tool(name: &str, desc: &str) -> String {
         r#"{{"name":"{name}","description":"{desc} Use wall centerlines in inches, x right and y down. Offset is the opening center from the wall start. Put one optional label inside each closed room.","inputSchema":{SCHEMA}}}"#
     )
 }
-fn rpc(bytes: &[u8], destination: Option<&std::path::Path>) -> Option<String> {
-    let error = |id: &str, n: i32, msg: &str| {
-        Some(format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{n},"message":"{msg}"}}}}"#
-        ))
-    };
-    let Some(parsed) = json::Owned::from_bytes(bytes) else {
-        return error("null", -32700, "Parse error");
-    };
-    let root = parsed.view();
-    if !root.is(c"jsonrpc", c"2.0") || root.text(c"method").is_empty() {
-        return error("null", -32600, "Invalid request");
-    }
-    if !root.has(c"id") {
-        return None;
-    }
-    let id = root.field(c"id");
-    if !matches!(id.kind(), NUMBER | STRING) {
-        return error("null", -32600, "Invalid id");
-    }
-    let id = id.encode_bounded(4096)?;
-    let id = std::str::from_utf8(id.as_bytes()).ok()?;
-    let args = root.field(c"params");
-    let result = match root.text(c"method").to_bytes() {
-        b"initialize" => format!(
-            r#"{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"HomeCraft","version":"{}"}}}}"#,
-            env!("CARGO_PKG_VERSION")
-        ),
-        b"ping" => "{}".to_string(),
-        b"tools/list" => format!(
-            r#"{{"tools":[{},{},{}]}}"#,
-            tool("preview_floor_plan","Return a PNG with wall lengths, closed room areas and label checks. No files are written."),
-            tool(
-                "validate_floor_plan",
-                "Check the sizes and placement of proposed walls and openings without saving."
-            ),
-            tool(
-                "propose_floor_plan",
-                "Replace the latest local proposal for review in HomeCraft. No drawing is changed."
-            )
-        ),
-        b"tools/call" => {
-            let preview=args.is(c"name",c"preview_floor_plan");
-            let save = match args.text(c"name").to_bytes() {
-                b"validate_floor_plan"|b"preview_floor_plan" => false,
-                b"propose_floor_plan" => true,
-                _ => return error(id, -32602, "Unknown tool"),
-            };
-            let data = args.field(c"arguments");
-            let mut summary=String::new();
-            let mut image=String::new();
-            let (failed, msg) = match Proposal::parse(data).and_then(|p|{
-                summary=p.inspect()?;
-                if preview{
-                    let png=p.preview_png().ok_or("Could not render preview.")?;
-                    image=format!(r#",{{"type":"image","mimeType":"image/png","data":"{}"}}"#,png.to_string_lossy());
-                    summary+=" Orange doors, blue windows and green label positions.";
-                }
-                Ok(p)
-            }) {
-                Err(s) => (true, s.to_string()),
-                Ok(_)
-                    if save
-                        && !destination.is_some_and(|p| {
-                            p.parent()
-                                .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-                                && save_json(&units_of(p), data, MAX_BYTES)
-                        }) =>
-                {
-                    (true, "Could not write the local proposal.".into())
-                }
-                Ok(p) => (
-                    false,
-                    format!(
-                        "{} walls, {} openings, {} labels. {}",
-                        p.lines.len(),
-                        p.lines.iter().map(|l| l.gaps.len()).sum::<usize>(),
-                        p.rooms.len(),
-                        if save {
-                            "Review the latest proposal in File > Create Floor Plan from PDF or Image."
-                        } else {
-                            "Dimensions checked. Review closing walls and labels in HomeCraft."
-                        }
-                    ),
-                ),
-            };
-            format!(r#"{{"content":[{{"type":"text","text":"{msg} {summary}"}}{image}],"isError":{failed}}}"#)
-        }
-        _ => return error(id, -32601, "Method not found"),
-    };
-    Some(format!(
-        r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#
-    ))
-}
-fn serve(
-    mut input: impl BufRead,
-    mut output: impl Write,
-    dest: Option<&std::path::Path>,
-) -> std::io::Result<()> {
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        if input
-            .by_ref()
-            .take(MAX_BYTES as u64 + 1)
-            .read_until(b'\n', &mut buf)?
-            == 0
-            || buf.len() > MAX_BYTES
-        {
-            return Ok(());
-        }
-        if let Some(reply) = rpc(&buf, dest) {
-            writeln!(output, "{reply}")?;
-            output.flush()?
-        }
-    }
-}
-pub fn serve_design_agent() -> i32 {
-    i32::from(
-        serve(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            staging().as_deref(),
-        )
-        .is_err(),
-    )
+pub(crate) fn plan_tools() -> String {
+    [
+        tool("preview_floor_plan","Return a PNG with wall lengths, closed room areas and label checks. No files are written."),
+        tool("validate_floor_plan","Check the sizes and placement of proposed walls and openings without saving."),
+        tool("propose_floor_plan","Replace the latest local proposal for review in HomeCraft. No drawing is changed."),
+    ]
+    .join(",")
 }
 
-fn wide(s: &str) -> Vec<u16> {
+/// Run one of the floor plan tools. The reply is the text and an optional
+/// base64 PNG, or the reason the proposal was turned down.
+pub(crate) fn plan_tool(
+    name: &str,
+    data: PlanRef,
+    destination: Option<&std::path::Path>,
+) -> Option<Result<(String, Option<String>), String>> {
+    let (preview, save) = match name {
+        "validate_floor_plan" => (false, false),
+        "preview_floor_plan" => (true, false),
+        "propose_floor_plan" => (false, true),
+        _ => return None,
+    };
+    let run = || -> Result<(String, Option<String>), String> {
+        let p = Proposal::parse(data)?;
+        let mut summary = p.inspect()?;
+        let mut image = None;
+        if preview {
+            let png = p.preview_png().ok_or("Could not render preview.")?;
+            image = Some(png.to_string_lossy().into_owned());
+            summary += " Orange doors, blue windows and green label positions.";
+        }
+        if save
+            && !destination.is_some_and(|p| crate::assistant::save_private(p, data, MAX_BYTES))
+        {
+            return Err("Could not write the local proposal.".into());
+        }
+        let text = format!(
+            "{} walls, {} openings, {} labels. {} {summary}",
+            p.lines.len(),
+            p.lines.iter().map(|l| l.gaps.len()).sum::<usize>(),
+            p.rooms.len(),
+            if save {
+                "Review the latest proposal in File > Create Floor Plan from PDF or Image."
+            } else {
+                "Dimensions checked. Review closing walls and labels in HomeCraft."
+            }
+        );
+        Ok((text, image))
+    };
+    Some(run())
+}
+
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 struct Review {
@@ -1093,7 +1006,7 @@ unsafe fn run() -> Result<(), &'static str> {
         return Err("Use a new plan or an empty floor so existing walls stay intact.");
     }
     let mut path = None;
-    if let Some(file) = staging().filter(|p| p.is_file()) {
+    if let Some(file) = crate::assistant::latest_plan().filter(|p| p.is_file()) {
         let prompt = ChoicePrompt::new(
             wide_str!("Create Floor Plan"),
             vec![
@@ -1281,19 +1194,6 @@ mod tests {
         assert!(p.build(draft.view(), 0, library.view()).is_err());
     }
     #[test]
-    fn sample_agent_preview() {
-        let input=br#"{"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"name":"preview_floor_plan","arguments":{"walls":[{"x1":0,"y1":0,"x2":120,"y2":0},{"x1":120,"y1":0,"x2":120,"y2":120},{"x1":120,"y1":120,"x2":0,"y2":120},{"x1":0,"y1":120,"x2":0,"y2":0}]}}}"#;
-        let response = rpc(input, None).unwrap();
-        let json = json::Owned::from_bytes(response.as_bytes()).unwrap();
-        let content = json.view().field(c"result").field(c"content");
-        assert!(content
-            .at(0)
-            .text(c"text")
-            .to_string_lossy()
-            .contains("Closed rooms 1"));
-        assert!(content.at(1).text(c"data").to_bytes().starts_with(b"iVBOR"));
-    }
-    #[test]
     fn rejects_bad_proposals() {
         for walls in [
             r#"{"x1":1}"#,
@@ -1304,37 +1204,5 @@ mod tests {
                 json::Owned::from_bytes(format!(r#"{{"walls":[{walls}]}}"#).as_bytes()).unwrap();
             assert!(Proposal::parse(json.view()).is_err());
         }
-    }
-    #[test]
-    fn local_stdio_only_stages_the_proposal() {
-        let input=br#"{"jsonrpc":"2.0","method":"initialize","id":1}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","method":"tools/list","id":"list"}
-{"jsonrpc":"2.0","method":"tools/call","params":{"name":"propose_floor_plan","arguments":{"walls":[{"x1":0,"y1":0,"x2":72,"y2":0}]}},"id":2}
-{"jsonrpc":"2.0","method":"tools/call","params":{"name":"propose_floor_plan","arguments":{"walls":[]}},"id":3}
-"#;
-        let path =
-            std::env::temp_dir().join(format!("homecraft-{}-stdio.hcplan", std::process::id()));
-        let mut out = vec![];
-        serve(input.as_slice(), &mut out, Some(&path)).unwrap();
-        let text = std::str::from_utf8(&out).unwrap();
-        let replies: Vec<_> = text
-            .lines()
-            .map(|s| json::Owned::from_bytes(s.as_bytes()).expect(s))
-            .collect();
-        assert_eq!(replies.len(), 4);
-        assert_eq!(replies[1].view().text(c"id"), c"list");
-        assert_eq!(
-            replies[1].view().field(c"result").field(c"tools").count(),
-            3
-        );
-        assert!(
-            !replies[2].view().field(c"result").flag(c"isError"),
-            "{text}"
-        );
-        assert!(replies[3].view().field(c"result").flag(c"isError"));
-        let saved = read_bounded_json(&units_of(&path), MAX_BYTES).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(Proposal::parse(saved.view()).unwrap().lines.len(), 1);
     }
 }

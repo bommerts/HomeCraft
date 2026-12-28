@@ -503,6 +503,67 @@ pub(crate) unsafe fn choose_file(
     Some(path)
 }
 
+/// The file window reads this to allow choosing several files.
+pub static CHOOSE_SEVERAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const CHOSEN_FILES: usize = 100;
+
+/// Several files come back as their folder and then each name, separated
+/// by nulls. A single file comes back as one full path.
+fn chosen_files(list: &[u16]) -> Vec<DrawingPath> {
+    let mut parts = list.split(|&unit| unit == 0).take_while(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return vec![];
+    };
+    let names: Vec<_> = parts.take(CHOSEN_FILES).collect();
+    if names.is_empty() {
+        return DrawingPath::new(first).into_iter().collect();
+    }
+    let slash = u16::from(b'\\');
+    let folder = first.strip_suffix(&[slash]).unwrap_or(first);
+    names
+        .into_iter()
+        .filter_map(|name| DrawingPath::new(&[folder, &[slash][..], name].concat()))
+        .collect()
+}
+
+/// # Safety
+/// The same as choose_file, but to open one or more files.
+pub(crate) unsafe fn choose_files(ext: &str, filter: &str) -> Vec<DrawingPath> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut ext = wide_z(ext);
+    let mut filter = wide_z(filter);
+    let mut list = vec![0; DRAWING_PATH_UNITS];
+    let _dialog = EditorGuard::enter();
+    CHOOSE_SEVERAL.store(true, Relaxed);
+    let chosen = native_file(
+        list.as_mut_ptr(),
+        false,
+        ext.as_mut_ptr(),
+        filter.as_mut_ptr(),
+    );
+    CHOOSE_SEVERAL.store(false, Relaxed);
+    if chosen {
+        chosen_files(&list)
+    } else {
+        vec![]
+    }
+}
+
+#[test]
+fn chosen_files_come_as_one_path_or_a_folder_and_names() {
+    let read = |text: &str| -> Vec<String> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let paths = chosen_files(&units);
+        paths.iter().map(|p| String::from_utf16_lossy(p.units())).collect()
+    };
+    assert_eq!(read("C:\\a\\one.pdf\0\0"), ["C:\\a\\one.pdf"]);
+    let two = ["C:\\a\\one.pdf", "C:\\a\\two.pdf"];
+    assert_eq!(read("C:\\a\0one.pdf\0two.pdf\0\0old text"), two);
+    assert_eq!(read("C:\\\0one.pdf\0two.pdf\0\0"), ["C:\\one.pdf", "C:\\two.pdf"]);
+    assert!(read("\0\0").is_empty());
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn select_file(
     path: *mut u16,
@@ -1199,6 +1260,22 @@ impl FileAction {
         if path.is_empty() {
             return false;
         }
+        if path.has_extension(".caproj") {
+            // Read the choice, then import into files of its own before the
+            // open drawing is asked about or replaced.
+            match unsafe { crate::project_import::whole_project() } {
+                Some(true) => {
+                    let Some(plan) = (unsafe { crate::project_import::import_project(path) })
+                    else {
+                        return false;
+                    };
+                    return unsafe { self.proceed() }
+                        && unsafe { self.replace(read_json_file(plan.units()), &plan, false) };
+                }
+                Some(false) => {}
+                None => return false,
+            }
+        }
         if path.has_extension(".plan")
             || path.has_extension(".caproj")
             || path.has_extension(".ifc")
@@ -1273,7 +1350,7 @@ struct FileStage<'a> {
     pending: bool,
 }
 
-fn install_file(from: &DrawingPath, to: &DrawingPath, replace: bool) -> bool {
+pub(crate) fn install_file(from: &DrawingPath, to: &DrawingPath, replace: bool) -> bool {
     const WRITE_THROUGH: u32 = 8;
     const REPLACE: u32 = 1;
     let flags = WRITE_THROUGH | if replace { REPLACE } else { 0 };
@@ -1401,7 +1478,9 @@ impl<'a> StagedFile<'a> {
         let path = staged_path(target)?;
         // SAFETY: a terminated path and mode, with exclusive creation.
         // A pre-existing stage never comes under this guard's ownership.
-        let stream = std::ptr::NonNull::new(unsafe { _wfopen(path.as_ptr(), wide_ptr!("wbx")) })?;
+        // "N" keeps the handle out of helper processes started meanwhile.
+        // One that held it would block the move into place.
+        let stream = std::ptr::NonNull::new(unsafe { _wfopen(path.as_ptr(), wide_ptr!("wbxN")) })?;
         Some(Self {
             writer: StageWriter(Some(stream)),
             file: FileStage {
@@ -1465,7 +1544,7 @@ pub unsafe extern "C" fn saving(path: *mut u16, temp: *mut u16) -> *mut c_void {
     if !saving_name(path, temp) {
         return null_mut();
     }
-    _wfopen(temp, wide_ptr!("wbx"))
+    _wfopen(temp, wide_ptr!("wbxN"))
 }
 
 #[no_mangle]
@@ -1620,7 +1699,10 @@ fn quoted_cell(data: &[u8]) -> Vec<u8> {
     let mut cell = Vec::with_capacity(data.len() + 3);
     cell.push(b'"');
     // Preserve spreadsheet formula escaping, including leading tab or CR.
-    if data.first().is_some_and(|c| b"=+-@\t\r".contains(c)) {
+    // Text that already starts with apostrophes gets one more, so reading
+    // the file back removes exactly the one added here.
+    let quotes = data.iter().take_while(|&&c| c == b'\'').count();
+    if data.get(quotes).is_some_and(|c| b"=+-@\t\r".contains(c)) {
         cell.push(b'\'');
     }
     for &ch in data {
@@ -2095,4 +2177,27 @@ mod tests {
         assert_eq!(quoted_cell(b"=1+1"), b"\"'=1+1\"");
         assert_eq!(quoted_cell(b"\tx"), b"\"'\tx\"");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_helper_process_does_not_hold_a_file_being_saved() {
+    let name = std::env::temp_dir().join(format!("oa-helper-{}.txt", std::process::id()));
+    let units: Vec<u16> = name.to_str().unwrap().encode_utf16().collect();
+    let path = DrawingPath::new(&units).unwrap();
+    let file = StagedFile::create(&path).unwrap();
+    let mut helper = std::process::Command::new("ping")
+        .args(["-n", "10", "127.0.0.1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let saved = file.write_all(b"plan");
+    let running = helper.try_wait().unwrap().is_none();
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    assert!(running && saved);
+    assert_eq!(std::fs::read(&name).unwrap(), b"plan");
+    std::fs::remove_file(&name).unwrap();
 }

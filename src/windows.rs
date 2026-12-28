@@ -1950,7 +1950,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.2.1\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.2.2\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the
@@ -2154,6 +2154,7 @@ fn cancel_sequence(ed: Editor) {
 fn sequence_key(ed: Editor, press: KeyPress) -> bool {
     let mut seq = SEQUENCE.get();
     if !press.plain()
+        || press.shift
         || walker_view()
         || ed.typing()
         || ed.drag() != 0
@@ -2193,6 +2194,14 @@ fn sequence_key(ed: Editor, press: KeyPress) -> bool {
     if command != 0 {
         run_command(command);
         return true;
+    }
+    if seq.used > 1 {
+        // This key does not continue the sequence. Finish the shorter
+        // shortcut that was waiting, then start again from this key.
+        if seq.fallback != 0 {
+            run_command(seq.fallback);
+        }
+        return !messages_ready() || !input_ready() || sequence_key(ed, press);
     }
     false
 }
