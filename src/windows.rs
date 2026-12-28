@@ -4060,7 +4060,7 @@ fn start_desktop(path: &DrawingPath) {
     // editor borrow held across it.
     unsafe { recovery_dialog(true) };
     if input_ready() {
-        updates::clear_installer();
+        updates::clear_installer_on_startup();
         if CheckSource::Startup.enabled(ed) {
             schedule_update(ed.main(), UpdateState::Waiting(CheckSource::Startup), 3000);
         } else {

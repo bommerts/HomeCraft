@@ -95,6 +95,35 @@ pub fn clear_installer() {
     }
 }
 
+/// Remove a leftover cached installer at startup, retrying briefly if Setup is still exiting.
+pub fn clear_installer_on_startup() {
+    if let Some(path) = cache_path() {
+        clear_installer_file(path);
+    }
+}
+
+fn clear_installer_file(path: PathBuf) {
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+            let _ = std::thread::Builder::new()
+                .name("HomeCraft update cleanup".into())
+                .spawn(move || {
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        match fs::remove_file(&path) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => {}
+                        }
+                    }
+                });
+        }
+        Err(_) => {}
+    }
+}
+
 pub fn check() -> Option<CheckResult> {
     let mut data = Vec::new();
     get("api.github.com", LATEST, 512 * 1024, |chunk| {
@@ -111,7 +140,7 @@ impl Update {
         } else {
             ""
         };
-        format!("HomeCraft {} is available. You have {CURRENT}.\n\nDownload and install the update? {wait}HomeCraft will ask you to save any changes before it closes. Setup installs HomeCraft for your Windows account and leaves portable copies unchanged.\0", self.version)
+        format!("HomeCraft {} is available. You have {CURRENT}.\n\nDownload and install the update? {wait}HomeCraft will ask you to save any changes, install the update, and reopen automatically. Portable copies stay unchanged.\0", self.version)
             .encode_utf16().collect()
     }
 
@@ -158,9 +187,24 @@ pub struct Installer {
     file: Option<File>,
 }
 
+fn launch_args(pid: u32) -> [String; 6] {
+    [
+        "/VERYSILENT".to_owned(),
+        "/NORESTART".to_owned(),
+        "/SP-".to_owned(),
+        "/CLOSEAPPLICATIONS".to_owned(),
+        format!("/WAITPID={pid}"),
+        "/RELAUNCH=1".to_owned(),
+    ]
+}
+
 impl Installer {
     pub fn launch(mut self) -> bool {
-        if std::process::Command::new(&self.path).spawn().is_err() {
+        if std::process::Command::new(&self.path)
+            .args(launch_args(std::process::id()))
+            .spawn()
+            .is_err()
+        {
             return false;
         }
         // Setup may still need its own file until it exits. Clean up at next startup.
@@ -413,5 +457,33 @@ mod tests {
                 .unwrap();
         assert_eq!(sha256(&b"abc"[..]), Some(expected));
         assert_ne!(sha256(&b"abcd"[..]), Some(expected));
+    }
+
+    #[test]
+    fn installer_launches_silently_and_reopens_after_current_process_exits() {
+        let args = launch_args(4242);
+        assert_eq!(
+            args,
+            [
+                "/VERYSILENT",
+                "/NORESTART",
+                "/SP-",
+                "/CLOSEAPPLICATIONS",
+                "/WAITPID=4242",
+                "/RELAUNCH=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_installer_file_removes_cached_file_and_ignores_missing() {
+        let path = std::env::temp_dir().join(format!(
+            "homecraft-update-test-{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&path, b"setup").unwrap();
+        clear_installer_file(path.clone());
+        assert!(!path.exists());
+        clear_installer_file(path);
     }
 }

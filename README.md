@@ -58,10 +58,11 @@ In **General**, **Check for updates on startup** and **Check for updates daily**
 are independent. Both are on by default. If you previously turned off automatic
 checks, both stay off. Daily checks run every 24 hours while HomeCraft is open.
 
-Choose **Yes** to download the Windows installer. HomeCraft checks its size
-and SHA-256 checksum, then asks about unsaved changes before starting Setup.
-Canceling the save prompt cancels the update. Setup installs HomeCraft for
-your Windows account. Portable copies stay unchanged.
+Choose **Yes** to download the Windows update. HomeCraft checks its size
+and SHA-256 checksum, asks about unsaved changes, installs the update
+silently, and reopens automatically. Canceling the save prompt cancels the
+update. Setup installs HomeCraft for your Windows account. Portable copies
+stay unchanged.
 
 HomeCraft keeps at most one installer (128 MiB maximum) and removes it on
 the next startup.
