@@ -709,7 +709,7 @@ fn read_bitmap(
 }
 
 /// Windows' base64 data URLs use standard padding and no line breaks.
-fn data_url(prefix: &[u8], bytes: &[u8]) -> Option<std::ffi::CString> {
+pub(crate) fn data_url(prefix: &[u8], bytes: &[u8]) -> Option<std::ffi::CString> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
         return None;

@@ -939,6 +939,30 @@ impl<'a> ShortcutMap<'a> {
         c""
     }
 
+    fn sequence(self, prefix: &[u8]) -> (bool, i32) {
+        let mut longer = false;
+        let mut exact = 0;
+        for list in self.custom().children() {
+            let Some(id) = list.key() else { continue };
+            for key in list.children() {
+                let bytes = key.as_text().to_bytes();
+                if bytes.len() < 4 || bytes.get(1) != Some(&b',') || !bytes.starts_with(prefix) {
+                    continue;
+                }
+                let action = self.library.field(c"actions").find_id(id);
+                if action.is_null() || !allowed(action, self.view) {
+                    continue;
+                }
+                if bytes.len() > prefix.len() {
+                    longer = true
+                } else {
+                    exact = command_for(self.library, id.to_bytes())
+                }
+            }
+        }
+        (longer, exact)
+    }
+
     fn resolve(self, token: &CStr, mut selected_cad: impl FnMut() -> bool) -> i32 {
         let actions = self.library.field(c"actions");
         let custom = self.custom();
@@ -1207,6 +1231,27 @@ impl KeyToken {
     }
 
     fn parse(input: &[u8]) -> Option<Self> {
+        if input.len() > 1 && input.contains(&b',') && !input.ends_with(b"+,") {
+            let mut keys = Self([0; 64]);
+            let mut n = 0;
+            for part in input.split(|b| *b == b',') {
+                let key = part.trim_ascii();
+                if n >= 3
+                    || key.len() != 1
+                    || !key[0].is_ascii_alphanumeric()
+                    || n == 0 && !key[0].is_ascii_alphabetic()
+                {
+                    return None;
+                }
+                if n > 0 {
+                    keys.0[n * 3 - 2] = b',';
+                    keys.0[n * 3 - 1] = b' ';
+                }
+                keys.0[n * 3] = key[0].to_ascii_uppercase();
+                n += 1;
+            }
+            return Some(keys);
+        }
         let mut bytes = [0; 84];
         let mut used = 0;
         for &byte in input {
@@ -1367,6 +1412,22 @@ pub unsafe extern "C" fn shortcut_token(view: i32, token: *mut i8) -> i32 {
             view,
         )
         .resolve(CStr::from_ptr(token), || cad_selected(app().sel.get()))
+    }
+}
+
+/// Resolve a custom two- or three-stroke shortcut on the editor thread.
+pub fn shortcut_sequence(prefix: &[u8]) -> (bool, i32) {
+    if !editor_available() {
+        return (false, 0);
+    }
+    unsafe {
+        read_shortcuts(|map, _| {
+            ShortcutMap {
+                view: shortcut_context(),
+                ..map
+            }
+            .sequence(prefix)
+        })
     }
 }
 
@@ -1976,7 +2037,7 @@ unsafe fn edit_shortcut(window: DialogWindow<'_>, row: &KeyRow, item: &EditableK
     while window.is_live() && unsafe { inspect_settings(&raw mut ui) } && window.is_live() {
         let Some(assign) = parse_keys(data.view().text(c"keys")) else {
             unsafe {
-                native_prompt(window.handle, wide_ptr!("Enter up to four keys, such as Ctrl+Shift+M or F10. Separate choices with | or leave the field empty."), wide_ptr!("Keyboard Shortcuts"), 48);
+                native_prompt(window.handle, wide_ptr!("Use Ctrl+Shift+M, F10 or a sequence like W, A. Separate up to four keys or sequences with | or leave empty."), wide_ptr!("Keyboard Shortcuts"), 48);
             }
             continue;
         };
@@ -3576,6 +3637,23 @@ mod shortcut_map_tests {
         for code in [i32::MIN, -1, 256, i32::MAX] {
             assert!(KeyToken::physical(code, true, false, false).is_none());
         }
+    }
+
+    #[test]
+    fn ordered_sequences_require_complete_strokes() {
+        let lib =
+            json::Owned::from_bytes(br#"{"actions":[{"id":"wall","category":"tool"}]}"#).unwrap();
+        let mut prefs = json::Owned::empty_object();
+        let keys = parse_keys(c"w,a|W, B, 2").unwrap();
+        KeyChange::Assign(c"wall", &keys).apply(prefs.edit());
+        let map = ShortcutMap::new(lib.view(), prefs.view(), PLAN_VIEW);
+        assert_eq!(map.sequence(b"W"), (true, 0));
+        assert_eq!(map.sequence(b"W, B"), (true, 0));
+        assert_eq!(map.sequence(b"W, A"), (false, EXTERIOR));
+        assert_eq!(map.sequence(b"W, B, 2"), (false, EXTERIOR));
+        assert_eq!(map.sequence(b"W, C"), (false, 0));
+        assert!(parse_keys(c"W,,B").is_none());
+        assert!(parse_keys(c"A,B,C,D").is_none());
     }
 
     #[test]

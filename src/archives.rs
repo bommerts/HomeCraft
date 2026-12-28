@@ -274,7 +274,10 @@ pub(crate) fn target_allowed(path: &[u16]) -> bool {
     while let [rest @ .., 32 | 46] = base {
         base = rest;
     }
-    !base.is_empty() && !name.contains(&58) && !has_suffix(base, ".plan")
+    !base.is_empty()
+        && !name.contains(&58)
+        && !has_suffix(base, ".plan")
+        && !has_suffix(base, ".caproj")
 }
 
 #[no_mangle]
@@ -367,9 +370,11 @@ impl DrawingPath {
 }
 
 fn drawing_path(path: &[u16]) -> bool {
-    [".house", ".plan", ".json", ".ifc", ".dxf", ".dwg"]
-        .iter()
-        .any(|end| has_suffix(path, end))
+    [
+        ".house", ".plan", ".caproj", ".json", ".ifc", ".dxf", ".dwg",
+    ]
+    .iter()
+    .any(|end| has_suffix(path, end))
 }
 
 /// # Safety

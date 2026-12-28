@@ -12,7 +12,7 @@ use std::io::Read;
 use std::ops::{Deref, Range};
 use std::os::windows::ffi::OsStringExt;
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 250_000;
 const MAX_WALLS: usize = 5000;
 const MAX_FLOORS: usize = 256;
@@ -1746,11 +1746,16 @@ impl<'a> BinaryPlanReader<'a> {
     }
 
     fn rich_text(&mut self, floor: usize, r: Record) -> bool {
-        let pos = r.pair(50);
-        let height = r.real(82);
+        let at = if self.report.version == 4122 && r.len() >= 349 && r.run(301).is_some() {
+            301
+        } else {
+            50
+        };
+        let pos = r.pair(at);
+        let height = r.real(at + 32);
         if !within(pos, 100_000.0)
             || !between(height, 0.001, 5000.0)
-            || !between(r.real(90), 0.001, 5000.0)
+            || !between(r.real(at + 40), 0.001, 5000.0)
         {
             return false;
         }
@@ -1899,15 +1904,67 @@ fn usable_jpeg(data: &[u8]) -> bool {
 }
 
 /// The outline of a drawing record, relative to the new origin.
+// X18 stores the segment count after the pen data. Curved segments
+// have a longer payload. Never connect unrelated or discontinuous runs.
+fn view_chain(r: Record, shift: V) -> Option<Vec<V>> {
+    let count = r.long(623);
+    if !(1..=8192).contains(&count) || r.len() < 627 + 90 * count as i32 {
+        return None;
+    }
+    let mut offset = 627;
+    let mut points = Vec::with_capacity(count as usize + 1);
+    for i in 0..count {
+        if r.word(offset) != 31 {
+            return None;
+        }
+        let run = r.run(offset + 44)?;
+        if run.len <= 0.
+            || points
+                .last()
+                .is_some_and(|p| dist(*p, sub(run.start, shift)) > 0.01)
+        {
+            return None;
+        }
+        if i == 0 {
+            points.push(sub(run.start, shift));
+        }
+        points.push(sub(run.end(), shift));
+        if i + 1 < count {
+            offset += [90, 142].into_iter().find(|delta| {
+                let next = offset + delta;
+                r.word(next) == 31
+                    && r.run(next + 44)
+                        .is_some_and(|s| dist(s.start, run.end()) <= 0.01)
+            })?;
+        }
+    }
+    Some(points)
+}
+
 fn cad_points(r: Record, closed: bool, shift: V) -> Option<Vec<V>> {
+    if r.kind() == 31 && matches!(r.len(), 96 | 394) {
+        if let Some(run) = r.run(50).filter(|s| s.len > 0.) {
+            return Some(vec![sub(run.start, shift), sub(run.end(), shift)]);
+        }
+    }
+    if r.kind() == 48 && r.word(627) == 31 {
+        if let Some(points) = view_chain(r, shift) {
+            return Some(points);
+        }
+    }
     match r.kind() {
         67 => {
             let q = r.pair(95);
             return within(q, 100_000.0).then(|| vec![sub(q, shift)]);
         }
         33 | 75 => {
-            let run = r.run(50)?;
-            let width = r.real(90);
+            let offset = if r.kind() == 33 && r.len() == 294 {
+                246
+            } else {
+                50
+            };
+            let run = r.run(offset)?;
+            let width = r.real(offset + 40);
             if !within(run.start, 100_000.0) || run.len <= 0.0 || !between(width, 0.001, 100_000.0)
             {
                 return None;
@@ -3036,7 +3093,14 @@ impl<'a> BinaryPlanReader<'a> {
         self.plan
             .edit()
             .replace(c"levels", json::Owned::empty_array());
-        for record in file.children().filter(|r| r.kind() == 30) {
+        let floors = || file.children().filter(|r| r.kind() == 30);
+        let views = floors().flat_map(|f| f.children()).filter(|view| {
+            view.kind() == 79
+                && view
+                    .children()
+                    .any(|r| matches!(r.kind(), 25 | 31 | 33 | 48 | 52 | 320))
+        });
+        for record in floors().chain(views) {
             if self.floors.len() >= MAX_FLOORS {
                 return Err(too_large());
             }
@@ -3059,7 +3123,15 @@ impl<'a> BinaryPlanReader<'a> {
         }
         self.levels();
         for floor in 0..self.floors.len() {
-            for r in self.floors[floor].record.children() {
+            let record = self.floors[floor].record;
+            if record.kind() == 79 {
+                let name = detail_view_name(record)
+                    .unwrap_or_else(|| c_string(format!("Detail view {}", floor + 1)));
+                let mut level = self.plan.edit().into_field(c"levels").into_at(floor as i32);
+                level.set_text(c"name", &name);
+                level.set_flag(c"detailView", true);
+            }
+            for r in record.children() {
                 if !matches!(r.kind(), 25 | 31 | 33 | 48 | 52 | 67 | 75 | 320) {
                     continue;
                 }
@@ -3068,6 +3140,14 @@ impl<'a> BinaryPlanReader<'a> {
                     return Err(too_large());
                 }
                 match r.kind() {
+                    25 if self.report.version == 4122 && r.len() > 420 => {
+                        let pos = r.pair(246);
+                        if within(pos, 100_000.) {
+                            if let Some(text) = r.string(419, 4096).or_else(|| labels(r, 388).1) {
+                                self.note(floor, pos, text, 0.);
+                            }
+                        }
+                    }
                     25 => {
                         let pos = r.pair(50);
                         let layer = r.long(42) as i32;
@@ -3136,6 +3216,36 @@ impl<'a> BinaryPlanReader<'a> {
             && self.pitch.is_finite()
             && !self.walls.is_empty())
     }
+}
+
+// A counted view title precedes the layer-set name. Look only at
+// the header, so text from a child annotation cannot become the title.
+fn detail_view_name(r: Record) -> Option<CString> {
+    let end = r
+        .first()
+        .map_or(r.len(), |child| r.offset(Some(child)))
+        .min(1800);
+    let mut candidates = Vec::new();
+    for offset in 8..end {
+        let Some(name) = r.string(offset, 240) else {
+            continue;
+        };
+        let tail = offset + 5 + name.to_bytes().len() as i32;
+        if tail > end || name.to_bytes().len() < 2 {
+            continue;
+        }
+        if offset >= 12 && r.long(offset - 4) == u32::MAX && offset < 650 {
+            return Some(c_string(name.to_string_lossy().trim().to_string()));
+        }
+        if r.string(tail + 33, 256).is_some() || r.string(tail + 32, 256).is_some() {
+            candidates.push((offset, name))
+        }
+    }
+    let (_, name) = candidates
+        .iter()
+        .find(|(offset, _)| *offset >= 300)
+        .or_else(|| candidates.last())?;
+    Some(c_string(name.to_string_lossy().trim().to_string()))
 }
 
 /* File header */
@@ -3399,17 +3509,27 @@ pub(crate) unsafe fn import_binary_plan(
     path: &[u16],
     out: &mut [u16; SUMMARY_CHARS],
 ) -> Option<json::Owned> {
-    let loaded = unsafe { PlanImport::from_file(path) };
-    loaded.describe(out);
-    loaded.result.ok()
+    match read_file(OsString::from_wide(path)) {
+        Ok(data) => unsafe { project_drawing(&data, out) },
+        Err(reason) => {
+            PlanImport {
+                report: blank_report(),
+                result: Err(reason),
+            }
+            .describe(out);
+            None
+        }
+    }
 }
 
 /// Read a private draft with just floor CAD and text. No scene, roof
 /// rebuild or change to the open document is needed.
 pub(crate) fn read_detail_source(path: &[u16]) -> Result<json::Owned, &'static [u16]> {
     let bytes = read_file(OsString::from_wide(path))?;
-    decode_drawing(&bytes, &mut blank_report(), PlanRef::empty(), true)
-        .map(|result| result.drawing)
+    detail_bytes(&bytes)
+}
+pub(crate) fn detail_bytes(bytes: &[u8]) -> Result<json::Owned, Failure> {
+    decode_drawing(bytes, &mut blank_report(), PlanRef::empty(), true).map(|result| result.drawing)
 }
 
 /// # Safety
@@ -3863,7 +3983,8 @@ mod tests {
         file.extend(floor);
         for version in [2994u32, 3589, 3810] {
             put(&mut file, 2, version.to_le_bytes());
-            let parsed = decode_drawing(&file, &mut blank_report(), PlanRef::empty(), true).unwrap();
+            let parsed =
+                decode_drawing(&file, &mut blank_report(), PlanRef::empty(), true).unwrap();
             assert!(!parsed.needs_roof);
             let plan = parsed.drawing.view();
             assert!(plan.field(c"walls").is_null());
@@ -3877,6 +3998,31 @@ mod tests {
         }
         file.pop();
         assert!(decode_drawing(&file, &mut blank_report(), PlanRef::empty(), true).is_err());
+    }
+
+    #[test]
+    fn named_detail_view_keeps_its_own_linework() {
+        let mut line = record(31, 360);
+        put_run(&mut line, 320, v(2., 5.), v(1., 0.), 16.);
+        let mut view = record(79, 60);
+        view.extend(u32::MAX.to_le_bytes());
+        view.extend(counted("Window jamb"));
+        view.extend(line);
+        seal(&mut view);
+        let mut floor = record(30, 24);
+        floor.extend(view);
+        seal(&mut floor);
+        let mut file = vec![1, 0xca];
+        file.resize(14, 0);
+        put(&mut file, 2, 3810u32.to_le_bytes());
+        file.extend(floor);
+        let detail = detail_bytes(&file).unwrap();
+        let level = detail.view().field(c"levels").at(1);
+        assert!(level.flag(c"detailView"));
+        assert!(level.is(c"name", c"Window jamb"));
+        let shapes = detail.view().field(c"cadShapes");
+        assert_eq!(shapes.count(), 1);
+        assert!(shapes.at(0).is(c"levelId", level.id()));
     }
 
     #[test]
@@ -4025,4 +4171,186 @@ mod tests {
         assert!(empty.is_err());
         assert_eq!(loaded.unwrap(), b"truncated plan");
     }
+}
+
+pub(crate) unsafe fn project_choice(path: &DrawingPath) -> Option<Vec<u8>> {
+    let Some(index) =
+        crate::floor_import::decode(path, -1).and_then(|b| json::Owned::from_bytes(&b))
+    else {
+        unsafe {
+            notice(wide_ptr!("Could not read this project. Choose an archive up to 512 MB with 1 to 256 plans and at most 8,192 entries."))
+        };
+        return None;
+    };
+    let rows = index
+        .view()
+        .children()
+        .enumerate()
+        .map(|(i, entry)| {
+            let size = entry.num(c"size");
+            let full = entry.text(c"name").to_string_lossy();
+            let name = c_string(full.rsplit(['/', '\\']).next().unwrap_or("").to_string());
+            let note = c_string(format!("{:.1} MB   {}", size / 1048576., full));
+            ListChoice::new(
+                &name,
+                &note,
+                i as i32,
+                (16.0..=MAX_BYTES as f64).contains(&size),
+            )
+        })
+        .collect();
+    let selected = unsafe {
+        ChoicePrompt::new(
+            wide_str!("Choose Project Plan"),
+            rows,
+            0,
+            wide_str!("Import"),
+        )
+        .show(null_mut())
+    };
+    if selected < 0 {
+        return None;
+    }
+    let file = crate::floor_import::decode(path, -2 - selected)
+        .filter(|v| v.len() == index.view().at(selected).num(c"size") as usize);
+    if file.is_none() {
+        unsafe {
+            notice(wide_ptr!(
+                "Could not read the selected plan. Check the project and the 64 MB plan limit."
+            ))
+        }
+    }
+    file
+}
+
+fn attach_views(data: &[u8], library: PlanRef, model: &mut Result<json::Owned, Failure>) -> i32 {
+    let Ok(mut source) = detail_bytes(data) else {
+        return 0;
+    };
+    let views: Vec<_> = source
+        .view()
+        .field(c"levels")
+        .children()
+        .enumerate()
+        .filter(|(_, level)| level.flag(c"detailView"))
+        .map(|(i, level)| (i as i32, level.text(c"name").to_owned()))
+        .collect();
+    for (i, title) in views {
+        crate::blocks::collect_detail(library, source.edit(), i, &title, false);
+    }
+    let defs = source.view().field(c"cadBlockDefs");
+    if defs.count() == 0 {
+        return 0;
+    }
+    let Some(mut draft) = model
+        .as_ref()
+        .ok()
+        .and_then(|p| p.view().duplicate())
+        .or_else(|| library.field(c"templates").at(0).field(c"plan").duplicate())
+    else {
+        return 0;
+    };
+    draft.edit().default_array(c"cadBlockDefs");
+    for item in defs.children() {
+        let Some(copy) = item.duplicate() else {
+            return 0;
+        };
+        if !draft.edit().field(c"cadBlockDefs").append_owned(copy) {
+            return 0;
+        }
+    }
+    if draft.view().encode_bounded(32 * 1024 * 1024).is_none() {
+        return 0;
+    }
+    *model = Ok(draft);
+    defs.count()
+}
+
+pub(crate) unsafe fn project_drawing(
+    data: &[u8],
+    out: &mut [u16; SUMMARY_CHARS],
+) -> Option<json::Owned> {
+    let mut loaded = unsafe { PlanImport::decode(Ok(data)) };
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let geometry = loaded.result.is_ok();
+    let details = attach_views(data, library, &mut loaded.result);
+    loaded.describe(out);
+    if details > 0 {
+        let description = if geometry {
+            String::from_utf16_lossy(wide_content(out))
+        } else {
+            "No supported building geometry. Open the details in a new plan?".into()
+        };
+        let text=format!("{description}\n\n{details} detail views available in CAD > Detail Browser. Check converted lines and notes against the original.");
+        out.fill(0);
+        for (dest, ch) in out[..SUMMARY_CHARS - 1].iter_mut().zip(text.encode_utf16()) {
+            *dest = ch
+        }
+    }
+    loaded.result.ok()
+}
+
+#[cfg(test)]
+#[test]
+fn project_import_samples() {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(root) = std::env::var_os("HOMECRAFT_TEST_PROJECTS") else {
+        return;
+    };
+    let library = json::Owned::from_bytes(include_bytes!("../native/library.json")).unwrap();
+    let mut count = 0;
+    for file in std::fs::read_dir(root).unwrap().flatten() {
+        let file = file.path();
+        if file.extension().is_none_or(|e| e != "caproj") {
+            continue;
+        }
+        let path = DrawingPath::new(&file.as_os_str().encode_wide().collect::<Vec<_>>()).unwrap();
+        let list = crate::floor_import::decode(&path, -1).unwrap();
+        let list = json::Owned::from_bytes(&list).unwrap();
+        for (i, entry) in list.view().children().enumerate() {
+            let data = crate::floor_import::decode(&path, -2 - i as i32).unwrap();
+            assert_eq!(data.len(), entry.num(c"size") as usize);
+            let plan = detail_bytes(&data)
+                .map_err(|s| String::from_utf16_lossy(s))
+                .unwrap();
+            let mut report = blank_report();
+            let full = import(&data, &mut report, library.view());
+            let views = plan.view().field(c"levels");
+            let shapes = plan.view().field(c"cadShapes").count();
+            let notes = plan.view().field(c"annotations").count();
+            eprintln!(
+                "Sample {}: {} views, {} shapes, {} notes, {} walls, model {:?}",
+                count,
+                views.count(),
+                shapes,
+                notes,
+                report.walls,
+                full.err().map(String::from_utf16_lossy)
+            );
+            if entry
+                .text(c"name")
+                .to_string_lossy()
+                .ends_with("All Details.plan")
+            {
+                assert!(shapes > 2500);
+                let mut model = Err(nothing_found());
+                let n = attach_views(&data, library.view(), &mut model);
+                eprintln!("Converted {n} reusable details");
+                assert!(n >= 20);
+                crate::standards::detail_library::check_detail_transfer(
+                    library.view(),
+                    model.as_ref().unwrap().view(),
+                );
+                assert!(
+                    views
+                        .children()
+                        .filter(|l| !l.text(c"name").to_bytes().starts_with(b"Detail view"))
+                        .count()
+                        > 15
+                );
+            }
+            count += 1;
+        }
+    }
+    assert!(count > 0)
 }

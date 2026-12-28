@@ -355,8 +355,43 @@ unsafe fn read_dxf_detail(path: &DrawingPath) -> DetailResult<Option<json::Owned
     Ok(Some(drawing))
 }
 
+#[cfg(test)]
+pub(crate) fn check_detail_transfer(library: PlanRef, source: PlanRef) {
+    with_test_editor(|| {
+        let mut dest = library
+            .field(c"templates")
+            .at(0)
+            .field(c"plan")
+            .duplicate()
+            .unwrap();
+        let editor = app();
+        let doc = Document {
+            plan: dest.as_mut_ptr(),
+            instance: 7,
+            ..editor.doc.get()
+        };
+        let _restore = TemporaryCell::new(&editor.doc, doc);
+        let initial = dest.view().field(c"cadBlockDefs").count();
+        let all: Vec<_> = (0..source.field(c"cadBlockDefs").count()).collect();
+        let ready = Transfer::prepare(library, source, dest.view(), &all, &[]).unwrap();
+        let added = ready.details as i32;
+        assert!(added > 0 && unsafe { ready.apply() });
+        unsafe { normalize_cad(dest.as_mut_ptr()) };
+        assert_eq!(dest.view().field(c"cadBlockDefs").count(), initial + added);
+        eprintln!("Converted {added} details transferred and retained");
+    });
+}
+
 unsafe fn read_plan_detail(path: &DrawingPath) -> DetailResult<Option<json::Owned>> {
-    let mut drawing = match crate::binary_plan::read_detail_source(path.units()) {
+    let source = if path.has_extension(".caproj") {
+        let Some(bytes) = (unsafe { crate::binary_plan::project_choice(path) }) else {
+            return Ok(None);
+        };
+        crate::binary_plan::detail_bytes(&bytes)
+    } else {
+        crate::binary_plan::read_detail_source(path.units())
+    };
+    let mut drawing = match source {
         Ok(drawing) => drawing,
         Err(reason) => {
             unsafe { tell(&String::from_utf16_lossy(wide_content(reason))) };
@@ -378,12 +413,16 @@ unsafe fn read_plan_detail(path: &DrawingPath) -> DetailResult<Option<json::Owne
         }
     }
     let mut rows = vec![];
+    let mut views = vec![];
     for (i, floor) in levels.children().enumerate() {
         let Some(&(shapes, notes)) = counts.get(floor.id()) else {
             continue;
         };
         if shapes + notes == 0 {
             continue;
+        }
+        if floor.flag(c"detailView") && shapes + notes <= 4096 {
+            views.push((i as i32, floor.text(c"name").to_owned()));
         }
         let hint = owned_text(format!(
             "{shapes} CAD shapes and {notes} text notes. {}",
@@ -403,6 +442,17 @@ unsafe fn read_plan_detail(path: &DrawingPath) -> DetailResult<Option<json::Owne
     if rows.is_empty() {
         return Err("No supported CAD shapes or text notes were found. Export the detail as DXF and import that file.");
     }
+    if views.len() > 1 {
+        rows.insert(
+            0,
+            ListChoice::new(
+                c"All named detail views",
+                c"Review the details together or choose one in the next step.",
+                levels.count(),
+                true,
+            ),
+        );
+    }
     let choose = ChoicePrompt::new(
         wide_str!("Import Floor CAD and Text as a Detail"),
         rows,
@@ -413,11 +463,23 @@ unsafe fn read_plan_detail(path: &DrawingPath) -> DetailResult<Option<json::Owne
     if floor < 0 {
         return Ok(None);
     }
-    let name = owned_text(format!(
-        "{} - {}",
-        file_title(path).to_string_lossy(),
-        levels.at(floor).text(c"name").to_string_lossy()
-    ));
+    if floor == levels.count() {
+        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+        for (i, name) in views {
+            crate::blocks::collect_detail(lib, drawing.edit(), i, &name, false)
+                .ok_or("A detail view could not be converted. Choose one view instead.")?;
+        }
+        return Ok(Some(drawing));
+    }
+    let name = if levels.at(floor).flag(c"detailView") {
+        levels.at(floor).text(c"name").to_owned()
+    } else {
+        owned_text(format!(
+            "{} - {}",
+            file_title(path).to_string_lossy(),
+            levels.at(floor).text(c"name").to_string_lossy()
+        ))
+    };
     let lib = unsafe { PlanRef::from_raw(scene_library().data) };
     crate::blocks::collect_detail(lib, drawing.edit(), floor, &name, false)
         .ok_or("This floor could not be converted into a detail.")?;
@@ -429,9 +491,9 @@ unsafe fn import_command() -> DetailResult<()> {
         return Ok(());
     };
     let filter = concat!(
-        "Details and plans (*.hcdetail, *.dxf, *.house, *.plan)\0*.hcdetail;*.dxf;*.house;*.plan\0",
+        "Details and plans (*.hcdetail, *.dxf, *.house, *.plan, *.caproj)\0*.hcdetail;*.dxf;*.house;*.plan;*.caproj\0",
         "HomeCraft Detail (*.hcdetail)\0*.hcdetail\0AutoCAD DXF (*.dxf)\0*.dxf\0",
-        "HomeCraft Plan (*.house)\0*.house\0Binary plan CAD and text (*.plan)\0*.plan\0"
+        "HomeCraft Plan (*.house)\0*.house\0Plan and project details (*.plan, *.caproj)\0*.plan;*.caproj\0"
     );
     let Some(path) = (unsafe { choose_file(&[], false, "hcdetail", filter) }) else {
         return Ok(());
@@ -452,13 +514,13 @@ unsafe fn import_command() -> DetailResult<()> {
             return Ok(());
         };
         data
-    } else if path.has_extension(".plan") {
+    } else if path.has_extension(".plan") || path.has_extension(".caproj") {
         let Some(data) = (unsafe { read_plan_detail(&path) })? else {
             return Ok(());
         };
         data
     } else {
-        return Err("Choose a .hcdetail, .house, .plan or DXF file.");
+        return Err("Choose a .hcdetail, .house, .plan, .caproj or DXF file.");
     };
     if !unsafe { mark.current() } {
         return Ok(());
@@ -510,9 +572,9 @@ unsafe fn import_command() -> DetailResult<()> {
         let name = detail_name(defs.at(selection[0]));
         prompt = format!("{}\n\n{prompt}", name.to_string_lossy());
     }
-    if path.has_extension(".plan") {
+    if path.has_extension(".plan") || path.has_extension(".caproj") {
         prompt.push_str(
-            "\n\nOnly supported CAD shapes and text notes on the selected floor are included. \
+            "\n\nOnly supported CAD shapes and text notes in the selected floor or view are included. \
              Check the result against the original.",
         );
     }

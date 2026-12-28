@@ -402,6 +402,60 @@ pub(crate) fn has_macro_token(text: &[u8]) -> bool {
         .any(|(i, &c)| c == b'%' && macro_token(&text[i..]).is_some())
 }
 
+// Imported measurement expressions read named project values in inches.
+// Missing or invalid inputs leave their token visible for review.
+fn measurement(macros: PlanRef, level: &CStr, name: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(name.strip_prefix(b"hc.")?).ok()?;
+    let value = |field: &str| {
+        let row = macros
+            .children()
+            .find(|m| m.text(c"name").to_bytes() == field.as_bytes())?;
+        let raw = floor_text(row, level)
+            .unwrap_or(row.text(c"value"))
+            .to_bytes();
+        let n = std::str::from_utf8(raw)
+            .ok()?
+            .trim()
+            .trim_end_matches('"')
+            .parse::<f64>()
+            .ok()?;
+        (n.is_finite() && n.abs() <= 100000000.).then_some(n)
+    };
+    if name == "room_volume" {
+        let height = value("ceiling_elevation")? - value("floor_elevation")?;
+        let area = value("internal_area")?;
+        return (area >= 0. && height >= 0.).then(|| format!("{:.2}", area * height / 12.));
+    }
+    let (mode, field) = name.split_once('.')?;
+    let n = value(field)?;
+    if n < 0. {
+        return None;
+    }
+    let inches = n.round() as u64;
+    match mode {
+        "opening" => Some(format!("{}{}", inches / 12, inches % 12)),
+        "inch" => Some(inches.to_string()),
+        "fraction" => {
+            let total = (n * 16.).round() as u64;
+            let mut top = total % 16;
+            let mut bottom = 16;
+            if top == 0 {
+                return Some((total / 16).to_string());
+            }
+            while top % 2 == 0 {
+                top /= 2;
+                bottom /= 2
+            }
+            Some(if total < 16 {
+                format!("{top}/{bottom}")
+            } else {
+                format!("{} {top}/{bottom}", total / 16)
+            })
+        }
+        _ => None,
+    }
+}
+
 fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: &[u8], depth: i32) {
     let macros = out.macros;
     while !s.is_empty() && out.text.len() < EXPAND_LIMIT {
@@ -432,6 +486,8 @@ fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: 
             } else {
                 append_text(&mut out.text, value);
             }
+        } else if let Some(value) = measurement(macros, level, name) {
+            append_text(&mut out.text, value.as_bytes());
         } else if !builtin_macro(&mut out.text, plan, level, name) {
             append_text(&mut out.text, &token[..n + 2]);
         }
@@ -1967,6 +2023,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sample_chief_measurements() {
+        let plan=json::Owned::from_bytes(br#"{"settings":{"textMacros":[{"name":"width","value":"35.75"},{"name":"label","value":"%hc.opening.width%"}]}}"#).unwrap();
+        assert_eq!(
+            expanded_text(
+                plan.view(),
+                c"",
+                c"%label% %hc.fraction.width% %hc.inch.width% %hc.inch.depth%"
+            ),
+            c"30 35 3/4 36 %hc.inch.depth%"
+        );
+    }
     #[test]
     fn floor_text_replaces_defaults_in_direct_and_nested_uses() {
         let plan = json::Owned::from_bytes(

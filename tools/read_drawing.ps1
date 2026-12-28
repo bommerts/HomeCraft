@@ -3,6 +3,40 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $path = $env:HOMECRAFT_INPUT
 $out = [Console]::OpenStandardOutput()
+if ($env:HOMECRAFT_MODE -eq 'project') {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        if ($archive.Entries.Count -gt 8192) { throw 'Too many files' }
+        $plans = @($archive.Entries | Where-Object { $_.Name -match '\.plan$' })
+        if (!$plans.Count -or $plans.Count -gt 256) { throw 'Invalid plan count' }
+        $ix = -2 - [int]$env:HOMECRAFT_PAGE
+        if ($ix -eq -1) {
+            $rows = foreach ($p in $plans) {
+                @{name=$p.FullName.Substring(0,[Math]::Min(512,$p.FullName.Length));size=$p.Length}
+            }
+            $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject @($rows)))
+            $out.Write($bytes,0,$bytes.Length)
+        } else {
+            if ($ix -lt 0 -or $ix -ge $plans.Count) { throw 'Missing plan' }
+            $p = $plans[$ix]
+            if ($p.Length -gt 64MB -or $p.Length -lt 16) { throw 'Invalid plan size' }
+            $stream = $p.Open()
+            try {
+                $buffer = New-Object byte[] 65536
+                $remaining = $p.Length
+                while ($remaining -gt 0) {
+                    $n = $stream.Read($buffer,0,[int][Math]::Min($remaining,[long]$buffer.Length))
+                    if (!$n) { throw 'Truncated plan' }
+                    $out.Write($buffer,0,$n)
+                    $remaining -= $n
+                }
+                if ($stream.ReadByte() -ne -1) { throw 'Invalid length' }
+            } finally { $stream.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+    exit
+}
 if ($env:HOMECRAFT_MODE -eq 'workspace') {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
@@ -12,7 +46,7 @@ if ($env:HOMECRAFT_MODE -eq 'workspace') {
         $files = foreach ($item in $archive.Entries) {
             if (!$item.Name) { continue }
             $text = ''
-            if ($item.Name -match '\.(json|csv|txt|tsv|hotkeys|toolbar|toolbars|macros)$' -and
+            if ($item.Name -match '\.(json|xml|csv|txt|tsv|hotkeys|toolbar|toolbars|macros)$' -and
                 $item.Length -gt 0 -and $item.Length -le [Math]::Min($remaining,2097152)) {
                 $remaining -= [int]$item.Length
                 $stream = $item.Open()

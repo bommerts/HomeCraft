@@ -440,8 +440,8 @@ fn show_message(text: &str) {
 pub unsafe fn choose_drawing(command: i32, current: &DrawingPath) -> Option<DrawingPath> {
     let (save, ext, filter) = match command {
         SAVE_PLAN | SAVE_AS => (true, "house", "HomeCraft Plan (*.house)\0*.house\0JSON (*.json)\0*.json\0"),
-        OPEN_PLAN => (false, "house", "House plans (*.house, *.plan, *.json)\0*.house;*.plan;*.json\0HomeCraft Plan (*.house)\0*.house\0Binary plan (*.plan)\0*.plan\0JSON (*.json)\0*.json\0"),
-        BINARY_PLAN_OPEN => (false, "plan", "Binary plan (*.plan)\0*.plan\0"),
+        OPEN_PLAN => (false, "house", "House plans (*.house, *.plan, *.caproj, *.json)\0*.house;*.plan;*.caproj;*.json\0HomeCraft Plan (*.house)\0*.house\0Binary plan or project (*.plan, *.caproj)\0*.plan;*.caproj\0JSON (*.json)\0*.json\0"),
+        BINARY_PLAN_OPEN => (false, "plan", "Binary plan or project (*.plan, *.caproj)\0*.plan;*.caproj\0"),
         IFC_OPEN => (false, "ifc", "IFC building (*.ifc)\0*.ifc\0"),
         DXF_OPEN => (false, "dxf", "AutoCAD drawings (*.dxf, *.dwg)\0*.dxf;*.dwg\0"),
         _ => return None,
@@ -525,7 +525,7 @@ fn check_format(path: &[u16], expected: &[u16]) -> bool {
     }
     if same_ascii(expected, "house") && !crate::archives::target_allowed(path) {
         show_message(
-            "Files with the .plan extension are import-only. Choose a .house file to save your work.",
+            "Files with the .plan or .caproj extension are import-only. Choose a .house file to save your work.",
         );
     } else {
         show_message(&format!(
@@ -815,7 +815,7 @@ impl FileAction {
         };
         if !path.allowed_target() {
             unsafe {
-                notice(wide_ptr!("Files with the .plan extension are import-only. Choose a .house file to save your work."))
+                notice(wide_ptr!("Files with the .plan or .caproj extension are import-only. Choose a .house file to save your work."))
             };
             return false;
         }
@@ -1113,8 +1113,16 @@ impl FileAction {
             return false;
         };
         let mut summary = [0; 2048];
-        let binary_plan = path.has_extension(".plan");
-        let incoming = if binary_plan {
+        let binary_plan = path.has_extension(".plan") || path.has_extension(".caproj");
+        let incoming = if path.has_extension(".caproj") {
+            let Some(bytes) = (unsafe { crate::binary_plan::project_choice(path) }) else {
+                return false;
+            };
+            if !unsafe { mark.current() } {
+                return false;
+            }
+            unsafe { crate::binary_plan::project_drawing(&bytes, &mut summary) }
+        } else if binary_plan {
             unsafe { import_binary_plan(path.units(), &mut summary) }
         } else {
             let _cursor = WaitCursor::enter();
@@ -1191,7 +1199,10 @@ impl FileAction {
         if path.is_empty() {
             return false;
         }
-        if path.has_extension(".plan") || path.has_extension(".ifc") {
+        if path.has_extension(".plan")
+            || path.has_extension(".caproj")
+            || path.has_extension(".ifc")
+        {
             return unsafe { self.import_building(path) };
         }
         if path.has_extension(".dwg") || path.has_extension(".dxf") {

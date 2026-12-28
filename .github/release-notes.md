@@ -1,13 +1,14 @@
-HomeCraft 0.2.0 adds a searchable Toolbar Guide, workspace import and a way to turn a drawing into editable walls and openings.
+HomeCraft 0.2.1 brings in more of your Chief Architect workspace and adds a floor plan preview for compatible local assistants.
 
-Fix: Double-click a material in Library Browser to edit it. Built-in finishes stay available for other projects.
+Fix: The Detail Browser now finds CAD details stored in named views, including supported polylines and text notes. Choose one view or import all named views together.
 
-Fix: Double-click an object, door or window to open its properties without replacing your selection. Use **Library > My Library** to save and reuse sizes.
+- Open a `.caproj` archive, select a plan and save the result as a new `.house` file. Import is partial. Check the drawing against the original.
+- Choose **Customize > Import Workspace** to review XML hotkeys, `.toolbar` files and JSON macros. Use **Map Tool** to assign an equivalent command, then activate the saved workspace under **Customize > Workspaces**.
+- Assign two or three keys in order, such as `W, A`. Review skipped shortcuts and buttons before switching workspaces.
+- Selected text and measurement macros can be translated. Scripts never run. Object and schedule values may need manual entry.
+- A compatible local assistant can request a PNG preview and check room labels before submitting a draft. See the [guide](https://github.com/bommerts/HomeCraft/blob/v0.2.1/README.md#optional-local-design-assistant-connection).
 
-- Open **Help > Toolbar Guide** to find buttons, see shortcuts and start a tool.
-- Open **Customize > Import Workspace** to review hotkeys, toolbar buttons and text macros from supported CSV, TSV or JSON files, including ZIP archives. Proprietary binary settings require a text export.
-- On an empty floor, open **File > Create Floor Plan from PDF or Image**. Mark a known distance and review the suggested walls and openings. Tracing is experimental and works best with horizontal and vertical walls. Verify dimensions against the source.
-- An optional local MCP connection lets a compatible assistant submit a draft for review. See the [setup and examples](https://github.com/bommerts/HomeCraft/blob/v0.2.0/README.md#optional-local-design-assistant-connection).
+- After you approve a future update, HomeCraft can install it quietly and reopen automatically.
 
 ## Downloads
 

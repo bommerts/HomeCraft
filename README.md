@@ -9,9 +9,9 @@ portable ZIP and run **HomeCraft.exe**.
 
 [![HomeCraft showing the Two-Story Starter in 3D beside its labeled first-floor plan](docs/screenshots/overview.png)](docs/screenshots/overview.png)
 
-**Open and import `.plan` files.** Choose **File > Open Plan**
-or drop a plan onto the window. Review the import summary, then save a
-new `.house` file. HomeCraft leaves the original untouched. Import support
+**Open a `.plan` or `.caproj` file.** Choose **File > Open Plan**
+or drop the file onto the window. For a project archive, choose the plan
+you want to import. Review the summary, then save a new `.house` file. HomeCraft leaves the original untouched. Import support
 is [partial](#limits-and-operational-caps).
 
 HomeCraft is a native Windows desktop application written in Rust.
@@ -108,7 +108,7 @@ from the Microsoft C/C++ extension.
 ## Using the editor
 
 - **Plans and templates**: Choose **File > Templates > New Plan From Template**, open an
-  existing `.house` file, or drag and drop `.house`, `.plan`, `.ifc`, `.dxf`
+  existing `.house` file, or drag and drop `.house`, `.plan`, `.caproj`, `.ifc`, `.dxf`
   or `.dwg` files onto the window. Plans save as `.house` (JSON), storing
   lengths in inches. Earlier Electron-edition saved data and preferences can
   be imported from the File menu.
@@ -144,7 +144,10 @@ Open **Customize > Tool Search** and try words like “hotkeys”, “personal
 details” or “sheet title”. The results show the command's menu path and
 assigned shortcut. Use **Customize > Keyboard Shortcuts** to change a key
 for the view where you use it. Check **Include unassigned** to give a
-command its first shortcut.
+command its first shortcut. For a sequence, start with a letter
+and add one or two letters or digits separated by commas, such as `W, A`. Press them in order, within
+0.9 seconds of each other. If the first key also starts a command by itself,
+pause to use that command. Separate alternative shortcuts with `|`.
 
 To put the Detail Browser on a toolbar, open the plan view and choose
 **Customize > Customize Toolbars**. Search for “Detail Browser”, select a
@@ -178,13 +181,24 @@ Use the preview pane to rotate and zoom an object.
 
 ### Bring in a workspace
 
-Choose **Customize > Import Workspace**. Select a ZIP or a UTF-8 CSV, TSV or
-JSON export. Review the ready and skipped rows and confirm. Use **Customize >
-Workspaces** to switch to the new Imported workspace. Each toolbar listed
-in the file takes the accepted buttons in file order in the current view.
-Other toolbars keep their settings. Shortcut conflicts and ambiguous names
-are skipped. Text macros are added to the current drawing in one undo step.
-Existing macros are preserved. Scripts are never executed.
+Choose **Customize > Import Workspace**. Select a Chief Architect hotkey
+XML, `.toolbar` configuration, macro JSON, or a CSV, TSV or JSON export.
+A ZIP can combine these. If it has several versions of a file type, choose
+one for this workspace. Open project drawings separately.
+
+Review the ready and skipped rows. Use **Map Tool** to assign a shortcut
+or button to a different HomeCraft command, or **Skip Row** to leave it
+out. Unknown commands, duplicate buttons and conflicting keys can be
+skipped. Confirm, then open **Customize > Workspaces**, select the saved
+workspace and choose **Use**. Supported toolbar groups take the accepted
+buttons in file order. Check the result before relying on your shortcuts.
+
+Text macros go into the current drawing in one undo step. Existing macros
+are preserved. HomeCraft reads text, references and selected measurement
+expressions without running Ruby. Check the converted values. Supply named
+values such as `width` in inches or `schedule.FLR02` in the plan's text
+macros if referenced. These values do not follow object or schedule edits
+automatically.
 
 Example CSV using HomeCraft command IDs
 
@@ -208,9 +222,16 @@ JSON exports can use the same names and IDs
 ~~~
 
 The importer reads up to 2,048 entries and 4 MB of text. ZIPs can have up to
-512 entries and 64 MB on disk, with up to 2 MB per text file. Binary settings,
-executable macros and proprietary toolbar layouts need a text export. Open
-a plan separately using **File > Open**. Binary `.plan` support is partial.
+512 entries and 64 MB on disk, with up to 2 MB per text file.
+
+### Reuse named CAD details
+
+Open **CAD > Detail Browser** and import a `.plan` or `.caproj`. Choose
+one floor or detail, or **All named detail views** when several are
+available. The Detail Browser skips duplicates with identical content.
+Review the imported shapes and notes. Each selected view can
+contain up to 4,096 items. Verify scale, text placement and linework
+against the original. Use DXF for geometry the importer cannot read.
 
 ### Create a floor plan from a PDF or image
 
@@ -250,8 +271,10 @@ argument `--mcp`. For example, replace the path below with your own.
 }
 ~~~
 
-Ask the client to use `validate_floor_plan` to check dimensions and opening
-spacing, then `propose_floor_plan` to save a draft. Coordinates are inches,
+Ask the client to use `validate_floor_plan` to check dimensions, openings
+and room labels, then `preview_floor_plan` for a PNG of the proposed walls,
+openings and room locations. Review the preview and warnings before using
+`propose_floor_plan` to save a draft. Coordinates are inches,
 positive right and down. Walls use centerlines. An opening offset measures
 the distance from the start of its wall to its center. This example also
 works as a standalone .hcplan file.
@@ -505,8 +528,8 @@ A classic preset is also available in Preferences.
     ellipses, text) and convert selected lines to walls; export 2D/3D DXF in
     inches. DWG import uses a separately installed ODA File Converter in
     Program Files.
-  - **Binary plans (`.plan`)**: Import binary `.plan` drawings as unsaved
-    projects with an import summary.
+  - **Binary plans and projects**: Import a `.plan` drawing or select one
+    inside a `.caproj` archive. Review the summary before saving.
   - **IFC**: Import uncompressed IFC models and export IFC4 in meters while
     preserving project and element IDs.
   - **3D and image exports**: OBJ (inches), STL (millimeters), 3DS, glTF, GLB,
@@ -514,7 +537,7 @@ A classic preset is also available in Preferences.
 
 ## Limits and operational caps
 
-- **Plans and history**: Plan files are capped at 32 MiB and 1,000,000 JSON
+- **Plans and history**: Native `.house` files are capped at 32 MiB and 1,000,000 JSON
   values. Undo and redo share up to 50 edits (~64 MiB of snapshots).
 - **Recovery copies**: Choose **Ignore** to stop seeing a copy at startup.
   You can still open it from **File > Recover Auto Save**. New or changed
@@ -525,8 +548,9 @@ A classic preset is also available in Preferences.
 - **Importers**:
   - `.plan` import is partial (focused on straight walls, layers,
     openings, floors, rooms, cabinets, fixtures, devices, roofs and common
-    stairs) and capped at 32 MiB, 250,000 binary records, 5,000 source walls
-    and 16,000 floor items. Only synthetic drawings have been tested.
+    stairs) and capped at 64 MiB, 250,000 binary records, 5,000 source walls
+    and 16,000 floor items. A `.caproj` can contain up to 8,192 archive
+    entries and 256 plans within 512 MiB. Only the selected plan is read.
   - DWG conversion uses AutoCAD 2018 format with a 3-minute timeout and 32 MiB
     limit; automated tests use a converter stand-in rather than the external
     ODA binary.

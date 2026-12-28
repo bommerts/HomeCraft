@@ -4919,6 +4919,31 @@ static void import_commands(const wchar_t *dir) {
     command(UNDO);
     CHECK(!dirty(&app.doc));
     CHECK(DeleteFileW(path));
+    swprintf(path, COUNT(path), L"%ls\\keys.xml", dir);
+    CHECK(save_bytes(path, "<UserHotkeys><command><id>360</id><keyCodes>W, A</keyCodes></command>"
+        "<command><id>99999</id><keyCodes>G</keyCodes></command></UserHotkeys>"));
+    expect_file(false, L"zip", path);
+    expect_choice(L"Review Workspace Import", L"wall");
+    expect_prompt(L"Import Workspace", L"Save 1", IDYES);
+    command(command_id("customize.import"));
+    imported = get(at(get(app.prefs, "workspaces"), 0), "settings");
+    CHECK(count(get(get(imported, "hotkeys"), "wall")) == 1);
+    CHECK(!get(get(imported, "hotkeys"), "Chief #99999"));
+    Json *old_keys = get(app.prefs, "hotkeys") ? copy(get(app.prefs, "hotkeys")) : NULL;
+    put(app.prefs, "hotkeys", copy(get(imported, "hotkeys")));
+    command(SELECT_TOOL);
+    key_event(app.canvas, 'W', false, false, false);
+    CHECK(app.tool == SELECT_TOOL);
+    key_event(app.canvas, 'A', false, false, false);
+    CHECK(app.tool == EXTERIOR);
+    command(SELECT_TOOL);
+    if (old_keys)
+        put(app.prefs, "hotkeys", old_keys);
+    else
+        unset(app.prefs, "hotkeys");
+    expect_step((DialogStep){239, NULL, NULL, delete_workspace});
+    command(command_id("customize.workspaces"));
+    CHECK(DeleteFileW(path));
     check_ui_idle();
 }
 static void customization_commands(void) {

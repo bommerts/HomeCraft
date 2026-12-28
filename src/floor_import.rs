@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
     let file = OsString::from_wide(path.units());
     let metadata = std::fs::metadata(&file).ok()?;
-    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > (if page < 0 { 512 } else { 64 }) * 1024 * 1024 {
         return None;
     }
     let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
@@ -30,7 +30,13 @@ pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
         .env("HOMECRAFT_INPUT", file)
         .env(
             "HOMECRAFT_MODE",
-            if page == 0 { "workspace" } else { "raster" },
+            if page < 0 {
+                "project"
+            } else if page == 0 {
+                "workspace"
+            } else {
+                "raster"
+            },
         )
         .env("HOMECRAFT_PAGE", page.to_string())
         .stdin(Stdio::null())
@@ -38,7 +44,9 @@ pub(crate) fn decode(path: &DrawingPath, page: i32) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let limit = if page == 0 {
+    let limit = if page < 0 {
+        64 * 1024 * 1024
+    } else if page == 0 {
         26 * 1024 * 1024
     } else {
         2048 * 2048 + 8
@@ -372,6 +380,111 @@ impl Proposal {
         Ok(out)
     }
 
+    // Run the same room detection as the editor on a temporary level.
+    // No editor state, filesystem access or active project is required.
+    fn inspect(&self) -> Result<String, &'static str> {
+        let mut model =
+            json::Owned::from_bytes(br#"{"levels":[{"id":"L","height":108}],"walls":[]}"#).unwrap();
+        for line in &self.lines {
+            let i = WallSpec::new(c"L", c"wall", line.thickness)
+                .import(&mut model.edit(), line.a, line.b)
+                .ok_or("Duplicate or overlapping wall.")?;
+            let wall = model.view().field(c"walls").at(i);
+            if (length(wall.direction()) - dist(line.a, line.b)).abs() > 0.01 {
+                return Err("Overlapping wall segments.");
+            }
+        }
+        let faces = DetectedFaces::new(model.view(), c"L");
+        if faces.limited() {
+            return Err("Too many intersections.");
+        }
+        let mut labels = std::collections::HashSet::new();
+        for (pos, _) in &self.rooms {
+            let i = faces
+                .room_at(*pos)
+                .ok_or("A room label falls outside the closed rooms.")?;
+            if !labels.insert(i) {
+                return Err("More than one label in a room.");
+            }
+        }
+        let mut text = format!(
+            "Closed rooms {}. Unlabeled {}. Wall length {:.2} ft.",
+            faces.rooms().len(),
+            faces.rooms().len() - labels.len(),
+            self.lines.iter().map(|l| dist(l.a, l.b)).sum::<f64>() / 12.
+        );
+        for (i, room) in faces.rooms().iter().take(128).enumerate() {
+            text += &format!(
+                " Room {} at ({:.1}, {:.1} in), {:.2} sq ft.",
+                i + 1,
+                room.label.x,
+                room.label.y,
+                room.area.abs() / 144.
+            );
+        }
+        if faces.rooms().is_empty() {
+            text += " No enclosed area. Check wall endpoints."
+        }
+        Ok(text)
+    }
+
+    fn preview_png(&self) -> Option<CString> {
+        let _apartment = ComApartment::try_single_threaded()?;
+        // SAFETY: the local imaging factory drops before the apartment.
+        let factory = unsafe { imaging_factory() }?;
+        const SIDE: i32 = 768;
+        let mut pixels = vec![255u8; (SIDE * SIDE * 4) as usize];
+        let mut lo = self.lines.first()?.a;
+        let mut hi = lo;
+        for p in self.lines.iter().flat_map(|l| [l.a, l.b]) {
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            hi.x = hi.x.max(p.x);
+            hi.y = hi.y.max(p.y);
+        }
+        let center = mul(add(lo, hi), 0.5);
+        let scale = 720. / (hi.x - lo.x).max(hi.y - lo.y).max(1.);
+        let project = |p| add(v(384., 384.), mul(sub(p, center), scale));
+        let mut stroke = |a: V, b: V, r: i32, color: [u8; 4]| {
+            let delta = sub(b, a);
+            let n = length(delta).ceil().max(1.) as i32;
+            for i in 0..=n {
+                let pt = add(a, mul(delta, i as f64 / n as f64));
+                for y in (pt.y.round() as i32 - r).max(0)..=(pt.y.round() as i32 + r).min(SIDE - 1)
+                {
+                    for x in
+                        (pt.x.round() as i32 - r).max(0)..=(pt.x.round() as i32 + r).min(SIDE - 1)
+                    {
+                        let j = ((y * SIDE + x) * 4) as usize;
+                        pixels[j..j + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        };
+        for line in &self.lines {
+            let r = (line.thickness * scale / 2.).round().clamp(1., 8.) as i32;
+            stroke(project(line.a), project(line.b), r, [55, 44, 33, 255]);
+            for g in &line.gaps {
+                stroke(
+                    project(line.point(g.offset - g.width / 2.)),
+                    project(line.point(g.offset + g.width / 2.)),
+                    r,
+                    if g.window {
+                        [215, 133, 23, 255]
+                    } else {
+                        [12, 128, 229, 255]
+                    },
+                );
+            }
+        }
+        for (p, _) in &self.rooms {
+            stroke(project(*p), project(*p), 4, [70, 151, 30, 255])
+        }
+        with_rgb_png(&factory, SIDE, SIDE, &pixels, |bytes| {
+            crate::textures::data_url(b"", bytes)
+        })?
+    }
+
     fn build(
         &self,
         plan: PlanRef,
@@ -480,7 +593,8 @@ fn rpc(bytes: &[u8], destination: Option<&std::path::Path>) -> Option<String> {
         ),
         b"ping" => "{}".to_string(),
         b"tools/list" => format!(
-            r#"{{"tools":[{},{}]}}"#,
+            r#"{{"tools":[{},{},{}]}}"#,
+            tool("preview_floor_plan","Return a PNG with wall lengths, closed room areas and label checks. No files are written."),
             tool(
                 "validate_floor_plan",
                 "Check the sizes and placement of proposed walls and openings without saving."
@@ -491,13 +605,24 @@ fn rpc(bytes: &[u8], destination: Option<&std::path::Path>) -> Option<String> {
             )
         ),
         b"tools/call" => {
+            let preview=args.is(c"name",c"preview_floor_plan");
             let save = match args.text(c"name").to_bytes() {
-                b"validate_floor_plan" => false,
+                b"validate_floor_plan"|b"preview_floor_plan" => false,
                 b"propose_floor_plan" => true,
                 _ => return error(id, -32602, "Unknown tool"),
             };
             let data = args.field(c"arguments");
-            let (failed, msg) = match Proposal::parse(data) {
+            let mut summary=String::new();
+            let mut image=String::new();
+            let (failed, msg) = match Proposal::parse(data).and_then(|p|{
+                summary=p.inspect()?;
+                if preview{
+                    let png=p.preview_png().ok_or("Could not render preview.")?;
+                    image=format!(r#",{{"type":"image","mimeType":"image/png","data":"{}"}}"#,png.to_string_lossy());
+                    summary+=" Orange doors, blue windows and green label positions.";
+                }
+                Ok(p)
+            }) {
                 Err(s) => (true, s.to_string()),
                 Ok(_)
                     if save
@@ -524,7 +649,7 @@ fn rpc(bytes: &[u8], destination: Option<&std::path::Path>) -> Option<String> {
                     ),
                 ),
             };
-            format!(r#"{{"content":[{{"type":"text","text":"{msg}"}}],"isError":{failed}}}"#)
+            format!(r#"{{"content":[{{"type":"text","text":"{msg} {summary}"}}{image}],"isError":{failed}}}"#)
         }
         _ => return error(id, -32601, "Method not found"),
     };
@@ -1156,6 +1281,19 @@ mod tests {
         assert!(p.build(draft.view(), 0, library.view()).is_err());
     }
     #[test]
+    fn sample_agent_preview() {
+        let input=br#"{"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"name":"preview_floor_plan","arguments":{"walls":[{"x1":0,"y1":0,"x2":120,"y2":0},{"x1":120,"y1":0,"x2":120,"y2":120},{"x1":120,"y1":120,"x2":0,"y2":120},{"x1":0,"y1":120,"x2":0,"y2":0}]}}}"#;
+        let response = rpc(input, None).unwrap();
+        let json = json::Owned::from_bytes(response.as_bytes()).unwrap();
+        let content = json.view().field(c"result").field(c"content");
+        assert!(content
+            .at(0)
+            .text(c"text")
+            .to_string_lossy()
+            .contains("Closed rooms 1"));
+        assert!(content.at(1).text(c"data").to_bytes().starts_with(b"iVBOR"));
+    }
+    #[test]
     fn rejects_bad_proposals() {
         for walls in [
             r#"{"x1":1}"#,
@@ -1188,7 +1326,7 @@ mod tests {
         assert_eq!(replies[1].view().text(c"id"), c"list");
         assert_eq!(
             replies[1].view().field(c"result").field(c"tools").count(),
-            2
+            3
         );
         assert!(
             !replies[2].view().field(c"result").flag(c"isError"),

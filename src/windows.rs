@@ -147,6 +147,7 @@ const TIMER_PREVIEW: u64 = 7;
 const TIMER_PREFERENCES: u64 = 8;
 const TIMER_WALKER: u64 = 10;
 const TIMER_UPDATES: u64 = 11;
+const TIMER_SEQUENCE: u64 = 12;
 
 /// The zoom range shared by the plan view and its history.
 const MIN_ZOOM: f64 = 0.002;
@@ -1949,7 +1950,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.2.0\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.2.1\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the
@@ -2063,9 +2064,10 @@ fn bound_command(press: KeyPress) -> i32 {
 type ShortcutStage = fn(Editor, KeyPress) -> bool;
 
 /// The owners of a key press, in order of precedence.
-const SHORTCUT_STAGES: [ShortcutStage; 17] = [
+const SHORTCUT_STAGES: [ShortcutStage; 18] = [
     walker_escape,
     ignored_key,
+    sequence_key,
     plan_modifier_key,
     chord_pending,
     rotate_stairs_key,
@@ -2129,6 +2131,70 @@ fn plan_modifier_key(ed: Editor, press: KeyPress) -> bool {
         update_pointer_modifiers();
     }
     !press.is(KEY_S) || ed.tool() != SELECT_TOOL || ed.drag() != 0 || press.repeat
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sequence {
+    bytes: [u8; 7],
+    used: usize,
+    fallback: i32,
+    expires: u64,
+    view: i32,
+}
+
+thread_local! {static SEQUENCE: Cell<Sequence> = Cell::new(Sequence::default());}
+
+fn cancel_sequence(ed: Editor) {
+    if SEQUENCE.take().used != 0 {
+        stop_timer(ed.main(), TIMER_SEQUENCE)
+    }
+}
+
+// Only custom sequences delay the underlying single-key command.
+fn sequence_key(ed: Editor, press: KeyPress) -> bool {
+    let mut seq = SEQUENCE.get();
+    if !press.plain()
+        || walker_view()
+        || ed.typing()
+        || ed.drag() != 0
+        || ed.chorded()
+        || !matches!(press.key,65..=90|48..=57)
+    {
+        cancel_sequence(ed);
+        return false;
+    }
+    if press.repeat {
+        return seq.used != 0;
+    }
+    let now = GetTickCount64();
+    if seq.view != ed.view() || now >= seq.expires {
+        cancel_sequence(ed);
+        seq = Sequence::default();
+    }
+    if seq.used != 0 {
+        seq.bytes[seq.used..seq.used + 2].copy_from_slice(b", ");
+        seq.used += 2;
+    }
+    seq.bytes[seq.used] = press.key as u8;
+    seq.used += 1;
+    let (more, command) = shortcut_sequence(&seq.bytes[..seq.used]);
+    if more && seq.used < 7 && unsafe { SetTimer(ed.main(), TIMER_SEQUENCE, 900, None) } != 0 {
+        seq.fallback = if seq.used == 1 {
+            bound_command(press)
+        } else {
+            command
+        };
+        seq.view = ed.view();
+        seq.expires = now + 900;
+        SEQUENCE.set(seq);
+        return true;
+    }
+    cancel_sequence(ed);
+    if command != 0 {
+        run_command(command);
+        return true;
+    }
+    false
 }
 
 /// A mouse chord owns the keyboard until its buttons are released.
@@ -2841,6 +2907,9 @@ fn selection_grip_cursor(ed: Editor, window: Hwnd) -> Option<SystemCursor> {
 
 /// Route a mouse message to the walker, the tiled views or the editor.
 fn canvas_pointer(ed: Editor, window: Hwnd, event: PointerEvent) {
+    if !event.is(WM_MOUSEMOVE) {
+        cancel_sequence(ed);
+    }
     let model = window == ed.gl();
     if model && walker_locked() && !event.is(WM_MOUSEWHEEL) {
         if event.is(WM_RBUTTONDOWN) {
@@ -2930,6 +2999,7 @@ fn pointer_left(ed: Editor, window: Hwnd) {
 
 /// A canvas lost capture or focus: end whatever gesture depended on it.
 fn canvas_interrupted(ed: Editor, window: Hwnd, cause: Interruption) {
+    cancel_sequence(ed);
     let model = window == ed.gl();
     let capture_changed = cause == Interruption::CaptureChanged;
     if model && section_capture_lost(window) {
@@ -3525,7 +3595,7 @@ fn main_message(ed: Editor, window: Hwnd, message: MainMessage<'_>) -> Option<i6
                 None => status_text(
                     ed,
                     wide_str!(
-                        "Drop a .house, .plan, .json, .dxf, .dwg or .ifc drawing to open it."
+                        "Drop a .house, .plan, .caproj, .json, .dxf, .dwg or .ifc drawing to open it."
                     ),
                 ),
             }
@@ -3781,6 +3851,22 @@ fn update_timer(ed: Editor, window: Hwnd) {
 fn timer_elapsed(ed: Editor, window: Hwnd, id: u64) {
     let now = GetTickCount64();
     match id {
+        TIMER_SEQUENCE => {
+            let pending = SEQUENCE.get();
+            if now < pending.expires {
+                return;
+            }
+            cancel_sequence(ed);
+            if pending.fallback != 0
+                && ed.view() == pending.view
+                && ed.drag() == 0
+                && input_ready()
+                && [ed.main(), ed.canvas(), ed.gl()].contains(&focused_window())
+                && !walker_view()
+            {
+                run_command(pending.fallback);
+            }
+        }
         TIMER_UPDATES => update_timer(ed, window),
         TIMER_PREFERENCES => {
             // The timer only delays a save, so it runs once.
