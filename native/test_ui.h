@@ -153,14 +153,7 @@ int native_popup(HMENU menu, UINT flags, int x, int y, HWND owner) {
     }
     return cmd;
 }
-static int expected_dialog;
-static int (*dialog_test)(HWND);
-INT_PTR native_modal(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC proc, LPARAM arg) {
-    (void)owner;
-    if (!dialog_test || !IS_INTRESOURCE(resource) || expected_dialog != LOWORD(resource)) {
-        fprintf(stderr, "Unexpected modal dialog %u\n", LOWORD(resource));
-        exit(1);
-    }
+static HWND test_child_dialog(HINSTANCE instance, LPCWSTR resource, HWND parent, DLGPROC proc, LPARAM arg) {
     if (!instance)
         instance = GetModuleHandleW(NULL);
     HRSRC res = FindResourceW(instance, resource, RT_DIALOG);
@@ -172,12 +165,35 @@ INT_PTR native_modal(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC p
     CHECK(HIWORD(buffer[0]) == 0xffff && LOWORD(buffer[0]) == 1);
     buffer[2] = 0;
     buffer[3] = WS_CHILD | DS_CONTROL | (buffer[3] & DS_SETFONT);
-    // Keep the client origin at (0, 0) so saved window coordinates survive a test round trip.
-    HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL);
-    CHECK(parent);
     HWND h = CreateDialogIndirectParamW(instance, (DLGTEMPLATE *)buffer, parent, proc, arg);
     free(buffer);
     CHECK(h && GetParent(h) == parent && !IsWindowVisible(h));
+    return h;
+}
+static HWND test_drop_target;
+HWND native_drop_target(POINT point) {
+    (void)point;
+    return test_drop_target;
+}
+HWND native_modeless(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC proc, LPARAM arg) {
+    if (IS_INTRESOURCE(resource) && LOWORD(resource) == 240)
+        return test_child_dialog(instance, resource, owner, proc, arg);
+    return CreateDialogParamW(instance, resource, owner, proc, arg);
+}
+static int expected_dialog;
+static int (*dialog_test)(HWND);
+INT_PTR native_modal(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC proc, LPARAM arg) {
+    (void)owner;
+    if (!dialog_test || !IS_INTRESOURCE(resource) || expected_dialog != LOWORD(resource)) {
+        fprintf(stderr, "Unexpected modal dialog %u\n", LOWORD(resource));
+        exit(1);
+    }
+    if (!instance)
+        instance = GetModuleHandleW(NULL);
+    // Keep the client origin at (0, 0) so saved window coordinates survive a test round trip.
+    HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL);
+    CHECK(parent);
+    HWND h = test_child_dialog(instance, resource, parent, proc, arg);
     int (*run)(HWND) = dialog_test;
     dialog_test = NULL;
     int result = run(h);

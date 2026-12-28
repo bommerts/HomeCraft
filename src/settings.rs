@@ -1596,7 +1596,7 @@ fn restore_preferences(mut prefs: PlanEdit<'_>) {
     prefs.retain_fields(|key| {
         matches!(
             key.to_bytes(),
-            b"recentFiles" | b"mainWindow" | b"estimatingMasterList"
+            b"recentFiles" | b"mainWindow" | b"estimatingMasterList" | b"workspaces"
         )
     });
     if let Some(favorites) = favorites {
@@ -4133,7 +4133,7 @@ fn file_details_own_their_values_and_keep_the_size_thresholds() {
 /// # Safety
 /// The live editor owns its drawing on this thread. The title block
 /// dialog checks document identity and contents across nested commands.
-unsafe fn plan_info() {
+unsafe fn plan_info(options: bool) {
     let path = c"layout.titleBlock";
     let original = unsafe { PlanRef::from_raw(plan()) }.property(path);
     let stamp = original.stamp(0);
@@ -4144,7 +4144,7 @@ unsafe fn plan_info() {
         None
     }
     .unwrap_or_else(json::Owned::empty_object);
-    if !unsafe { edit_title_block(app().main.get(), &mut draft) }
+    if !unsafe { edit_project_info(app().main.get(), &mut draft, options) }
         || draft.view().stamp(0) == stamp
         || (!present && draft.view().count() == 0)
     {
@@ -4266,8 +4266,8 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
             FILE_DETAILS => {
                 file_information();
             }
-            PLAN_INFO => {
-                plan_info();
+            PLAN_INFO | LAYOUT_OPTIONS => {
+                plan_info(cmd == LAYOUT_OPTIONS);
             }
             ACTION_HISTORY => {
                 history();
@@ -4380,9 +4380,10 @@ mod preference_tests {
 
     #[test]
     fn preference_reset_preserves_only_the_saved_lists_and_window() {
-        let mut prefs=data(br#"{"recentFiles":["a"],"mainWindow":{"left":50},"libraryBrowser":{"favorites":["x"],"expanded":true},"custom":45,"estimatingMasterList":{"x":25},"newPlanUnits":"metric"}"#);
+        let mut prefs=data(br#"{"recentFiles":["a"],"mainWindow":{"left":50},"libraryBrowser":{"favorites":["x"],"expanded":true},"custom":45,"estimatingMasterList":{"x":25},"workspaces":[{"name":"Details"}],"newPlanUnits":"metric"}"#);
         restore_preferences(prefs.edit());
-        assert_eq!(prefs.view().count(), 5);
+        assert_eq!(prefs.view().count(), 6);
+        assert!(prefs.view().field(c"workspaces").at(0).is(c"name", c"Details"));
         assert_eq!(prefs.view().field(c"recentFiles").at(0).as_text(), c"a");
         assert_eq!(
             prefs

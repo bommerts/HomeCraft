@@ -728,6 +728,12 @@ pub const DETAIL_DESIGNATIONS: i32 = 5548;
 pub const DETAIL_SHEET: i32 = 5549;
 pub const X18_LIBRARY: i32 = 5550;
 pub const WALL_BAND: i32 = 5551;
+pub const CUSTOM_TOOLBARS: i32 = 5552;
+pub const CUSTOM_WORKSPACES: i32 = 5553;
+pub const DETAIL_BROWSER: i32 = 5554;
+pub const IMPORT_DETAILS: i32 = 5555;
+pub const EXPORT_DETAIL: i32 = 5556;
+pub const LAYOUT_OPTIONS: i32 = 5557;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;
@@ -4204,6 +4210,14 @@ extern "C" {
         a4: *mut c_void,
     ) -> bool;
     pub fn native_file(a0: *mut u16, a1: bool, a2: *mut u16, a3: *mut u16) -> bool;
+    pub fn native_modeless(
+        instance: *mut c_void,
+        resource: *mut u16,
+        owner: *mut c_void,
+        proc: DialogProc,
+        arg: i64,
+    ) -> *mut c_void;
+    pub fn native_drop_target(point: tagPOINT) -> *mut c_void;
     pub fn native_modal(
         a0: *mut c_void,
         a1: *mut u16,

@@ -4858,7 +4858,7 @@ fn sketch(row: Row) -> Option<Sketch> {
     if !draw(&mut s, row.name) {
         return None;
     }
-    s.finish(row.name);
+    s.finish(&row.label());
     Some(s)
 }
 
@@ -4878,10 +4878,11 @@ fn install(mut drawing: PlanEdit<'_>, row: Row) -> Result<(CString, bool), Insta
         return Err(InstallError::Full);
     }
     let content = sketch(row).ok_or(InstallError::Unknown)?;
-    let mut name = owned_text(row.name);
+    let label = row.label();
+    let mut name = owned_text(&label);
     let mut copy = 2;
     while defs.children().any(|def| def.is(c"name", &name)) {
-        name = owned_text(&format!("{} {copy}", row.name));
+        name = owned_text(&format!("{label} {copy}"));
         copy += 1;
     }
     let mut def = drawing.append_entity(c"cadBlockDefs", None);

@@ -135,6 +135,62 @@ from the Microsoft C/C++ extension.
   points and lines, hills, valleys, retaining walls, driveways, pads, contour
   lines and plants.
 
+### Customize your workspace
+
+Open **Customize > Tool Search** and try words like “hotkeys”, “personal
+details” or “sheet title”. The results show the command's menu path and
+assigned shortcut. Use **Customize > Keyboard Shortcuts** to change a key
+for the view where you use it. Check **Include unassigned** to give a
+command its first shortcut.
+
+To put the Detail Browser on a toolbar, open the plan view and choose
+**Customize > Customize Toolbars**. Search for “Detail Browser”, select a
+toolbar and click **Add**. Move the button up or down in the list, then
+choose **OK**. **Restore Default** resets the selected toolbar. Button
+choices apply to the current view and toolbar configuration.
+
+Arrange your side panels and choose **Customize > Workspaces**. Enter a
+name and click **Save Current**. Select a saved workspace and choose **Use**
+to restore its toolbars, shortcuts and panel arrangement. Up to 16 named
+workspaces are kept in your Windows profile.
+
+### Reuse a detail in another project
+
+1. Open **CAD > Detail Browser**. Select a detail from **This plan** and
+   choose **Save to My Details**. To get started with an empty plan, choose
+   **Manage Plan Details** and load the construction examples.
+2. Open the destination project. In the browser, choose **My Details**,
+   search by name and drag a detail onto the plan. Double-clicking starts
+   the placement tool. The project gets its own copy. Replacing or removing
+   a personal copy leaves details in earlier projects intact.
+3. Use **Export** for one `.hcdetail` file with its supporting resources, or
+   a full-size 2D DXF in inches. DXF converts notes to text and omits images
+   and live links. **Import** accepts `.hcdetail`, details from a `.house`
+   project, editable DXF or supported CAD and text from one floor of a
+   binary `.plan`. Check the DXF units and compare imported geometry and
+   notes with the original. Binary plan import is partial and read-only.
+
+My Details is local to your Windows profile. It holds up to 512 details
+or 32 MB in total. Export a copy before removing a detail you want to keep.
+
+### Automatic sheet titles
+
+Choose **File > Project Information > Layout Options**, or open **File >
+Layout Options** directly. Automatic titles are enabled in new built-in
+templates. Turn them on in existing projects when you want to change the
+printed labels.
+
+- Choose **Existing**, **Proposed**, **No prefix** or **From file name**.
+  The last option recognizes `-AB`, “existing”, “as built” and “as-built”
+  for Existing, and `-N`, “new” and “proposed” for Proposed. “Newport” and
+  “Smith-North” do not match.
+- The three lists match words in the view name or layer set. By default,
+  “schedule, legend, site, plot, render” skips the Existing or Proposed
+  prefix. Clear a list to remove those exceptions. Hiding a scale label
+  leaves the actual drawing scale unchanged.
+- Edit a frame's **View title** to keep your wording. Its **Title** tab
+  lets you return to automatic naming or override the scale label.
+
 ### Connected plan views and construction details
 
 1. Frame a floor in plan view. In **Tools > Layer Settings > Manage Saved
@@ -167,7 +223,7 @@ from the Microsoft C/C++ extension.
    local origin and where the next section starts. Choose the same scale
    for the whole stack. Individual details can use scales up to full size.
 
-Details and saved views live in the `.house` file. **Tools > Project
+Project details and saved views live in the `.house` file. **Tools > Project
 Standards and Analysis** can copy details and default wording from another
 plan, add schedules and view presets, and report areas by floor and room
 type. Review the example details and adapt them to the project before use.

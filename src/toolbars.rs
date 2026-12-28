@@ -1,4 +1,6 @@
 use crate::*;
+#[path = "workspaces.rs"]
+mod workspaces;
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, CString},
@@ -1546,14 +1548,23 @@ impl<'a> ToolQuery<'a> {
         } else {
             let mut path = [0; 512];
             let mut hint = [0; 1536];
+            let mut aliases = [0; 512];
+            let mut label = [0; 512];
             let plen = search_text(a.text(c"path"), &mut path);
             let hlen = search_text(a.text(c"hint"), &mut hint);
+            let alen = search_text(a.text(c"aliases"), &mut aliases);
+            let llen = search_text(a.text(c"label"), &mut label);
             if !self.words.iter().all(|w| {
                 substring(name, w) || substring(&path[..plen], w) || substring(&hint[..hlen], w)
+                    || substring(&aliases[..alen], w) || substring(&label[..llen], w)
             }) {
                 return 0;
             }
-            20
+            if self.words.iter().all(|w| word_prefix(&aliases[..alen], w)) {
+                35
+            } else {
+                20
+            }
         };
         if a.is(c"category", c"tool") {
             score += 2;
@@ -2057,6 +2068,7 @@ fn button_size(prefs: PlanRef<'_>) -> i32 {
 fn settings_stamp(prefs: PlanRef<'_>, key: &CStr, dark: bool, dpi: i32) -> u64 {
     let mut stamp = prefs.field(c"toolbarsHidden").stamp(0);
     stamp = prefs.field(c"toolbarArrangement").field(key).stamp(stamp);
+    stamp = prefs.field(c"toolbarButtons").field(key).stamp(stamp);
     stamp = prefs.field(c"toolbarMode").stamp(stamp);
     stamp = prefs.field(c"toolbarButtonSize").stamp(stamp);
     for &b in key.to_bytes() {
@@ -2724,6 +2736,10 @@ impl BarMenu {
             wide_str!("Reset Toolbar Positions"),
             self.arranged,
         );
+        menu.separator();
+        menu.command(CUSTOM_TOOLBARS, wide_str!("Customize Toolbars..."), true);
+        menu.command(KEY_EDITOR, wide_str!("Keyboard Shortcuts..."), true);
+        menu.command(CUSTOM_WORKSPACES, wide_str!("Workspaces..."), true);
     }
 }
 
@@ -3786,6 +3802,10 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
 fn run_command(cmd: i32) -> bool {
     if !editor_available() {
         return false;
+    }
+    if matches!(cmd, CUSTOM_TOOLBARS | CUSTOM_WORKSPACES) {
+        workspaces::customize(cmd);
+        return true;
     }
     let bars = BARS.with(Rc::clone);
     if edit_toolbar_command(cmd) {
@@ -5429,6 +5449,7 @@ impl BandPlan {
         let Tables { library, prefs } = tables;
         let layout = ToolbarLayout::current(library, prefs);
         let hidden = prefs.field(c"toolbarsHidden");
+        let buttons = workspaces::ButtonLayout::read(library, prefs, &layout);
         Self {
             rows: layout
                 .order(prefs)
@@ -5436,7 +5457,7 @@ impl BandPlan {
                 .map(|row| {
                     row.into_iter()
                         .filter(|s| !hidden_bar(hidden, s.id()))
-                        .filter_map(PlanRef::duplicate)
+                        .filter_map(|section| buttons.build(section))
                         .collect()
                 })
                 .collect(),
@@ -5745,6 +5766,31 @@ mod search_tests {
         assert!(ToolQuery::parse(&[65; 255]).is_some());
         assert!(ToolQuery::parse(&[65; 256]).is_none());
     }
+    #[test]
+    fn customization_and_detail_search_find_names_and_synonyms() {
+        let library = json::Owned::from_bytes(include_bytes!("../native/library.json")).unwrap();
+        let actions = library.view().field(c"actions");
+        for (query, key) in [
+            ("keyboard shortcuts", c"help.keys"),
+            ("remap hotkeys", c"help.keys"),
+            ("arrange toolbar", c"customize.toolbars"),
+            ("my details", c"cad.detailBrowser"),
+            ("workspace profiles", c"customize.workspaces"),
+            ("existing proposed", c"layout.titleOptions"),
+            ("save detail DXF", c"cad.exportDetail"),
+        ] {
+            let query: Vec<_> = query.encode_utf16().collect();
+            let matched =
+                matching_actions(ToolQuery::parse(&query).unwrap(), actions, 12, |_| true);
+            assert!(
+                matched.iter().any(|&i| actions.at(i).id() == key),
+                "{key:?}"
+            );
+            assert_ne!(toolbar_command(library.view(), key), 0);
+            assert!(icon_number(library.view(), key) >= 0);
+        }
+    }
+
     #[test]
     fn rank_exact_prefix_and_hint_and_remove_duplicates() {
         let src = br#"[

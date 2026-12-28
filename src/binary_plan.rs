@@ -2735,7 +2735,7 @@ struct Marks {
     down: V,
 }
 
-impl BinaryPlanReader<'_> {
+impl<'a> BinaryPlanReader<'a> {
     /// Check the walls on both sides of a landing, and how wide a passage
     /// through them can be. Nothing has changed if either does not fit.
     fn exit_walls(
@@ -3025,6 +3025,74 @@ impl BinaryPlanReader<'_> {
 
     /* The whole plan */
 
+    /// A detail import only reads records directly on a floor. A nested
+    /// line can be a wall axis or part of an object, not a drawing line.
+    /// Accept geometry with a validated direction and length, or complete
+    /// rich-text paragraphs, even if building records use another version.
+    /// Points and embedded pictures have less structure, so keep them tied
+    /// to the format with a known record layout.
+    fn detail_floors(&mut self, file: Record<'a>) -> Result<(), Failure> {
+        self.plan.edit().replace_object(c"settings");
+        self.plan
+            .edit()
+            .replace(c"levels", json::Owned::empty_array());
+        for record in file.children().filter(|r| r.kind() == 30) {
+            if self.floors.len() >= MAX_FLOORS {
+                return Err(too_large());
+            }
+            let (z, height) = self.floor_header(record);
+            self.floors.push(Storey {
+                record,
+                rejected: Vec::new(),
+                id: CString::default(),
+                elevation: 0.,
+                z,
+                height: if height == 0. { 108. } else { height },
+                walls: 0..0,
+                placed: 0..0,
+            });
+        }
+        if self.floors.is_empty() {
+            return Err(wide_str!(
+                "No readable floors found. Choose a binary .plan file."
+            ));
+        }
+        self.levels();
+        for floor in 0..self.floors.len() {
+            for r in self.floors[floor].record.children() {
+                if !matches!(r.kind(), 25 | 31 | 33 | 48 | 52 | 67 | 75 | 320) {
+                    continue;
+                }
+                self.items += 1;
+                if self.items > MAX_ITEMS {
+                    return Err(too_large());
+                }
+                match r.kind() {
+                    25 => {
+                        let pos = r.pair(50);
+                        let layer = r.long(42) as i32;
+                        if layer != 0 && layer != -3 && within(pos, 50_000.) {
+                            if let Some(name) = labels(r, 72).1 {
+                                self.note(floor, pos, name, 0.);
+                            }
+                        }
+                    }
+                    320 => {
+                        self.rich_text(floor, r);
+                    }
+                    67 | 75 if self.report.version != FORMAT_2994 => {}
+                    _ => {
+                        self.cad(floor, r);
+                    }
+                }
+                if self.vertices > MAX_VERTICES {
+                    return Err(too_large());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn convert(&mut self, template: json::Owned) -> Result<bool, Failure> {
         self.plan = template;
         self.plan
@@ -3180,6 +3248,15 @@ fn import(
     report: &mut PlanImportReport,
     library: PlanRef<'_>,
 ) -> Result<ImportedDrawing, Failure> {
+    decode_drawing(bytes, report, library, false)
+}
+
+fn decode_drawing(
+    bytes: &[u8],
+    report: &mut PlanImportReport,
+    library: PlanRef<'_>,
+    details_only: bool,
+) -> Result<ImportedDrawing, Failure> {
     let file = Bytes(bytes);
     if bytes.len() < 16 || !bytes.starts_with(&[1, 0xca]) {
         return Err(wide_str!("Choose a valid binary .plan file."));
@@ -3209,7 +3286,11 @@ fn import(
         report,
         library,
         plan: json::Owned::empty_object(),
-        definitions: wall_types(&items),
+        definitions: if details_only {
+            Vec::new()
+        } else {
+            wall_types(&items)
+        },
         custom: Vec::new(),
         uses: HashMap::new(),
         walls: Vec::new(),
@@ -3220,10 +3301,23 @@ fn import(
         shift: V::default(),
         pitch: f64::NAN,
     };
-    let found = reader.collect_floors(Record {
+    let root = Record {
         items: &items,
         index: 0,
-    });
+    };
+    if details_only {
+        if sheet {
+            return Err(wide_str!(
+                "Choose a .plan drawing instead of a .layout sheet."
+            ));
+        }
+        reader.detail_floors(root)?;
+        return Ok(ImportedDrawing {
+            drawing: reader.plan,
+            needs_roof: false,
+        });
+    }
+    let found = reader.collect_floors(root);
     if sheet && reader.floors.len() <= 1 && reader.walls.is_empty() {
         return Err(wide_str!(
             "Choose a .plan drawing instead of a .layout sheet."
@@ -3308,6 +3402,14 @@ pub(crate) unsafe fn import_binary_plan(
     let loaded = unsafe { PlanImport::from_file(path) };
     loaded.describe(out);
     loaded.result.ok()
+}
+
+/// Read a private draft with just floor CAD and text. No scene, roof
+/// rebuild or change to the open document is needed.
+pub(crate) fn read_detail_source(path: &[u16]) -> Result<json::Owned, &'static [u16]> {
+    let bytes = read_file(OsString::from_wide(path))?;
+    decode_drawing(&bytes, &mut blank_report(), PlanRef::empty(), true)
+        .map(|result| result.drawing)
 }
 
 /// # Safety
@@ -3726,6 +3828,55 @@ mod tests {
         seal(&mut r);
         let items = index(&r);
         assert_eq!(paragraphs(only(&items)), "H\u{1f600}\nB");
+    }
+
+    #[test]
+    fn detail_import_checks_the_record_and_ignores_unrelated_objects() {
+        let mut line = record(31, 360);
+        put_run(&mut line, 320, v(12., -4.), v(1., 0.), 44.);
+        let mut bad_line = line.clone();
+        put(&mut bad_line, 336, 3f64.to_le_bytes());
+        let mut wall = record(6, 8);
+        wall.extend(&line);
+        seal(&mut wall);
+        let mut rich = record(320, 100);
+        for (i, n) in [(50, 12f64), (58, 17.), (82, 2.), (90, 12.)] {
+            put(&mut rich, i, n.to_le_bytes());
+        }
+        let mut part = record(329, 32);
+        put(&mut part, 8, 1u32.to_le_bytes());
+        put(&mut part, 12, 4u32.to_le_bytes());
+        for (i, ch) in "Sill".chars().enumerate() {
+            put(&mut part, 16 + 4 * i, (ch as u32).to_le_bytes());
+        }
+        rich.extend(part);
+        seal(&mut rich);
+        let mut floor = record(30, 24);
+        floor.extend(wall);
+        floor.extend(bad_line);
+        floor.extend(line);
+        floor.extend(rich);
+        seal(&mut floor);
+        let mut file = vec![1, 0xca];
+        file.resize(14, 0);
+        file.extend(record(30, 24));
+        file.extend(floor);
+        for version in [2994u32, 3589, 3810] {
+            put(&mut file, 2, version.to_le_bytes());
+            let parsed = decode_drawing(&file, &mut blank_report(), PlanRef::empty(), true).unwrap();
+            assert!(!parsed.needs_roof);
+            let plan = parsed.drawing.view();
+            assert!(plan.field(c"walls").is_null());
+            assert_eq!(plan.field(c"levels").count(), 2);
+            assert_eq!(plan.field(c"cadShapes").count(), 1);
+            let shape = plan.field(c"cadShapes").at(0);
+            assert!(shape.is(c"levelId", c"L2") && shape.is(c"kind", c"line"));
+            assert_eq!(shape.field(c"pts").at(1).num(c"x"), 56.);
+            assert_eq!(plan.field(c"annotations").count(), 1);
+            assert!(plan.field(c"annotations").at(0).is(c"text", c"Sill"));
+        }
+        file.pop();
+        assert!(decode_drawing(&file, &mut blank_report(), PlanRef::empty(), true).is_err());
     }
 
     #[test]

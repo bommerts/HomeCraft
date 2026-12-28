@@ -2742,6 +2742,7 @@ unsafe extern "C" {
     pub fn GetCommandLineW() -> *mut u16;
     pub safe fn GetCurrentProcessId() -> u32;
     pub fn GetCursorPos(a0: *mut tagPOINT) -> i32;
+    pub fn WindowFromPoint(point: tagPOINT) -> *mut c_void;
     pub fn GetDC(a0: *mut c_void) -> *mut c_void;
     pub fn GetDCEx(a0: *mut c_void, a1: *mut c_void, a2: u32) -> *mut c_void;
     pub fn GetDateFormatEx(

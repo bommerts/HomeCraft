@@ -208,6 +208,22 @@ pub unsafe extern "C" fn native_file(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn native_modeless(
+    instance: *mut c_void,
+    resource: *mut u16,
+    owner: *mut c_void,
+    proc: DialogProc,
+    arg: i64,
+) -> *mut c_void {
+    CreateDialogParamW(instance, resource, owner, proc, arg)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn native_drop_target(point: tagPOINT) -> *mut c_void {
+    WindowFromPoint(point)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn native_modal(
     instance: *mut c_void,
     resource: *mut u16,

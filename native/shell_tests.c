@@ -2931,6 +2931,8 @@ static int custom_keys(HWND h) {
     SendMessageW(h, WM_COMMAND, 13, 0);
     CHECK(ListView_GetItemCount(list) > count(get(app.lib.data, "actions")));
     CHECK(grid_row(h, L"Command", L"Interior Wall") >= 0);
+    SetDlgItemTextW(h, 11, L"my details");
+    CHECK(grid_row(h, L"Command", L"Detail Browser…") >= 0);
     return IDOK;
 }
 static int update_keys(HWND h) {
@@ -4785,6 +4787,123 @@ static void dialog_press(HWND h, int id0) {
 static void dialog_pick(HWND h, int id0, int n) {
     CHECK(ListBox_SetCurSel(GetDlgItem(h, id0), n) == n);
     SendMessageW(h, WM_COMMAND, MAKEWPARAM(id0, LBN_SELCHANGE), (LPARAM)GetDlgItem(h, id0));
+}
+static int edit_toolbar_buttons(HWND h) {
+    HWND commands = GetDlgItem(h, 11), buttons = GetDlgItem(h, 13);
+    CHECK(ComboBox_GetCount(GetDlgItem(h, 12)) > 1);
+    CHECK(SetDlgItemTextW(h, 10, L"detail browser"));
+    int pos = ListBox_FindString(commands, -1, L"Detail Browser");
+    CHECK(pos >= 0);
+    dialog_pick(h, 11, pos);
+    int n = ListBox_GetCount(buttons);
+    CHECK(n > 0);
+    dialog_press(h, 14);
+    CHECK(ListBox_GetCount(buttons) == n + 1 && ListBox_GetCurSel(buttons) == n);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 14)));
+    dialog_press(h, 16);
+    CHECK(ListBox_GetCurSel(buttons) == n - 1);
+    dialog_press(h, 17);
+    dialog_press(h, 15);
+    CHECK(ListBox_GetCount(buttons) == n && IsWindowEnabled(GetDlgItem(h, 14)));
+    dialog_press(h, 14);
+    return IDOK;
+}
+static int restore_toolbar_buttons(HWND h) {
+    HWND list = GetDlgItem(h, 13);
+    CHECK(ListBox_FindString(list, -1, L"Detail Browser") >= 0);
+    dialog_press(h, 19);
+    CHECK(ListBox_FindString(list, -1, L"Detail Browser") == LB_ERR);
+    return IDOK;
+}
+static int cancel_toolbar_buttons(HWND h) {
+    restore_toolbar_buttons(h);
+    return IDCANCEL;
+}
+static int save_workspace(HWND h) {
+    CHECK(SetDlgItemTextW(h, 10, L"  Details  "));
+    dialog_press(h, 11);
+    CHECK(ListBox_GetCount(GetDlgItem(h, 12)) == 1);
+    return IDCANCEL;
+}
+static int select_workspace(HWND h) {
+    dialog_pick(h, 12, 0);
+    wchar_t name[100];
+    CHECK(GetDlgItemTextW(h, 10, name, COUNT(name)) && !wcscmp(name, L"Details"));
+    dialog_press(h, IDOK);
+    return IDOK;
+}
+static int delete_workspace(HWND h) {
+    expect_prompt(L"Workspaces", L"Delete", IDYES);
+    dialog_press(h, 13);
+    CHECK(!ListBox_GetCount(GetDlgItem(h, 12)));
+    return IDCANCEL;
+}
+static int title_options(HWND h) {
+    wchar_t keywords[160];
+    CHECK(GetDlgItemTextW(h, 302, keywords, COUNT(keywords)) &&
+          !wcscmp(keywords, L"schedule, legend, site, plot, render"));
+    inspector_check(h, 0, true);
+    inspector_choose(h, 1, L"Existing");
+    inspector_change(h, 2, L"");
+    inspector_check(h, 6, true);
+    inspector_change(h, 8, L"20");
+    return IDOK;
+}
+static void customization_commands(void) {
+    command(NEW_PLAN);
+    command(BAR_CONFIG);
+    const int bars = command_id("customize.toolbars"), saved = command_id("customize.workspaces");
+    CHECK(bars > 0 && saved > 0 && command_id("file.projectInformation") == PLAN_INFO);
+    CHECK(!get(app.prefs, "toolbarButtons") && !get(app.prefs, "workspaces"));
+    int original = (int)SendMessageW(band_control(bars_host(), 0), TB_BUTTONCOUNT, 0, 0);
+    expect_step((DialogStep){238, L"Customize Toolbars", NULL, edit_toolbar_buttons});
+    command(bars);
+    Json *spec = get(get(app.prefs, "toolbarButtons"), "default|plan");
+    CHECK(count(spec) == 1);
+    uint64_t stamp = json_stamp(0, spec);
+    HWND bar = band_control(bars_host(), 0);
+    TBBUTTON button = {0};
+    CHECK(SendMessageW(bar, TB_BUTTONCOUNT, 0, 0) == original + 1);
+    CHECK(SendMessageW(bar, TB_GETBUTTON, original, (LPARAM)&button));
+    CHECK(button.fsState & TBSTATE_ENABLED);
+    command(button.idCommand);
+    posted_command(command_id("cad.detailBrowser"));
+    HWND browser = FindWindowExW(app.main, NULL, L"#32770", L"Detail Browser");
+    CHECK(browser && !IsWindowVisible(browser));
+    SendMessageW(browser, WM_CLOSE, 0, 0);
+    CHECK(!IsWindow(browser));
+    expect_step((DialogStep){238, NULL, NULL, cancel_toolbar_buttons});
+    command(bars);
+    CHECK(stamp == json_stamp(0, get(get(app.prefs, "toolbarButtons"), "default|plan")));
+    expect_step((DialogStep){239, L"Workspaces", NULL, save_workspace});
+    command(saved);
+    CHECK(is(at(get(app.prefs, "workspaces"), 0), "name", "Details"));
+    expect_step((DialogStep){238, NULL, NULL, restore_toolbar_buttons});
+    command(bars);
+    CHECK(!get(app.prefs, "toolbarButtons"));
+    CHECK(SendMessageW(band_control(bars_host(), 0), TB_BUTTONCOUNT, 0, 0) == original);
+    expect_step((DialogStep){239, NULL, NULL, select_workspace});
+    command(saved);
+    CHECK(stamp == json_stamp(0, get(get(app.prefs, "toolbarButtons"), "default|plan")));
+    CHECK(SendMessageW(band_control(bars_host(), 0), TB_BUTTONCOUNT, 0, 0) == original + 1);
+    expect_step((DialogStep){239, NULL, NULL, delete_workspace});
+    command(saved);
+    CHECK(!get(app.prefs, "workspaces"));
+    expect_step((DialogStep){238, NULL, NULL, restore_toolbar_buttons});
+    command(bars);
+    CHECK(!get(app.prefs, "toolbarButtons") && !dirty(&app.doc));
+    int options = command_id("layout.titleOptions");
+    CHECK(options > 0);
+    expect_inspector(L"Layout Options", title_options);
+    command(options);
+    Json *block = property(plan(), "layout.titleBlock");
+    CHECK(flag(block, "autoTitles") && is(block, "projectCondition", "existing"));
+    CHECK(get(block, "removeCondition") && is(block, "removeCondition", ""));
+    CHECK(flag(block, "useScaleBar") && num(block, "scaleBarLength") == 20);
+    CHECK(dirty(&app.doc) && !workspace_find(SHEETS));
+    command(UNDO);
+    CHECK(!dirty(&app.doc));
+    check_ui_idle();
 }
 static HWND active_type_editor;
 static int stud_layer(HWND h) {
@@ -8096,6 +8215,118 @@ static int use_section_defaults(HWND h) {
     CHECK(IsWindow(h));
     return IDOK;
 }
+static void drag_browser_detail(HWND h, HWND target) {
+    HWND list = GetDlgItem(h, 12);
+    NMLISTVIEW event = {.hdr = {list, 12, LVN_BEGINDRAG}, .iItem = 0};
+    SendMessageW(h, WM_NOTIFY, 12, (LPARAM)&event);
+    CHECK(GetCapture() == h);
+    RECT r;
+    CHECK(GetClientRect(app.canvas, &r) && r.right > 2 && r.bottom > 2);
+    POINT p = {r.right / 2, r.bottom / 2};
+    CHECK(ClientToScreen(app.canvas, &p) && ScreenToClient(h, &p));
+    test_drop_target = target;
+    SendMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+    test_drop_target = NULL;
+    CHECK(GetCapture() != h);
+}
+static void detail_browser_commands(const wchar_t *dir) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    wchar_t pack[1100], dxf[1100], personal[1100];
+    swprintf(pack, COUNT(pack), L"%ls\\Detail.hcdetail", dir);
+    swprintf(dxf, COUNT(dxf), L"%ls\\Detail.dxf", dir);
+    swprintf(personal, COUNT(personal), L"%ls\\HomeCraft-details.json", dir);
+    expect_choice(L"CAD Detail Management", L"Load construction");
+    expect_choice(L"Construction Detail Examples", L"All example");
+    expect_choice(L"CAD Detail Management", NULL);
+    command(command_id("cad.detailManagement"));
+    command(command_id("cad.detailBrowser"));
+    HWND h = FindWindowExW(app.main, NULL, L"#32770", L"Detail Browser");
+    CHECK(h && !IsWindowVisible(h));
+    HWND list = GetDlgItem(h, 12);
+    CHECK(ListView_GetItemCount(list) == 70);
+    SetDlgItemTextW(h, 10, L"no detail with this name");
+    CHECK(!ListView_GetItemCount(list) && !IsWindowEnabled(GetDlgItem(h, 1)));
+    SetDlgItemTextW(h, 10, L"");
+    CHECK(ListView_GetItemCount(list) == 70 && IsWindowEnabled(GetDlgItem(h, 1)));
+    paint_control(h, 13);
+    int before = app.doc.current;
+    dialog_press(h, 15);
+    CHECK(app.doc.current == before && GetFileAttributesW(personal) != INVALID_FILE_ATTRIBUTES);
+    combo_select(h, 11, 2);
+    CHECK(ListView_GetItemCount(list) == 1);
+    expect_choice(L"Export Detail", L"HomeCraft detail");
+    expect_file(true, L"hcdetail", pack);
+    dialog_press(h, 17);
+    CHECK(GetFileAttributesW(pack) != INVALID_FILE_ATTRIBUTES);
+    expect_choice(L"Export Detail", L"CAD drawing");
+    expect_file(true, L"dxf", dxf);
+    dialog_press(h, 17);
+    CHECK(GetFileAttributesW(dxf) != INVALID_FILE_ATTRIBUTES);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    SendMessageW(h, WM_TIMER, 1, 0);
+    CHECK(!count(get(plan(), "cadBlockDefs")) && ListView_GetItemCount(list) == 1);
+    drag_browser_detail(h, list);
+    CHECK(!dirty(&app.doc));
+    drag_browser_detail(h, app.canvas);
+    CHECK(count(get(plan(), "cadBlockDefs")) == 1 && count(get(plan(), "cadBlocks")) == 1);
+    command(UNDO);
+    CHECK(!dirty(&app.doc) && !count(get(plan(), "cadBlockDefs")) && !count(get(plan(), "cadBlocks")));
+    expect_file(false, L"hcdetail", pack);
+    expect_prompt(L"Detail Browser", L"Add 1 CAD detail", IDYES);
+    dialog_press(h, 16);
+    CHECK(count(get(plan(), "cadBlockDefs")) == 1 && !count(get(plan(), "cadBlocks")));
+    dialog_press(h, IDOK);
+    CHECK(app.variant == CAD_INSERT_BLOCK && cad_block_click(v(160, 240)));
+    CHECK(count(get(plan(), "cadBlockDefs")) == 1 && count(get(plan(), "cadBlocks")) == 1);
+    command(SELECT_TOOL);
+    dialog_press(h, 19);
+    expect_prompt(L"Detail Browser", L"Remove", IDYES);
+    dialog_press(h, 15);
+    CHECK(ListView_GetItemCount(list) == 0 && count(get(plan(), "cadBlockDefs")) == 1);
+    dialog_press(h, IDCANCEL);
+    CHECK(!IsWindow(h));
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    expect_file(false, L"hcdetail", dxf);
+    expect_choice(L"DXF Detail Units", L"Inches");
+    expect_prompt(L"Detail Browser", L"Add 1 CAD detail", IDYES);
+    command(command_id("cad.importDetail"));
+    CHECK(count(get(plan(), "cadBlockDefs")) == 1);
+    command(UNDO);
+    CHECK(!dirty(&app.doc));
+    CHECK(DeleteFileW(pack) && DeleteFileW(dxf) && DeleteFileW(personal));
+
+    // A drawing-only plan with two floors, including a CAD line on floor 2.
+    BYTE data[430] = {1, 0xca}, original[430];
+    put32(data + 2, 3810);
+    binary_plan_record(data + 14, 30, 24);
+    binary_plan_record(data + 38, 30, 392);
+    BYTE *line = data + 70;
+    binary_plan_record(line, 31, 360);
+    put64f(line + 320, 12);
+    put64f(line + 328, 6);
+    put64f(line + 336, 1);
+    put64f(line + 352, 48);
+    wchar_t sample[1100];
+    swprintf(sample, COUNT(sample), L"%ls\\CAD.plan", dir);
+    FILE *f = _wfopen(sample, L"wbx");
+    CHECK(f && fwrite(data, 1, sizeof data, f) == sizeof data && !fclose(f));
+    expect_file(false, L"hcdetail", sample);
+    expect_choice(L"Import Floor CAD and Text", L"Floor 2");
+    expect_prompt(L"Detail Browser", L"Only supported CAD shapes", IDYES);
+    command(command_id("cad.importDetail"));
+    Json *def = at(get(plan(), "cadBlockDefs"), 0);
+    CHECK(def && is(def, "name", "CAD - Floor 2") && count(get(def, "shapes")) == 1);
+    CHECK(!count(get(plan(), "walls")) && !*app.path);
+    f = _wfopen(sample, L"rb");
+    CHECK(f && fread(original, 1, sizeof original, f) == sizeof original && fgetc(f) == EOF && !fclose(f));
+    CHECK(!memcmp(data, original, sizeof data) && DeleteFileW(sample));
+    command(UNDO);
+    CHECK(!dirty(&app.doc));
+    check_ui_idle();
+}
 static void detail_sheet_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -9374,6 +9605,47 @@ static void verify_table_page(HENHMETAFILE page0, int i) {
     CHECK(printed_text(page0, i < 2 ? L"B2" : L"D4"));
 }
 static const PrintArea letter_area = {1020, 1320, 120, 120, 1020, 1320, 0, 0};
+static const wchar_t *expected_view_title;
+static void verify_view_title(HENHMETAFILE sheet, int page_number) {
+    CHECK(!page_number && printed_text(sheet, expected_view_title));
+}
+static void print_view_title(Json *layout, const wchar_t *expected) {
+    int first = 0;
+    expected_view_title = expected;
+    print_test = (PrintTest){L"Drawings", letter_area, 0, verify_view_title};
+    CHECK(print_pages(app.main, layout, &first, 1, false, (SheetStyle){0}) && print_test.pages == 1);
+    expected_view_title = NULL;
+}
+static void automatic_title_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *layout = layout_draft(plan()), *sheet = insert_sheet(layout, 0, NULL, false);
+    Json *block = get(layout, "titleBlock");
+    CHECK(sheet && flag(block, "autoTitles"));
+    Json *frame = sheet_view(layout, sheet, LY_PLAN, floor_data(), NULL);
+    CHECK(frame && is(frame, "title", "First Floor Plan"));
+    setstr(frame, "scale", "1:50");
+    setstr(frame, "layerSetId", "electrical-plan");
+    setstr(block, "projectCondition", "proposed");
+    print_view_title(layout, L"Proposed First Floor Electrical Plan    1:50");
+    setstr(block, "removeCondition", "electrical");
+    setstr(block, "removeScale", "electrical");
+    print_view_title(layout, L"First Floor Electrical Plan");
+    setstr(block, "removeCondition", "");
+    setstr(frame, "layerSetId", "roof-plan");
+    setbool(block, "useScaleBar", true);
+    setstr(block, "scaleBarChar", "=");
+    setnum(block, "scaleBarLength", 4);
+    print_view_title(layout, L"Proposed Roof Plan ==== 1:50");
+    CHECK(is(frame, "title", "First Floor Plan") && is(frame, "scale", "1:50"));
+    setstr(frame, "title", "East canopy");
+    setstr(frame, "titleMode", "manual");
+    setstr(frame, "scaleMode", "hide");
+    print_view_title(layout, L"East canopy");
+    CHECK(!dirty(&app.doc));
+    drop(layout);
+    check_ui_idle();
+}
 static void printer_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -12793,7 +13065,7 @@ static void transform_commands(void) {
     check_ui_idle();
 }
 static int help_shortcuts(HWND h) {
-    check_control_text(h, 10, L"Create Hotkey List");
+    check_control_text(h, 10, L"Keyboard Shortcuts");
     for (int i = 11; i <= 15; i++) {
         HWND label = GetDlgItem(h, i);
         wchar_t text0[512];
@@ -18054,6 +18326,7 @@ int main(int argc, char **argv) {
     RUN_TEST(history_commands());
     RUN_TEST(keyboard_commands());
     RUN_TEST(help_commands());
+    RUN_TEST(customization_commands());
     RUN_TEST(object_report_commands());
     RUN_TEST(search_commands());
     RUN_TEST(family_defaults_commands());
@@ -18156,6 +18429,7 @@ int main(int argc, char **argv) {
     RUN_TEST(build_roof_commands());
     RUN_TEST(shared_property_commands());
     RUN_TEST(linked_plan_commands());
+    RUN_TEST(detail_browser_commands(dir));
     RUN_TEST(detail_sheet_commands());
     RUN_TEST(block_commands());
     RUN_TEST(coordinate_commands());
@@ -18172,6 +18446,7 @@ int main(int argc, char **argv) {
     RUN_TEST(search_state_commands());
     RUN_TEST(note_style_commands());
     RUN_TEST(inspector_commands());
+    RUN_TEST(automatic_title_commands());
     RUN_TEST(printer_commands());
     RUN_TEST(plan_output_commands(dir));
     RUN_TEST(report_commands(dir));

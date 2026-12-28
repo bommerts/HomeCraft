@@ -8678,8 +8678,8 @@ unsafe fn dispatch_browser(cmd: i32) {
 // Keep the inventory in source order. Repeated names (even in one folder)
 // are distinct presets and are addressable by their short row number.
 fn inventory_choice(row: inventory::Row) -> ListChoice {
-    let title = CString::new(row.name).unwrap();
-    let mut hint = format!("{} / {}  #{}", row.kind, row.folder, row.index + 1);
+    let title = CString::new(row.label().as_bytes()).unwrap();
+    let mut hint = format!("{} / {}  #{}", row.kind, row.path(), row.index + 1);
     for field in [row.scientific, row.common, row.variety, row.aliases] {
         if !field.is_empty() {
             hint.push_str("  ");

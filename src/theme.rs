@@ -2532,7 +2532,7 @@ mod dialogs {
             let resource = std::ptr::without_provenance_mut(d.resource as usize);
             // SAFETY: only the single-use ticket crosses into Windows.
             let h =
-                unsafe { CreateDialogParamW(instance, resource, owner, route_modeless, d.ticket) };
+                unsafe { native_modeless(instance, resource, owner, route_modeless, d.ticket) };
             if h.is_null() {
                 d.binding.set(Binding::Closed);
                 return false;

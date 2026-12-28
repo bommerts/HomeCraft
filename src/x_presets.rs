@@ -2934,7 +2934,7 @@ unsafe fn tell(text: &str) {
 
 /// Commit everything since the last change as one named undo step.
 unsafe fn publish(row: Row) {
-    let name = c_text(&format!("Apply {}", row.name));
+    let name = c_text(&format!("Apply {}", row.label()));
     app().action.set(fixed_text(&name));
     // SAFETY: callers hold no borrows of the plan or the selection.
     unsafe {

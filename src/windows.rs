@@ -1949,7 +1949,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.1.6\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.1.7\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the
@@ -2486,6 +2486,9 @@ pub(super) unsafe fn route_desktop_input(mut event: tagMSG) -> bool {
     };
     let key_down = event.message == WM_KEYDOWN;
     let escape = key_down && event.wParam == VK_ESCAPE as u64;
+    if let Some(handled) = unsafe { detail_browser_input(event) } {
+        return handled;
+    }
     if study_running() {
         // SAFETY: handles only. The sun study is a child dialog of the
         // main window and either handle may be stale or null.

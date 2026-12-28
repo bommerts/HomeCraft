@@ -267,7 +267,7 @@ pub unsafe extern "C" fn cad_block_outline(b: *mut Json, q: *mut V) -> bool {
     true
 }
 
-fn insert_block(mut drawing: PlanEdit<'_>, key: &CStr, level: &CStr, q: V) -> Option<i32> {
+pub(crate) fn insert_block(mut drawing: PlanEdit<'_>, key: &CStr, level: &CStr, q: V) -> Option<i32> {
     if key.is_empty() {
         return None;
     }
@@ -1047,7 +1047,10 @@ fn rename_definition(mut drawing: PlanEdit<'_>, index: i32, name: &CStr) {
     let retitle = |mut items: PlanEdit<'_>| {
         for i in 0..items.view().count() {
             let mut item = items.at(i);
-            if item.view().is(c"detailId", &key) && item.view().is(c"title", &old) {
+            if item.view().is(c"detailId", &key)
+                && item.view().is(c"title", &old)
+                && !item.view().is(c"titleMode", c"manual")
+            {
                 item.set_text(c"title", name);
             }
         }
@@ -1103,7 +1106,7 @@ unsafe fn rename_block(mark: &PropertyMark, target: DrawingRow, title: &[u16]) {
     unsafe { changed(true) };
 }
 
-unsafe fn begin_insert(key: &CStr, editable: bool) {
+pub(crate) unsafe fn begin_insert(key: &CStr, editable: bool) {
     let mut options = json::Owned::empty_object();
     options.edit().set_text(c"def", key);
     if editable {
@@ -1389,13 +1392,62 @@ impl PartOutline {
     }
 }
 
-fn add_detail(mut drawing: PlanEdit<'_>, content: &DetailContent, name: &CStr) -> Option<i32> {
+/// Build definitions in an imported, detached drawing. Walk the source
+/// arrays once. Imported layers and text styles are resolved on transfer.
+pub(crate) fn collect_detail(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    floor: i32,
+    name: &CStr,
+    keep_origin: bool,
+) -> Option<i32> {
+    let plan = drawing.view();
+    let level = plan.field(c"levels").at(floor).id();
+    if level.is_empty() {
+        return None;
+    }
+    let mut content = DetailContent {
+        parts: Vec::new(),
+        bounds: Bounds::default(),
+    };
+    for group in [c"cadShapes", c"annotations"] {
+        for source in plan.field(group).children().filter(|row| {
+            row.is(c"levelId", level) && (group != c"annotations" || row.is(c"kind", c"text"))
+        }) {
+            if content.parts.len() >= DETAIL_PARTS {
+                return None;
+            }
+            member_bounds(&mut content.bounds, lib, plan, source);
+            content.parts.push(source.duplicate()?);
+        }
+    }
+    if !content.bounds.valid {
+        return None;
+    }
+    let origin = if keep_origin {
+        V::default()
+    } else {
+        content.center()
+    };
+    add_detail_at(drawing, &content, name, origin)
+}
+
+fn add_detail(drawing: PlanEdit<'_>, content: &DetailContent, name: &CStr) -> Option<i32> {
+    add_detail_at(drawing, content, name, content.center())
+}
+
+fn add_detail_at(
+    mut drawing: PlanEdit<'_>,
+    content: &DetailContent,
+    name: &CStr,
+    origin: V,
+) -> Option<i32> {
     if !allows_rows(drawing.view(), c"cadBlockDefs")
         || drawing.view().field(c"cadBlockDefs").count() >= 4096
     {
         return None;
     }
-    let [shapes, texts] = content.local(content.center())?;
+    let [shapes, texts] = content.local(origin)?;
     let index = drawing.view().field(c"cadBlockDefs").count();
     let mut def = drawing.append_entity(c"cadBlockDefs", None);
     def.set_text(c"name", name);
@@ -1509,6 +1561,8 @@ const UPDATE_DETAIL: i32 = 2;
 const RENAME_DETAIL: i32 = 3;
 const DUPLICATE_DETAIL: i32 = 4;
 const DELETE_DETAIL: i32 = 5;
+const PERSONAL_DETAIL: i32 = 6;
+const EXPORT_ONE: i32 = 7;
 
 fn detail_actions(selected: bool, editable: bool, unused: bool) -> Vec<ListChoice> {
     let mut actions = vec![
@@ -1548,6 +1602,18 @@ fn detail_actions(selected: bool, editable: bool, unused: bool) -> Vec<ListChoic
             c"Duplicate",
             c"Save a separate copy of this detail under another name.",
             DUPLICATE_DETAIL,
+            true,
+        ),
+        ListChoice::new(
+            c"Save to My Details",
+            c"Keep a personal copy to reuse in other plans from the Detail Browser.",
+            PERSONAL_DETAIL,
+            true,
+        ),
+        ListChoice::new(
+            c"Export Detail...",
+            c"Share a HomeCraft detail or a full-size DXF drawing.",
+            EXPORT_ONE,
             true,
         ),
     ];
@@ -1641,6 +1707,21 @@ unsafe fn detail_action(
         return DetailStep::Close;
     };
     match action {
+        PERSONAL_DETAIL | EXPORT_ONE => {
+            use crate::standards::detail_library;
+            let result = if action == PERSONAL_DETAIL {
+                unsafe { detail_library::save_personal(index) }
+            } else {
+                unsafe { detail_library::export_index(index) }
+            };
+            if let Err(message) = result {
+                let mut text: Vec<_> = message.encode_utf16().chain([0]).collect();
+                unsafe { notice(text.as_mut_ptr()) };
+            }
+            if !unsafe { mark.current() } {
+                return DetailStep::Close;
+            }
+        }
         INSERT_DETAIL | EDIT_DETAIL => {
             unsafe { begin_insert(&key, action == EDIT_DETAIL) };
             return DetailStep::Close;

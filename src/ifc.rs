@@ -233,7 +233,7 @@ impl<'a> StepFile<'a> {
         self.out.print(format_args!(
             "ISO-10303-21;\nHEADER;\n\
              FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
-             FILE_NAME({},'{seconds}',({}),({}),'HomeCraft 0.1.6','HomeCraft','');\n\
+             FILE_NAME({},'{seconds}',({}),({}),'HomeCraft 0.1.7','HomeCraft','');\n\
              FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n",
             Quoted(text_or(filename, c"House.ifc")),
             credit(author),
@@ -250,7 +250,7 @@ impl<'a> StepFile<'a> {
         );
         let tool = self.record(
             c"IFCAPPLICATION",
-            format_args!("{publisher},'0.1.6','HomeCraft','HomeCraft'"),
+            format_args!("{publisher},'0.1.7','HomeCraft','HomeCraft'"),
         );
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

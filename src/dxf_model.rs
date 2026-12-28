@@ -1219,6 +1219,26 @@ struct PlacedDrawing {
     group: Option<i32>,
 }
 
+/// Decode directly into a detached plan. This uses the same editable
+/// primitives and vertex limits as File > Import, without touching history.
+pub(crate) fn detail_source(file: &DecodedDxf, units: &CStr) -> Option<json::Owned> {
+    let mut drawing =
+        json::Owned::from_bytes(br#"{"settings":{},"levels":[{"id":"detail","name":"Drawing"}]}"#)?;
+    let mut options = json::Owned::empty_object();
+    options.edit().set_text(c"mode", c"editable");
+    options.edit().set_text(c"units", units);
+    append_drawing(
+        drawing.edit(),
+        PlanRef::empty(),
+        Source::decoded(file),
+        c"Detail",
+        options.view(),
+        0,
+        Bounds::default(),
+    )?;
+    Some(drawing)
+}
+
 /// Stage drawings, annotations and site geometry together. No Windows
 /// messages are sent until the edit and every borrowed row have ended.
 fn append_drawing(

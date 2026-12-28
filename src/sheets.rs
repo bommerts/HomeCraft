@@ -999,7 +999,7 @@ impl SheetViewport {
 /// # Safety
 /// The DC and item must be live on the editor thread through the draw.
 /// The item may not be part of the temporary editor layer override.
-unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
+unsafe fn viewport(dc: *mut c_void, layout: PlanRef<'_>, item: PlanRef<'_>, r: tagRECT) -> bool {
     let view = {
         let drawing = unsafe { PlanRef::from_raw(plan()) };
         SheetViewport::read(drawing, item)
@@ -1014,7 +1014,7 @@ unsafe fn viewport(dc: *mut c_void, item: PlanRef<'_>, r: tagRECT) -> bool {
         unsafe { border(dc, r) };
     }
     if item.flag(c"showTitle") {
-        let title = view_caption(item, b"    ", &printed_scale(item));
+        let title = sheet_view_caption(layout, item, b"    ", &printed_scale(item));
         unsafe {
             sheet_label(
                 dc,
@@ -1632,7 +1632,7 @@ unsafe fn draw_item(
     }
     let kind = item.text(c"kind").to_bytes();
     match kind {
-        b"plan" => return unsafe { viewport(dc, item, r) },
+        b"plan" => return unsafe { viewport(dc, layout, item, r) },
         b"image" => return unsafe { draw_picture(dc, layout, item, r) },
         b"view3d" | b"elevation" => {
             let legacy = kind == b"view3d"
@@ -1658,7 +1658,7 @@ unsafe fn draw_item(
                 } else {
                     std::ffi::CString::default()
                 };
-                let label = view_caption(item, b"   ", &scale);
+                let label = sheet_view_caption(layout, item, b"   ", &scale);
                 let caption = tagRECT {
                     left: r.left,
                     top: r.bottom + 3,
@@ -1754,18 +1754,50 @@ unsafe fn draw_item(
     true
 }
 
+fn sheet_view_caption(
+    layout: PlanRef<'_>,
+    item: PlanRef<'_>,
+    gap: &[u8],
+    scale: &CStr,
+) -> [i8; 1024] {
+    caption_text(item, layout_titles::current(layout, item), gap, scale)
+}
+
+#[cfg(test)]
 fn view_caption(item: PlanRef<'_>, gap: &[u8], scale: &CStr) -> [i8; 1024] {
+    sheet_view_caption(PlanRef::empty(), item, gap, scale)
+}
+
+fn caption_text(
+    item: PlanRef<'_>,
+    caption: layout_titles::Caption,
+    gap: &[u8],
+    scale: &CStr,
+) -> [i8; 1024] {
     let number = if is_detail(item) {
         detail_number(item.text(c"detailNumber"))
     } else {
         std::ffi::CString::default()
     };
     let number_bytes = number.as_bytes();
-    let label = item.text(c"title").to_bytes();
+    let label = caption.title.as_bytes();
     let between: &[u8] = if !number_bytes.is_empty() && !label.is_empty() {
         b"  "
     } else {
         b""
+    };
+    let scale = if caption.show_scale { scale } else { c"" };
+    let line = if !scale.is_empty() && !caption.bar.is_empty() {
+        format!(" {} ", caption.bar)
+    } else {
+        String::new()
+    };
+    let gap = if !caption.show_scale {
+        &[][..]
+    } else if line.is_empty() {
+        gap
+    } else {
+        line.as_bytes()
     };
     let mut title = [0i8; 1024];
     let bytes = number_bytes
@@ -1774,8 +1806,16 @@ fn view_caption(item: PlanRef<'_>, gap: &[u8], scale: &CStr) -> [i8; 1024] {
         .chain(label)
         .chain(gap)
         .chain(scale.to_bytes());
-    for (dest, &byte) in title[..1023].iter_mut().zip(bytes) {
-        *dest = byte as i8
+    for (i, &byte) in bytes.take(1024).enumerate() {
+        if i < 1023 {
+            title[i] = byte as i8;
+        } else if byte & 0xc0 == 0x80 {
+            let mut start = i - 1;
+            while start > 0 && title[start] as u8 & 0xc0 == 0x80 {
+                start -= 1;
+            }
+            title[start] = 0;
+        }
     }
     title
 }

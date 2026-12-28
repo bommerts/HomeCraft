@@ -2084,7 +2084,7 @@ fn apply_wall_or_railing(
             height_override,
         } => {
             let type_id = cstring_clean(&row.id());
-            let type_name = cstring_clean(row.name);
+            let type_name = cstring_clean(&row.label());
             if let Some(target_idx) =
                 upsert_wall_type(drawing.reborrow(), &type_id, &type_name, &assembly)
             {
@@ -2133,9 +2133,9 @@ fn apply_wall_or_railing(
         }
         WallOrRailingSpec::PonyWall(pony) => {
             let upper_id = cstring_clean(&row.id());
-            let upper_name = cstring_clean(row.name);
+            let upper_name = cstring_clean(&row.label());
             let lower_id = cstring_clean(&format!("{}-lower", row.id()));
-            let lower_name = cstring_clean(&format!("{} (Lower)", row.name));
+            let lower_name = cstring_clean(&format!("{} (Lower)", row.label()));
             let upper_idx =
                 upsert_wall_type(drawing.reborrow(), &upper_id, &upper_name, &pony.upper);
             let lower_idx =
@@ -2440,7 +2440,7 @@ pub(crate) unsafe fn activate(row: Row) -> bool {
     };
 
     if plan_changed {
-        let label = cstring_clean(&format!("{action_prefix}: {}", row.name));
+        let label = cstring_clean(&format!("{action_prefix}: {}", row.label()));
         app().action.set(fixed_text(&label));
         if app().doc.get().current_step().is_some() {
             unsafe { changed(true) };

@@ -579,6 +579,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"view.statusBar", TOGGLE_STATUS),
     (c"view.toolbars", TOGGLE_TOOLBARS),
     (c"file.info", FILE_DETAILS),
+    (c"file.projectInformation", PLAN_INFO),
     (c"@PLAN_INFO", PLAN_INFO),
     (c"file.clearRecent", CLEAR_RECENT),
     (c"defaults.generalWall", WALL_DEFAULTS),
@@ -605,6 +606,12 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"view.levelsAbove", SHOW_ABOVE),
     (c"view.frame3d", FIT_MODEL),
     (c"help.keys", KEY_EDITOR),
+    (c"customize.toolbars", CUSTOM_TOOLBARS),
+    (c"customize.workspaces", CUSTOM_WORKSPACES),
+    (c"cad.detailBrowser", DETAIL_BROWSER),
+    (c"cad.importDetail", IMPORT_DETAILS),
+    (c"cad.exportDetail", EXPORT_DETAIL),
+    (c"layout.titleOptions", LAYOUT_OPTIONS),
     (c"help.checkUpdates", CHECK_UPDATES),
     (c"help.about", ABOUT),
     (c"openings.flipHinge", HINGE),
@@ -1389,7 +1396,7 @@ pub unsafe extern "C" fn shortcut_command(key: i32, ctrl: bool, shift: bool, alt
 #[no_mangle]
 pub unsafe extern "C" fn layout_shortcut(key: i32, ctrl: bool, shift: bool, alt: bool) -> i32 {
     let cmd: i32 = shortcut_for_view(SHEETS, key, ctrl, shift, alt);
-    return if cmd >= LY_SEND && cmd <= LY_NEXT {
+    return if (LY_SEND..=LY_NEXT).contains(&cmd) || matches!(cmd, LAYOUT_OPTIONS | PLAN_INFO) {
         cmd
     } else {
         0
@@ -1610,6 +1617,7 @@ struct EditableKey {
     id: CString,
     keys: CString,
     hint: CString,
+    aliases: CString,
     custom: bool,
 }
 
@@ -1698,6 +1706,7 @@ impl KeyDialog {
                     id: action.id().into(),
                     keys: keys.keys_text(action, None, selected_cad),
                     hint: action.text(c"hint").into(),
+                    aliases: action.text(c"aliases").into(),
                     custom: !keys.custom().field(action.id()).is_null(),
                 }),
             });
@@ -2030,7 +2039,14 @@ unsafe fn fill_key_list(window: DialogWindow<'_>, d: &KeyDialog, selected: Optio
             write_wide(out, field);
         }
         if !key_match(&fields, &query) {
-            continue;
+            let Some(shortcut) = row.shortcut.as_ref().filter(|k| !k.aliases.is_empty()) else {
+                continue;
+            };
+            let mut aliases = [0; 512];
+            write_wide(&mut aliases, &shortcut.aliases);
+            if !SearchLocale::Invariant.contains(&aliases, &query) {
+                continue;
+            }
         }
         if !window.is_live() {
             return;
@@ -2901,6 +2917,10 @@ pub unsafe extern "C" fn start_variant(base: i32, cmd: i32, options: *mut Json) 
 #[no_mangle]
 pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
     match cmd {
+        DETAIL_BROWSER | IMPORT_DETAILS | EXPORT_DETAIL => {
+            unsafe { crate::standards::detail_library::command(cmd) };
+            return true;
+        }
         CAD_DETAILS => {
             unsafe { crate::blocks::manage_details() };
             return true;

@@ -630,6 +630,7 @@ unsafe fn floor_view(
     item.set_text(c"levelId", level.id());
     item.set_text(c"layerSetId", set);
     item.set_text(c"title", &floor_title(level.text(c"name")));
+    item.set_flag(c"generatedTitle", true);
     item.set_flag(c"showTitle", true);
     unsafe { place_plan(item, frame, scale) };
 }
@@ -1072,6 +1073,9 @@ pub(crate) fn draft_layout(library: PlanRef<'_>, drawing: PlanRef<'_>) -> Option
     };
     let facts = PlanFacts::new(library, drawing, layout.view());
     clean_layout(&mut layout.edit(), Some(&facts));
+    if original.is_null() {
+        layout.edit().field(c"titleBlock").set_flag(c"autoTitles", true);
+    }
     Some(layout)
 }
 
@@ -3474,6 +3478,7 @@ unsafe fn add_sheet_view(
     let mut size = extent(destination.area);
     size.y -= 0.4;
     let mut item = slot.edit(layout);
+    item.set_flag(c"generatedTitle", true);
     item.set_flag(c"showTitle", true);
     item.set_xy(destination.area.lo);
     set_span(&mut item, size);

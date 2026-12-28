@@ -84,6 +84,7 @@ fn verify_inventory(root: json::PlanRef<'_>) {
     let mut commands = 0;
     for row in inventory::rows() {
         assert!(ids.insert(row.uuid), "Repeated inventory key {}", row.uuid);
+        assert!(!row.label().is_empty() && !row.path().is_empty());
         assert!(row.aliases.len() <= 1024, "Oversized search aliases for {}", row.uuid);
         match row.destination() {
             Block | Annotation | Surface | Preset => commands += 1,
@@ -357,14 +358,19 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
     let mut pool = vec![0u8];
     let mut offsets = HashMap::new();
     let mut index_entries = 0;
-    let mut intern = |ptr: *mut i8, number: Option<f64>| {
+    let mut intern = |ptr: *mut i8, number: Option<f64>, label: bool| {
         let text = CStr::from_ptr(ptr);
-        *offsets.entry((text, number.is_some())).or_insert_with(|| {
+        *offsets.entry((text, number.is_some(), label)).or_insert_with(|| {
             if let Some(value) = number {
                 pool.extend_from_slice(&value.to_le_bytes());
             }
             let start = pool.len();
-            pool.extend_from_slice(text.to_bytes_with_nul());
+            if label {
+                pool.extend_from_slice(inventory::display(text.to_str().unwrap()).as_bytes());
+                pool.push(0);
+            } else {
+                pool.extend_from_slice(text.to_bytes_with_nul());
+            }
             start
         })
     };
@@ -374,7 +380,7 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
         let key = if j.key.is_null() {
             0
         } else {
-            intern(j.key, None)
+            intern(j.key, None, false)
         };
         let value = match j.kind {
             OBJECT | ARRAY => {
@@ -384,8 +390,14 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
                 queue.extend_from_slice(children(queue[i]));
                 j.n as usize
             }
-            NUMBER => intern(j.value, Some(j.number)),
-            STRING => intern(j.value, None),
+            NUMBER => intern(j.value, Some(j.number), false),
+            STRING => {
+                let label = j.key.is_null() || matches!(
+                    CStr::from_ptr(j.key).to_bytes(),
+                    b"name" | b"label" | b"category" | b"note" | b"description" | b"folder" | b"path"
+                );
+                intern(j.value, None, label)
+            }
             J_BOOL => (j.number != 0.0) as usize,
             NIL => 0,
             _ => unreachable!(),

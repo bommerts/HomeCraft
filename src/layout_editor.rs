@@ -1493,12 +1493,17 @@ impl SheetEditor {
         } else {
             ""
         };
-        let title = row.text(if row.has(c"text") { c"text" } else { c"title" });
+        let label = layout_titles::current(self.layout.view(), row);
+        let title = if row.has(c"text") {
+            row.text(c"text").to_bytes()
+        } else {
+            label.title.as_bytes()
+        };
         sheet_caption(&[
             prefix.as_bytes(),
             sheet_item_label(row).to_bytes(),
             b"   ",
-            title.to_bytes(),
+            title,
         ])
     }
 
@@ -1734,7 +1739,21 @@ unsafe fn inspect_sheet_fields(
 /// # Safety
 /// Use on the editor thread with a live modal owner and a private draft.
 pub(crate) unsafe fn edit_title_block(owner: *mut c_void, draft: &mut json::Owned) -> bool {
+    unsafe { edit_project_info(owner, draft, false) }
+}
+
+/// # Safety
+/// Use on the editor thread with a live modal owner and a private draft.
+pub(crate) unsafe fn edit_project_info(
+    owner: *mut c_void,
+    draft: &mut json::Owned,
+    options: bool,
+) -> bool {
     let mut fields = InspectorFields::default();
+    if options {
+        layout_titles::options(&mut fields, draft);
+        return unsafe { inspect_sheet_fields(owner, wide_str!("Layout Options"), fields, draft) };
+    }
     fields.add(
         wide_str!("Project"),
         c"project",
@@ -1774,6 +1793,7 @@ pub(crate) unsafe fn edit_title_block(owner: *mut c_void, draft: &mut json::Owne
         LABEL,
     );
     fields.add(wide_str!("Project"), c"notes", wide_str!("Notes"), LABEL);
+    layout_titles::options(&mut fields, draft);
 
     unsafe { inspect_sheet_fields(owner, wide_str!("Title Block"), fields, draft) }
 }
@@ -2009,11 +2029,11 @@ impl SheetEditor {
 /// The editor thread owns the tab and the active drawing. The page may
 /// only be changed after the modal edit returns to the same live tab.
 unsafe fn page_properties(e: &mut SheetEditor, cmd: i32) -> bool {
-    if cmd == LY_TITLE || (cmd == LY_PAGE_INFO && e.page < 0) {
+    if matches!(cmd, LY_TITLE | LAYOUT_OPTIONS) || (cmd == LY_PAGE_INFO && e.page < 0) {
         let Some(mut block) = e.layout.view().field(c"titleBlock").duplicate() else {
             return false;
         };
-        if !unsafe { edit_title_block(e.owner, &mut block) } || !e.current() {
+        if !unsafe { edit_project_info(e.owner, &mut block, cmd == LAYOUT_OPTIONS) } || !e.current() {
             return false;
         }
         e.layout.edit().replace(c"titleBlock", block);
@@ -2668,6 +2688,9 @@ fn sheet_item_fields(
             )
             .range(10.0, 3.0, 144.0);
     }
+    if matches!(kind, b"view3d" | b"plan" | b"elevation") {
+        layout_titles::item_fields(&mut fields, kind == b"view3d");
+    }
     fields
         .add(wide_str!("Frame"), c"x", wide_str!("Left"), PAPER_LENGTH)
         .range(0.0, -5000., 5000.0);
@@ -2739,6 +2762,7 @@ unsafe fn edit_item(e: &mut SheetEditor, cmd: i32) {
             {
                 return;
             }
+            layout_titles::track_edit(draft.edit(), e.item_view());
             if draft.view().text(c"fill").is_empty() {
                 draft.edit().unset(c"fill");
             }
@@ -3982,6 +4006,9 @@ impl DrawingSources {
 }
 
 fn automatic_view_title(item: PlanRef<'_>, old: PlanRef<'_>) -> bool {
+    if item.is(c"titleMode", c"manual") {
+        return false;
+    }
     let title = item.text(c"title").to_bytes();
     let matches = |s: &CStr| title.eq_ignore_ascii_case(s.to_bytes());
     if title.is_empty() || (!old.is_null() && matches(old.text(c"name"))) {
@@ -4068,10 +4095,9 @@ fn change_detail(mut item: PlanEdit<'_>, drawing: PlanRef<'_>, id: &CStr) -> boo
     }
     let title = item.view().text(c"title");
     let old = defs.find_id(item.view().text(c"detailId"));
-    let automatic = title.is_empty()
-        || title
-            .to_bytes()
-            .eq_ignore_ascii_case(detail_name(old).to_bytes());
+    let automatic = !item.view().is(c"titleMode", c"manual")
+        && (title.is_empty()
+            || title.to_bytes().eq_ignore_ascii_case(detail_name(old).to_bytes()));
     item.set_text(c"detailId", id);
     if automatic {
         item.set_text(c"title", detail_name(def));
@@ -4133,6 +4159,9 @@ fn update_floor_title(
     previous: &CStr,
     replace_missing: bool,
 ) {
+    if item.view().is(c"titleMode", c"manual") {
+        return;
+    }
     let old = levels.find_id(previous);
     let title = item.view().text(c"title").to_bytes();
     if title.is_empty()
@@ -4608,7 +4637,7 @@ unsafe fn action(e: &mut SheetEditor, cmd: i32) {
         | LY_MASTER | LY_PREV | LY_NEXT | LY_RENUMBER | LY_DEFAULTS => unsafe {
             page_action(e, cmd)
         },
-        LY_TITLE | LY_PAGE_INFO | LY_SETUP | LY_PAGE_SETUP | LY_SHEET_SETUP => unsafe {
+        LY_TITLE | LAYOUT_OPTIONS | LY_PAGE_INFO | LY_SETUP | LY_PAGE_SETUP | LY_SHEET_SETUP => unsafe {
             page_properties(e, cmd);
         },
         LY_DISPLAY => {
@@ -6034,7 +6063,8 @@ fn workspace_sheet_action(cmd: i32) -> Option<i32> {
     Some(match cmd {
         SHEETS => 0,
         LY_OUTLINE | LY_PLAN_PDF => return None,
-        LY_SEND..=LY_NEXT | PRINT_PLAN | PDF_FILE | PASTE_HOLD => cmd,
+        PLAN_INFO => LY_TITLE,
+        LY_SEND..=LY_NEXT | LAYOUT_OPTIONS | PRINT_PLAN | PDF_FILE | PASTE_HOLD => cmd,
         SELECT_TOOL => LY_SELECT,
         UNDO => LY_UNDO,
         REDO => LY_REDO,

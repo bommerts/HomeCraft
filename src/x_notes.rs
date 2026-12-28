@@ -273,7 +273,7 @@ fn wording(row: Row) -> Option<String> {
     if let Some(version) = row.name.strip_prefix("Version ") {
         return Some(format!(
             "LIBRARY SET: {}\nCatalog label: {version}\nPrinted: %date%",
-            row.folder
+            row.path()
         ));
     }
     if row.name == "Search Attributes" {
@@ -360,8 +360,20 @@ fn job(row: Row) -> Option<Job> {
 
 /// A readable name that stays unique when library entries share a label.
 fn macro_name(row: Row) -> CString {
+    macro_key(row, &row.label())
+}
+
+// Older plans can still refer to a field by its original library spelling.
+fn macro_names(row: Row) -> impl Iterator<Item = CString> {
+    let current = macro_name(row);
+    let old = macro_key(row, row.name);
+    let legacy = (current != old).then_some(old);
+    std::iter::once(current).chain(legacy)
+}
+
+fn macro_key(row: Row, label: &str) -> CString {
     let mut slug = String::new();
-    for c in row.name.chars() {
+    for c in label.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
         } else if !slug.is_empty() && !slug.ends_with('_') {
@@ -429,17 +441,16 @@ impl Measure {
 }
 
 /// The macro an entry registers, and whether its value is calculated.
-fn macro_row(plan: PlanRef<'_>, row: Row) -> Option<(json::Owned, bool)> {
-    let name = macro_name(row);
+fn macro_row(plan: PlanRef<'_>, row: Row, name: &CStr) -> Option<(json::Owned, bool)> {
     match job(row)? {
         Job::Field { text, .. } => {
             let mut entry = json::Owned::empty_object();
-            entry.edit().set_text(c"name", &name);
+            entry.edit().set_text(c"name", name);
             entry.edit().set_text(c"value", &c_text(text));
             Some((entry, false))
         }
         Job::Measured(measure) | Job::FloorMarker(measure) => {
-            Some((measure.row(plan, &name), true))
+            Some((measure.row(plan, name), true))
         }
         _ => None,
     }
@@ -730,18 +741,21 @@ impl Placement<'_> {
 
     /// Build detached notes. `None` means the entry places nothing.
     fn build(&self, row: Row, subject: Option<&Subject>) -> Option<Result<Notes, AddError>> {
-        let name = macro_name(row);
+        let macros = self.plan.settings().field(c"textMacros");
+        let name = macro_names(row)
+            .find(|key| macros.children().any(|entry| entry.is(c"name", key)))
+            .unwrap_or_else(|| macro_name(row));
         let mut field = None;
         let notes = match job(row)? {
             Job::Note { text, leader } => {
                 vec![self.text(&c_text(text.as_str()), &text, leader)]
             }
             Job::Field { text, leader } => {
-                field = macro_row(self.plan, row);
+                field = macro_row(self.plan, row, &name);
                 vec![self.text(&reference(&name), &text, leader)]
             }
             Job::Measured(measure) => {
-                field = macro_row(self.plan, row);
+                field = macro_row(self.plan, row, &name);
                 let label = if measure == Measure::PlateHeight {
                     "PLATE HEIGHT: "
                 } else {
@@ -752,7 +766,7 @@ impl Placement<'_> {
                 vec![self.text(&c_text(source), label, false)]
             }
             Job::FloorMarker(_) => {
-                field = macro_row(self.plan, row);
+                field = macro_row(self.plan, row, &name);
                 vec![self.marker(c"level", c"%floor_name% FINISH FLOOR", &reference(&name))]
             }
             Job::Survey { style, text, lower } => vec![self.marker(style, text, lower)],
@@ -900,7 +914,7 @@ fn clear_unused(mut drawing: PlanEdit<'_>) -> Result<i32, AddError> {
                 Some(Job::Field { .. } | Job::Measured(_) | Job::FloorMarker(_))
             )
         })
-        .map(macro_name)
+        .flat_map(macro_names)
         .collect();
     let mut left = original;
     while left != 0 {
@@ -941,8 +955,9 @@ fn restore_missing(mut drawing: PlanEdit<'_>) -> Result<i32, AddError> {
     }
     let entries: Vec<_> = rows()
         .filter(|row| matches!(row.kind, "Macro" | "Marker"))
-        .filter(|&row| missing.contains(macro_name(row).to_bytes()))
-        .filter_map(|row| macro_row(plan, row))
+        .flat_map(|row| macro_names(row).map(move |key| (row, key)))
+        .filter(|(_, key)| missing.contains(key.to_bytes()))
+        .filter_map(|(row, key)| macro_row(plan, row, &key))
         .collect();
     let count = entries.len() as i32;
     if count == 0 {
@@ -1170,6 +1185,7 @@ mod tests {
         for row in assigned() {
             let name = macro_name(row);
             assert!(valid_macro_name(name.to_bytes()), "{name:?}");
+            assert!(!name.to_string_lossy().contains("rabs"));
             assert!(names.insert(name));
             let Some(Job::Note { text, .. } | Job::Field { text, .. }) = job(row) else {
                 continue;
@@ -1245,6 +1261,37 @@ mod tests {
         for note in 0..2 {
             assert_eq!(shown(plan.view(), note, c"text"), "2x10 at 16 in");
         }
+    }
+
+    #[test]
+    fn earlier_catalog_macros_still_restore_and_keep_their_saved_names() {
+        let mut plan = sample();
+        let row = named("Rabs Finish Floor Marker-Whole Numbers");
+        let legacy = macro_key(row, row.name);
+        let current = macro_name(row);
+        assert_ne!(current, legacy);
+        place(&mut plan, row.name);
+        assert!(plan
+            .view()
+            .settings()
+            .field(c"textMacros")
+            .at(0)
+            .is(c"name", &current));
+        plan.edit().field(c"settings").unset(c"textMacros");
+        plan.edit()
+            .field(c"annotations")
+            .at(0)
+            .set_text(c"lower", &reference(&legacy));
+        assert_eq!(restore_missing(plan.edit()).unwrap(), 1);
+        place(&mut plan, row.name);
+        let fields = plan.view().settings().field(c"textMacros");
+        assert_eq!(fields.count(), 1);
+        assert!(fields.at(0).is(c"name", &legacy));
+        assert!(!shown(plan.view(), 0, c"lower").contains('%'));
+        assert_eq!(
+            shown(plan.view(), 0, c"lower"),
+            shown(plan.view(), 1, c"lower")
+        );
     }
 
     #[test]

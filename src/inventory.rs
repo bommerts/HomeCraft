@@ -1,6 +1,33 @@
 //! Public X18 inventory keys, shared by the resource compiler and the picker.
 //! The labels identify independent HomeCraft designs. No source meshes,
 //! textures or executable macros are loaded by the app.
+use std::borrow::Cow;
+
+/// Keep the source spelling for preset dispatch and stable IDs. Only the
+/// built-in catalog and newly placed labels use the shorter display text.
+pub(crate) fn display(value: &str) -> Cow<'_, str> {
+    if !value.contains('R') {
+        return Cow::Borrowed(value);
+    }
+    let mut label = Cow::Borrowed(value);
+    for brand in ["Rabbitt Design", "Rabbitts", "RABBITTS", "Rabs", "RABS"] {
+        if !label.contains(brand) {
+            continue;
+        }
+        for separator in [' ', '-'] {
+            let prefix = format!("{brand}{separator}");
+            if label.contains(&prefix) {
+                label = Cow::Owned(label.replace(&prefix, ""));
+            }
+            let suffix = format!("{separator}{brand}");
+            if let Some(end) = label.strip_suffix(&suffix) {
+                label = Cow::Owned(end.to_owned());
+            }
+        }
+    }
+    label
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Row {
     pub index: usize,
@@ -17,6 +44,14 @@ pub(crate) struct Row {
 impl Row {
     pub fn id(self) -> String {
         format!("x18-{}", self.uuid)
+    }
+
+    pub fn label(self) -> Cow<'static, str> {
+        display(self.name)
+    }
+
+    pub fn path(self) -> Cow<'static, str> {
+        display(self.folder)
     }
 }
 
@@ -94,6 +129,11 @@ fn inventory_has_unique_ids_and_known_destinations() {
     let mut kinds = HashSet::new();
     let mut totals = [0; 8];
     for row in rows() {
+        for label in [row.label(), row.path()] {
+            assert!(!label.trim().is_empty());
+            let lower = label.to_ascii_lowercase();
+            assert!(!lower.contains("rabs") && !lower.contains("rabbitt"), "{label}");
+        }
         assert_eq!(seen.len(), row.index);
         assert!(seen.insert(row.uuid));
         assert!(!row.name.is_empty() && !row.folder.is_empty());

@@ -4,6 +4,8 @@
 //! Every command reads what it needs into owned storage before a dialog
 //! opens. It checks the drawing again before one undoable edit.
 use crate::*;
+#[path = "detail_library.rs"]
+pub(crate) mod detail_library;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},

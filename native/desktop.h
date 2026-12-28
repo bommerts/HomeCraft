@@ -1122,6 +1122,8 @@ typedef bool (*PrintPage)(HDC dc, int index, void *state);
 bool native_print(HWND owner, const wchar_t *name, PreparePrint prepare, PrintPage draw, void *state);
 int native_popup(HMENU menu, UINT flags, int x, int y, HWND owner);
 INT_PTR native_modal(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC proc, LPARAM arg);
+HWND native_modeless(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC proc, LPARAM arg);
+HWND native_drop_target(POINT point);
 void reset_dialog_memory(void);
 enum { GROW_X = 1, GROW_Y = 2, MOVE_X = 4, MOVE_Y = 8 };
 typedef struct {

@@ -10168,6 +10168,136 @@ pub(crate) fn detail_block(detail_id: &CStr, level_id: &CStr) -> json::Owned {
     block
 }
 
+/// Draw just the selected definition in a private control, with the same
+/// text, dimensions and line treatment as the sheet renderer.
+///
+/// # Safety
+/// The DC belongs to the owner-drawn control. The source is either a
+/// detached package or the live drawing, protected from edits by the guard.
+pub(crate) unsafe fn preview_detail(
+    dc: *mut c_void,
+    rect: tagRECT,
+    drawing: PlanRef<'_>,
+    def: PlanRef<'_>,
+) {
+    let Some(mut saved) = (unsafe { gdi::SavedDc::save(dc) }) else {
+        return;
+    };
+    saved.fill(rect, 0xffffff);
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    if def.id().is_empty() || width <= 12 || height <= 12 || !saved.clip(rect) {
+        return;
+    }
+    let _guard = EditorGuard::enter();
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let level = drawing.field(c"levels").at(app().level.get()).id();
+    let mut block = detail_block(def.id(), level);
+    block.edit().unset(c"detailFrame");
+    let bounds = block_extent(lib, drawing, block.view());
+    if !bounds.valid {
+        return;
+    }
+    let size = sub(bounds.hi, bounds.lo);
+    let scale =
+        ((width - 12) as f64 / size.x.max(0.01)).min((height - 12) as f64 / size.y.max(0.01));
+    let view = PlanOutputOptions {
+        detail: true,
+        ..Default::default()
+    };
+    let _state = unsafe {
+        PlanOutput::begin(
+            app().level.get(),
+            view,
+            mul(add(bounds.lo, bounds.hi), 0.5),
+            scale.clamp(0.00001, 256.),
+            width,
+            height,
+        )
+    };
+    unsafe {
+        SetBkMode(dc, 1);
+        OffsetWindowOrgEx(dc, -rect.left, -rect.top, null_mut());
+    }
+    let mut draw = Draw {
+        dc,
+        note_budget: 400_000,
+        hatch_budget: 400_000,
+        ..Default::default()
+    };
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    let desktop = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    draw_block(&mut canvas, lib, desktop, drawing, block.view());
+}
+
+/// Write exactly one definition. No floor geometry, visibility overrides or
+/// selection highlights are included. The same note and shape renderers
+/// handle leaders, text and CAD curves for both sheet and DXF output.
+///
+/// # Safety
+/// The editor thread owns the active view and both catalogs. The private
+/// detail package remains alive throughout this synchronous pass.
+pub(crate) unsafe fn write_detail_dxf(path: &DrawingPath, pack: PlanRef<'_>) -> bool {
+    let def = pack.field(c"cadBlockDefs").at(0);
+    if def.id().is_empty() {
+        return false;
+    }
+    let Some(dc) = MemoryDc::screen() else {
+        return false;
+    };
+    let Some(output) = StagedFile::create(path) else {
+        return false;
+    };
+    let mut options = json::Owned::empty_object();
+    options.edit().set_text(c"units", c"in");
+    options.edit().set_flag(c"aci", false);
+    let Some(mut writer) = DxfWriter::new(options.view()) else {
+        return false;
+    };
+    let _guard = EditorGuard::enter();
+    let _state = unsafe {
+        PlanOutput::begin(
+            app().level.get(),
+            PlanOutputOptions {
+                detail: true,
+                ..Default::default()
+            },
+            V::default(),
+            2.,
+            0,
+            0,
+        )
+    };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let desktop = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let block = detail_block(def.id(), c"");
+    let mut draw = Draw {
+        dc: dc.raw(),
+        writer: Some(&mut writer),
+        note_budget: 4_000_000,
+        hatch_budget: 4_000_000,
+        ..Default::default()
+    };
+    let mut canvas = unsafe { PlanCanvas::bind(&mut draw) };
+    for member in block_members(pack, block.view()) {
+        let item = member.view();
+        if let Some(out) = canvas.writer() {
+            let layer = item.text(c"dxfLayer");
+            if !layer.is_empty() {
+                out.select_layer(layer);
+            } else {
+                out.plan_layer(lib, pack, item.text(c"layer"));
+            }
+        }
+        if item.is(c"kind", c"text") {
+            draw_note(&mut canvas, item, &NoteLayout::new(desktop, pack, item));
+        } else {
+            draw_cad_shape(&mut canvas, pack, item);
+        }
+    }
+    let written = writer.ready() && unsafe { writer.finish(output.stream()) };
+    output.finish(written)
+}
+
 /// Render only one `cadBlockDefs` definition at origin with unit scale
 /// inside an active `PlanOutput` scope, without any floor geometry.
 ///

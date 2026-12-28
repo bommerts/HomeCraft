@@ -10890,7 +10890,8 @@ static int verify_menu(HMENU m, Json *list, int view, bool icons) {
 }
 static void test_menu_controls(void) {
     Json *list = get(app.lib.data, "menus");
-    CHECK(count(list) == 11 && is(at(list, 0), "label", "&File") && is(at(list, 10), "label", "&Help"));
+    CHECK(count(list) == 12 && is(at(list, 0), "label", "&File") &&
+          is(at(list, 10), "label", "C&ustomize") && is(at(list, 11), "label", "&Help"));
     Json *recent = ensure(app.prefs, "recentFiles", ARRAY);
     push(recent, string_value("A & B.house"));
     set_tool(SELECT_TOOL);
