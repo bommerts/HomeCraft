@@ -97,6 +97,8 @@ and the **house** (192,000+ checks) and **shell** (25,700+ checks)
 regression suites. These suites exercise the plan model, geometry,
 importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
+The GitHub Release workflow runs only when started manually in Actions.
+Pushing a commit or version tag does not start a release build.
 
 In VS Code, press **F5** with the **HomeCraft (Rust)** launch
 configuration. The tasks use PowerShell 7 (`pwsh`) and the debugger comes
@@ -153,6 +155,124 @@ Arrange your side panels and choose **Customize > Workspaces**. Enter a
 name and click **Save Current**. Select a saved workspace and choose **Use**
 to restore its toolbars, shortcuts and panel arrangement. Up to 16 named
 workspaces are kept in your Windows profile.
+
+### Find a tool or edit a library item
+
+Open **Help > Toolbar Guide** or **Customize > Toolbar Guide**. Filter by
+a toolbar in your current view or search all commands by name, shortcut
+or menu. The selected command shows its icon, menu, shortcut and usage
+notes. Click the icon or **Run Tool** to start an available command.
+
+In **Library Browser** (Ctrl+L), double-click an object, door or window to
+adjust its dimensions. Choose whether to place it, save a preset or both.
+Use **Library > My Library** to place, edit or remove a saved preset. Up to
+256 presets (128 KB total) share the catalog's geometry. Existing objects
+keep their dimensions. To replace selected objects, use Enter or right-click
+and choose **Replace Selected With This**.
+
+Double-click a material to open its definition. A built-in material can be
+edited in this plan or duplicated. A User Catalog material opens its saved
+definition. Right-click to see the available copy and save commands.
+Use the preview pane to rotate and zoom an object.
+
+### Bring in a workspace
+
+Choose **Customize > Import Workspace**. Select a ZIP or a UTF-8 CSV, TSV or
+JSON export. Review the ready and skipped rows and confirm. Use **Customize >
+Workspaces** to switch to the new Imported workspace. Each toolbar listed
+in the file takes the accepted buttons in file order in the current view.
+Other toolbars keep their settings. Shortcut conflicts and ambiguous names
+are skipped. Text macros are added to the current drawing in one undo step.
+Existing macros are preserved. Scripts are never executed.
+
+Example CSV using HomeCraft command IDs
+
+~~~csv
+Type,Name,Value
+hotkey,cad.detailBrowser,Ctrl+Shift+F9
+toolbar,Standard,file.new
+toolbar,Standard,file.open
+toolbar,Standard,cad.detailBrowser
+macro,office_note,"For review, preliminary"
+~~~
+
+JSON exports can use the same names and IDs
+
+~~~json
+{
+  "hotkeys": {"cad.detailBrowser": ["Ctrl+Shift+F9"]},
+  "toolbars": {"Standard": ["file.new", "file.open", "cad.detailBrowser"]},
+  "textMacros": [{"name": "office_note", "value": "For review"}]
+}
+~~~
+
+The importer reads up to 2,048 entries and 4 MB of text. ZIPs can have up to
+512 entries and 64 MB on disk, with up to 2 MB per text file. Binary settings,
+executable macros and proprietary toolbar layouts need a text export. Open
+a plan separately using **File > Open**. Binary `.plan` support is partial.
+
+### Create a floor plan from a PDF or image
+
+1. Open a new plan or a floor without walls. Choose **File > Create Floor
+   Plan from PDF or Image**. Select a PDF page, PNG, JPEG, BMP or TIFF.
+2. Click the two ends of a known dimension, enter the distance in inches
+   and click **Trace**. Use a straight, high-contrast drawing cropped to
+   one floor. The preview uses up to 2,048 pixels on its longest side.
+3. Click a wall to check its endpoints and thickness. Skip dimension lines
+   or other marks. Review each proposed gap using **Opening**. Change a
+   door to a window, adjust its width or remove it. Reset to recalibrate.
+4. Choose **Add to Plan**, check the room count and confirm. HomeCraft
+   creates editable walls and openings. Check the result in 3D and compare
+   measurements with the source. One Undo removes the import.
+
+Tracing looks for horizontal and vertical walls, with a limit of 256 walls.
+Gaps are estimates. Angled walls, faint lines, symbols and text can be
+missed or misread. Names and printed dimensions are not read automatically.
+PDF, image and ZIP decoding use Windows PowerShell locally. The file limit
+is 64 MB. No drawing is sent to an online service by HomeCraft.
+
+### Optional local design assistant connection
+
+A compatible MCP client can propose geometry from an image or PDF you give
+that client. Check its privacy settings before sharing project files.
+Configure a local stdio server with the full path to HomeCraft.exe and the
+argument `--mcp`. For example, replace the path below with your own.
+
+~~~json
+{
+  "mcpServers": {
+    "homecraft": {
+      "command": "C:/Path/To/HomeCraft.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+~~~
+
+Ask the client to use `validate_floor_plan` to check dimensions and opening
+spacing, then `propose_floor_plan` to save a draft. Coordinates are inches,
+positive right and down. Walls use centerlines. An opening offset measures
+the distance from the start of its wall to its center. This example also
+works as a standalone .hcplan file.
+
+~~~json
+{
+  "walls": [
+    {"x1":0,"y1":0,"x2":144,"y2":0,"thickness":6,
+     "openings":[{"kind":"window","offset":72,"width":36}]},
+    {"x1":144,"y1":0,"x2":144,"y2":120},
+    {"x1":144,"y1":120,"x2":0,"y2":120},
+    {"x1":0,"y1":120,"x2":0,"y2":0,
+     "openings":[{"kind":"door","offset":60,"width":32}]}
+  ],
+  "rooms": [{"name":"Office","x":72,"y":60}]
+}
+~~~
+
+Each successful proposal replaces one local file, up to 1 MB, at
+`%LOCALAPPDATA%/HomeCraft/Latest.hcplan`. Use **File > Create Floor Plan
+from PDF or Image > Review latest local proposal** to inspect it. The
+client cannot edit an open plan through these tools.
 
 ### Reuse a detail in another project
 

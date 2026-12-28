@@ -233,6 +233,8 @@ pub use estimate::*;
 mod files;
 pub use files::*;
 mod fixtures;
+mod floor_import;
+pub use floor_import::serve_design_agent;
 pub use fixtures::*;
 mod foundations;
 pub use foundations::*;

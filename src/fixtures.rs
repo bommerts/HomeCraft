@@ -1035,6 +1035,7 @@ impl PlacementContext<'_> {
         };
         let (point, angle) = locate(wall);
         let mut row = catalog_object(self.lookup.plan, self.floor, item, point, angle, true)?;
+        crate::browsers::apply_library_size(row.edit(), self.options, item.id());
         let mut fits = true;
         if sits {
             let change = if self.free {

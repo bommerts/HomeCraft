@@ -2052,6 +2052,15 @@ static void catalog_commands(void) {
     update_ui();
     CHECK(catalog_search(h, L"shape-cylinder") == 1);
     show_first(h);
+    SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&click);
+    CHECK(!PeekMessageW(&event, h, WM_APP + 68, WM_APP + 68, PM_REMOVE));
+    click.hdr.code = NM_DBLCLK;
+    SendMessageW(h, WM_NOTIFY, 60, (LPARAM)&click);
+    CHECK(PeekMessageW(&event, h, WM_APP + 92, WM_APP + 92, PM_REMOVE));
+    expect_inspector(L"Object Properties", NULL);
+    DispatchMessageW(&event);
+    CHECK(is(placed, "catalogId", "shape-box"));
+    click.hdr.code = NM_CLICK;
     choose_popup(list, L"Replace Selected With This");
     CHECK(is(placed, "catalogId", "shape-cylinder") && count(get(plan(), "objects")) == 1);
     command(UNDO);
@@ -2064,6 +2073,8 @@ static void catalog_commands(void) {
     CHECK(catalog_search(h, L"\"material brick-red\"") == 1);
     show_first(h);
     CHECK(catalog_thumbnail(h) != box);
+    expect_inspector(L"Define Material", NULL);
+    choose_popup(list, L"Edit Material in Plan");
     choose_popup(list, L"Paint With This Material");
     CHECK(app.tool == PAINT_TOOL && is(paint_current(), "id", "brick-red"));
     command(SELECT_TOOL);
@@ -2079,7 +2090,7 @@ static void catalog_commands(void) {
     CHECK(ListView_GetItemCount(list) == 1);
     show_first(h);
     expect_inspector(L"Define Material", edit_sample_catalog);
-    choose_popup(list, L"Open Object");
+    choose_popup(list, L"Edit Material in User Catalog");
     CHECK(is(at(get(app.catalog, "customMaterials"), 0), "name", "Porch Brick Sample"));
     show_first(h);
     expect_prompt(L"Delete Material", L"User Catalog", IDNO);
@@ -4849,9 +4860,73 @@ static int title_options(HWND h) {
     inspector_change(h, 8, L"20");
     return IDOK;
 }
+static int inspect_tool_guide(HWND h) {
+    CHECK(ListBox_GetCount(GetDlgItem(h, 12)) > 50);
+    CHECK(SetDlgItemTextW(h, 10, L"detail browser"));
+    CHECK(ListBox_GetCount(GetDlgItem(h, 12)) > 0);
+    CHECK(GetWindowTextLengthW(GetDlgItem(h, 15)) > 20);
+    CHECK(SetDlgItemTextW(h, 10, L"missing-tool-93241"));
+    CHECK(!ListBox_GetCount(GetDlgItem(h, 12)) && !IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDCANCEL;
+}
+static int inspect_proposal(HWND h) {
+    CHECK(ListBox_GetCount(GetDlgItem(h, 16)) == 4);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    dialog_press(h, 17);
+    dialog_press(h, 18);
+    return IDOK;
+}
+static void import_commands(const wchar_t *dir) {
+    command(NEW_PLAN);
+    wchar_t path[1024], folder[1024], latest[1200];
+    swprintf(path, COUNT(path), L"%ls\\proposal.hcplan", dir);
+    CHECK(save_bytes(path, "{\"walls\":[{\"x1\":0,\"y1\":0,\"x2\":120,\"y2\":0,"
+        "\"openings\":[{\"kind\":\"window\",\"width\":24,\"offset\":60}]},"
+        "{\"x1\":120,\"y1\":0,\"x2\":120,\"y2\":96},"
+        "{\"x1\":120,\"y1\":96,\"x2\":0,\"y2\":96},"
+        "{\"x1\":0,\"y1\":96,\"x2\":0,\"y2\":0}],"
+        "\"rooms\":[{\"name\":\"Office\",\"x\":58,\"y\":42}]}"));
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", folder, COUNT(folder));
+    if (n && n < COUNT(folder)) {
+        swprintf(latest, COUNT(latest), L"%ls\\HomeCraft\\Latest.hcplan", folder);
+        if (GetFileAttributesW(latest) != INVALID_FILE_ATTRIBUTES)
+            expect_choice(L"Create Floor Plan", L"Choose a PDF");
+    }
+    expect_file(false, L"png", path);
+    expect_step((DialogStep){242, L"Create Floor Plan", NULL, inspect_proposal});
+    expect_prompt(L"Create Floor Plan", L"Detected 1", IDYES);
+    command(command_id("file.trace"));
+    CHECK(count(get(plan(), "walls")) == 4 && count(get(plan(), "openings")) == 1);
+    CHECK(is(at(get(plan(), "roomTags"), 0), "name", "Office"));
+    command(UNDO);
+    CHECK(!count(get(plan(), "walls")) && !dirty(&app.doc));
+    CHECK(DeleteFileW(path));
+    swprintf(path, COUNT(path), L"%ls\\workspace.csv", dir);
+    CHECK(save_bytes(path, "Type,Name,Value\nmacro,office_note,For review\n"
+        "hotkey,cad.detailBrowser,Ctrl+Shift+F9\ntoolbar,Standard,file.open\n"
+        "toolbar,Standard,cad.detailBrowser\nhotkey,no.such.tool,F6\n"));
+    expect_file(false, L"zip", path);
+    expect_choice(L"Review Workspace Import", L"office_note");
+    expect_prompt(L"Import Workspace", L"Save 3", IDYES);
+    command(command_id("customize.import"));
+    Json *imported = get(at(get(app.prefs, "workspaces"), 0), "settings");
+    CHECK(count(get(get(imported, "hotkeys"), "cad.detailBrowser")) == 1);
+    CHECK(count(get(get(get(imported, "toolbarButtons"), "default|plan"), "standard")) == 2);
+    CHECK(!get(app.prefs, "toolbarButtons"));
+    expect_step((DialogStep){239, NULL, NULL, delete_workspace});
+    command(command_id("customize.workspaces"));
+    CHECK(is(at(get(settings(plan()), "textMacros"), 0), "name", "office_note"));
+    command(UNDO);
+    CHECK(!dirty(&app.doc));
+    CHECK(DeleteFileW(path));
+    check_ui_idle();
+}
 static void customization_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
+    expect_step((DialogStep){241, L"Toolbar Guide", NULL, inspect_tool_guide});
+    command(command_id("help.guide"));
+    CHECK(command_id("customize.import") > 0 && command_id("file.trace") > 0 && command_id("library.personal") > 0);
     const int bars = command_id("customize.toolbars"), saved = command_id("customize.workspaces");
     CHECK(bars > 0 && saved > 0 && command_id("file.projectInformation") == PLAN_INFO);
     CHECK(!get(app.prefs, "toolbarButtons") && !get(app.prefs, "workspaces"));
@@ -18327,6 +18402,7 @@ int main(int argc, char **argv) {
     RUN_TEST(keyboard_commands());
     RUN_TEST(help_commands());
     RUN_TEST(customization_commands());
+    RUN_TEST(import_commands(dir));
     RUN_TEST(object_report_commands());
     RUN_TEST(search_commands());
     RUN_TEST(family_defaults_commands());

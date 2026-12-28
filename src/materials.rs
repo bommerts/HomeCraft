@@ -3673,7 +3673,7 @@ fn prepare_catalog(
     Some(next)
 }
 
-unsafe fn save_to_catalog(selected: Option<CString>) {
+pub(crate) unsafe fn save_to_catalog(selected: Option<CString>) {
     let Some(revision) = (unsafe { FinishRevision::capture() }) else {
         return;
     };
@@ -3858,6 +3858,10 @@ fn store_definition(
     }
     let saved = store_finish(drawing, draft);
     (!saved.is_null()).then(|| saved.id().to_owned())
+}
+
+pub(crate) unsafe fn library_finish(key: CString, duplicate: bool) {
+    unsafe { edit_definition(Definition::Source { key, duplicate }) }
 }
 
 unsafe fn edit_definition(definition: Definition) {

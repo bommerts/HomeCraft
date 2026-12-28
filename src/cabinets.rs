@@ -1302,6 +1302,7 @@ impl PlacementContext<'_> {
         if self.options.has(c"width") {
             edit.set_number(c"width", clamp(self.options.num(c"width"), 0.25, 600.));
         }
+        crate::browsers::apply_library_size(edit.reborrow(), self.options, item.id());
         let mut angle = self.angle;
         let mut point = cursor;
         let kind = cabinet_spec(self.lookup.loaded, item).text(c"type");

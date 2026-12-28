@@ -625,7 +625,7 @@ impl WorkspaceForm {
 
 /// Only the requested fields are replaced. Window placement and other
 /// preferences may have changed independently while the form was open.
-fn save_changes(edit: impl FnOnce(PlanEdit<'_>)) -> bool {
+pub(crate) fn save_changes(edit: impl FnOnce(PlanEdit<'_>)) -> bool {
     let Some(Some(mut draft)) = (unsafe { read_tables(|t| t.prefs.duplicate()) }) else {
         return false;
     };
@@ -773,5 +773,248 @@ mod tests {
         assert!(!prefs.view().has(c"showSidebar"));
         assert_eq!(prefs.view().property(c"hotkeys.wall").at(0).as_text(), c"K");
         assert_eq!(prefs.view().property(c"sideWindows.v").scalar_number(), 1.);
+    }
+}
+
+#[path = "workspace_import.rs"]
+mod transfer;
+
+struct GuideRow {
+    key: CString,
+    title: Vec<u16>,
+    info: Vec<u16>,
+    search: String,
+    groups: Vec<usize>,
+    cmd: i32,
+}
+
+struct Guide {
+    groups: Vec<Vec<u16>>,
+    rows: Vec<GuideRow>,
+    shown: Vec<usize>,
+    chosen: Option<usize>,
+}
+
+fn advice(id: &CStr) -> &'static str {
+    match id.to_bytes(){
+        b"wall"|b"interior-wall"=>"Click the first corner, then the next. Continue along the room outline. Press Esc to finish.",
+        b"door"|b"window"=>"Choose a wall, then click where the opening belongs. Open the placed item to adjust its size.",
+        b"cad.detailBrowser"=>"Save a section to My Details, open another plan and drag the saved section into it.",
+        b"cad.toWalls"=>"Select line pairs or centerlines. Check the wall thickness and corner joins in the preview.",
+        b"file.trace"=>"Choose a scan or PDF. Click the ends of a known dimension, enter inches and review the traced walls.",
+        b"materials.edit"|b"paint-adjust"=>"Click a surface in a view to edit its finish. Double-click a library material to edit a plan copy.",
+        b"customize.toolbars"=>"Find Detail Browser, choose a toolbar, click Add and move it into position.",
+        b"customize.workspaces"=>"Name your current setup, then click Save Current. Choose Use to restore a saved setup.",
+        b"library.personal"=>"Right-click a library item and save a copy here. Placed items remain independent.",
+        b"paint"=>"Choose a finish in Materials, then click a surface. Check the paint scope before applying.",
+        _=>""
+    }
+}
+
+impl Guide {
+    fn read(t: Tables) -> Self {
+        let keys = ShortcutMap::new(t.library, t.prefs, shortcut_context());
+        let layout = ToolbarLayout::current(t.library, t.prefs);
+        let bars = ButtonLayout::read(t.library, t.prefs, &layout);
+        let mut groups = vec![wide("All commands")];
+        groups.extend(bars.sections.iter().map(|s| s.label.clone()));
+        let mut rows = vec![];
+        for a in t.library.field(c"actions").children() {
+            let id = a.id();
+            let cmd = toolbar_command(t.library, id);
+            let label = a.text(c"label").to_string_lossy();
+            let button = a.text(c"toolbar").to_string_lossy();
+            let name = if button.is_empty() || button == label {
+                label.to_string()
+            } else {
+                format!("{button} ({label})")
+            };
+            let mut locations = Vec::new();
+            let mut member = vec![];
+            let families: Vec<_> = t
+                .library
+                .property(c"toolbars.families")
+                .children()
+                .filter(|f| f.field(c"children").children().any(|c| c.as_text() == id))
+                .collect();
+            for (i, s) in bars.sections.iter().enumerate() {
+                if let Some(pos) = s
+                    .keys
+                    .iter()
+                    .position(|k| k.as_c_str() == id || families.iter().any(|f| f.is(c"family", k)))
+                {
+                    locations.push(format!(
+                        "{} #{}{}",
+                        String::from_utf16_lossy(wide_content(&s.label)),
+                        pos + 1,
+                        if s.visible { "" } else { " (hidden)" }
+                    ));
+                    member.push(i + 1);
+                }
+            }
+            let group = families
+                .iter()
+                .map(|f| f.text(c"label").to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hot = keys.caption(a).to_string_lossy();
+            let tip = a.text(c"hint").to_string_lossy();
+            let mut path = a.text(c"path").to_string_lossy();
+            if path.is_empty() {
+                path = a.text(c"menu").to_string_lossy()
+            }
+            let mut info = format!(
+                "{}\nShortcut   {}\nViews   {}\n",
+                path,
+                if hot.is_empty() { "Unassigned" } else { &hot },
+                crate::commands::command_views(a).to_string_lossy()
+            );
+            if !locations.is_empty() {
+                info += &format!("Toolbar   {}\n", locations.join(", "))
+            }
+            if !group.is_empty() {
+                info += &format!("Group   {group}\n")
+            }
+            if !tip.is_empty() {
+                info += &format!("\n{tip}\n")
+            }
+            let detail = advice(id);
+            if !detail.is_empty() {
+                info += &format!("\n{detail}")
+            } else if a.flag(c"edit") {
+                info+="\nSelect a compatible item first, then choose this command from its edit toolbar."
+            } else if a.is(c"category", c"tool") {
+                info+="\nChoose the tool, follow the prompt in the status bar and press Esc to finish."
+            } else if tip.is_empty() {
+                info += &format!("\nChoose {name} from {path}. Use Tool Search to find it by name.")
+            }
+            let search = format!(
+                "{} {} {} {} {}",
+                name,
+                info,
+                id.to_string_lossy(),
+                a.text(c"aliases").to_string_lossy(),
+                a.text(c"toolbar").to_string_lossy()
+            )
+            .to_lowercase();
+            rows.push(GuideRow {
+                key: id.into(),
+                title: wide(&name),
+                info: wide(&info),
+                search,
+                groups: member,
+                cmd,
+            });
+        }
+        rows.sort_by(|a, b| a.search.cmp(&b.search));
+        Self {
+            groups,
+            rows,
+            shown: vec![],
+            chosen: None,
+        }
+    }
+
+    unsafe fn dispatch(&mut self, w: DialogWindow, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !w.is_live() {
+            return 0;
+        }
+        if msg == 43 && wp == 13 {
+            if let Some(item) = unsafe { w.draw_item(wp, lp) } {
+                if let Some(mut dc) = unsafe { gdi::SavedDc::save(item.hDC) } {
+                    dc.fill(item.rcItem, unsafe { GetSysColor(15) });
+                }
+                if let Some(i) = self.chosen {
+                    unsafe {
+                        draw_action_icon(item.hDC, 2, 2, self.rows[i].key.as_ptr().cast_mut())
+                    }
+                }
+                return 1;
+            }
+        }
+        if !matches!(msg, 272 | 273) {
+            return 0;
+        }
+        let Some(list) = (unsafe { TextList::attach(w, 12) }) else {
+            return 0;
+        };
+        let (id, notice) = (wp & 65535, wp >> 16);
+        if msg == 272 {
+            w.combo(11, self.groups.iter().map(Vec::as_slice), 0);
+            unsafe { w.edit_cue(10, wide_str!("Find a tool, shortcut or menu")) }
+            w.edit_limit(10, 255);
+        } else if id == 2 {
+            w.end(false);
+            return 1;
+        } else if id == 1 || (id == 12 && notice == 2) || (id == 13 && notice == 0) {
+            if self.chosen.is_some_and(|i| {
+                self.rows[i].cmd > 0 && self.rows[i].cmd != TOOL_GUIDE && enabled(self.rows[i].cmd)
+            }) {
+                w.end(true)
+            }
+            return 1;
+        }
+        if msg == 272 || matches!((id, notice), (11, 1) | (10, 768)) {
+            let mut buf = [0; 256];
+            let text = String::from_utf16_lossy(w.read_child(10, &mut buf).unwrap_or_default())
+                .to_lowercase();
+            let group = w.combo_index(11).unwrap_or(0) as usize;
+            self.shown = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    ((group == 0 || row.groups.contains(&group))
+                        && text.split_whitespace().all(|s| row.search.contains(s)))
+                    .then_some(i)
+                })
+                .collect();
+            list.refill(
+                self.shown.iter().map(|i| self.rows[*i].title.as_slice()),
+                1,
+                Some(0),
+            );
+        }
+        self.chosen = list
+            .selected(1, self.shown.len())
+            .and_then(|i| self.shown.get(i).copied());
+        let row = self.chosen.map(|i| &self.rows[i]);
+        w.child_text(
+            14,
+            row.map_or(&wide_str!("No matches")[..], |r| r.title.as_slice()),
+        );
+        w.child_text(15, row.map_or(&[0][..], |r| r.info.as_slice()));
+        w.enable_child(
+            1,
+            row.is_some_and(|r| r.cmd > 0 && r.cmd != TOOL_GUIDE && enabled(r.cmd)),
+        );
+        w.invalidate_child(13);
+        if msg == 272 {
+            w.focus_edit(10, false);
+            return 0;
+        }
+        1
+    }
+}
+
+pub(super) fn additional(cmd: i32) {
+    if !on_editor_thread() || preferences_active() {
+        return;
+    }
+    if cmd == IMPORT_WORKSPACE {
+        unsafe { transfer::show() };
+        return;
+    }
+    let Some(guide) = (unsafe { read_tables(Guide::read) }) else {
+        return;
+    };
+    let (ok, guide) = unsafe { run_form(app().main.get(), 241, guide, Guide::dispatch) };
+    if ok == 1 {
+        if let Some(i) = guide.chosen {
+            let cmd = guide.rows[i].cmd;
+            if cmd > 0 && cmd != TOOL_GUIDE && enabled(cmd) {
+                run_toolbar(cmd)
+            }
+        }
     }
 }

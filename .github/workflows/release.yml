@@ -1,12 +1,10 @@
-# Builds the Windows x64 packages for a version tag (v0.1.0, ...) and
+# Manual only. Builds Windows x64 packages for an existing tag and
 # attaches it to that tag's GitHub Release. The release starts as a draft
 # and is published once the build and tests pass and artifacts are uploaded.
 
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:

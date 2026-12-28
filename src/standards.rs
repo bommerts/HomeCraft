@@ -764,7 +764,7 @@ fn fits_field(value: &CStr) -> bool {
 
 /// Add or update named values in one step. Refuse the whole change if the
 /// list has an unexpected type or would pass its limit.
-fn set_macros(mut drawing: PlanEdit<'_>, values: &[(CString, CString)]) -> bool {
+pub(crate) fn set_macros(mut drawing: PlanEdit<'_>, values: &[(CString, CString)]) -> bool {
     if values.is_empty() || drawing.view().settings().kind() != OBJECT {
         return false;
     }
@@ -1194,7 +1194,7 @@ fn built_in(name: &CStr) -> bool {
     expanded_text(PlanRef::empty(), c"", &token) != token
 }
 
-fn transferable_macro(row: PlanRef<'_>) -> bool {
+pub(crate) fn transferable_macro(row: PlanRef<'_>) -> bool {
     let (name, value) = (row.text(c"name"), row.text(c"value"));
     valid_macro_name(name.to_bytes())
         && !built_in(name)

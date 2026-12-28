@@ -612,6 +612,10 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cad.importDetail", IMPORT_DETAILS),
     (c"cad.exportDetail", EXPORT_DETAIL),
     (c"layout.titleOptions", LAYOUT_OPTIONS),
+    (c"help.guide", TOOL_GUIDE),
+    (c"customize.import", IMPORT_WORKSPACE),
+    (c"library.personal", PERSONAL_LIBRARY),
+    (c"file.trace", TRACE_PLAN),
     (c"help.checkUpdates", CHECK_UPDATES),
     (c"help.about", ABOUT),
     (c"openings.flipHinge", HINGE),
@@ -2917,6 +2921,14 @@ pub unsafe extern "C" fn start_variant(base: i32, cmd: i32, options: *mut Json) 
 #[no_mangle]
 pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
     match cmd {
+        PERSONAL_LIBRARY => {
+            unsafe { crate::browsers::personal_library() };
+            return true;
+        }
+        TRACE_PLAN => {
+            unsafe { crate::floor_import::show() };
+            return true;
+        }
         DETAIL_BROWSER | IMPORT_DETAILS | EXPORT_DETAIL => {
             unsafe { crate::standards::detail_library::command(cmd) };
             return true;
@@ -3683,4 +3695,25 @@ mod shortcut_map_tests {
         assert!(!key_match(&fields, &[b'M' as u16; 513]));
         assert!(key_match(&fields, &[b'u' as u16, b'I' as u16, 0, 42]));
     }
+}
+
+/// Workspace transfers go through the keyboard editor's parser and conflict checks.
+pub(crate) fn import_key(library: PlanRef, mut prefs: PlanEdit, id: &CStr, raw: &CStr) -> bool {
+    let Some(keys) = parse_keys(raw) else {
+        return false;
+    };
+    let map = ShortcutMap::new(library, prefs.view(), PLAN_VIEW);
+    if keys.is_empty()
+        || !map
+            .conflicts(id, &keys, false)
+            .is_some_and(|v| v.is_empty())
+    {
+        return false;
+    }
+    KeyChange::Assign(id, &keys).apply(prefs.reborrow());
+    true
+}
+
+pub(crate) fn command_views(a: PlanRef) -> CString {
+    key_scope(key_mask(a))
 }

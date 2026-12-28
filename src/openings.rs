@@ -4411,3 +4411,36 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
     }
     true
 }
+
+pub(crate) fn import_opening(
+    result: &mut json::Owned,
+    library: PlanRef,
+    faces: &DetectedFaces,
+    index: i32,
+    offset: f64,
+    width: f64,
+    window: bool,
+) -> bool {
+    let drawing = result.view();
+    let wall = drawing.field(c"walls").at(index);
+    let setup = OpeningTool {
+        drawing,
+        library,
+        faces: FaceView::detected(faces),
+        tool: if window { WINDOW_TOOL } else { DOOR },
+        variant: 0,
+        style: PlanRef::empty(),
+        options: PlanRef::empty(),
+    };
+    let Some(mut draft) = setup.draft(wall, offset) else {
+        return false;
+    };
+    draft.edit().set_number(c"width", width);
+    if !position_opening_draft(drawing, wall, draft.edit(), offset)
+        || (draft.view().num(c"offset") - offset).abs() > 0.01
+    {
+        return false;
+    }
+    result.edit().append_entity(c"openings", None).merge(draft);
+    true
+}

@@ -1,6 +1,7 @@
 use crate::*;
 #[path = "workspaces.rs"]
 mod workspaces;
+pub(crate) use workspaces::save_changes as save_profile_changes;
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, CString},
@@ -3802,6 +3803,10 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
 fn run_command(cmd: i32) -> bool {
     if !editor_available() {
         return false;
+    }
+    if cmd == TOOL_GUIDE || cmd == IMPORT_WORKSPACE {
+        workspaces::additional(cmd);
+        return true;
     }
     if matches!(cmd, CUSTOM_TOOLBARS | CUSTOM_WORKSPACES) {
         workspaces::customize(cmd);

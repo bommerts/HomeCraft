@@ -1596,7 +1596,7 @@ fn restore_preferences(mut prefs: PlanEdit<'_>) {
     prefs.retain_fields(|key| {
         matches!(
             key.to_bytes(),
-            b"recentFiles" | b"mainWindow" | b"estimatingMasterList" | b"workspaces"
+            b"recentFiles" | b"mainWindow" | b"estimatingMasterList" | b"workspaces" | b"libraryPresets"
         )
     });
     if let Some(favorites) = favorites {

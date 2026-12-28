@@ -1,6 +1,11 @@
 use crate::*;
 use std::ffi::{CStr, CString};
 
+#[path = "catalog_editor.rs"]
+mod catalog_editor;
+pub(crate) use catalog_editor::{apply_library_size, personal_library};
+use catalog_editor::edit_asset;
+
 const ROOT_NAMES: [&CStr; 2] = [c"Core Catalogs", c"User Catalog"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,8 +586,9 @@ fn asset_drawing(
                     if options.has(c"width") {
                         size.width = options.num(c"width");
                     }
-                    size.apply(row);
+                    size.apply(row.reborrow());
                 }
+                apply_library_size(row, options, item.id());
             }
         }
         _ => return None,
@@ -7636,7 +7642,7 @@ fn catalog_result_details(
         &[
             asset_name(item, source as i32),
             if replace {
-                c"    Replace selection"
+                c"    Press Enter to replace selection"
             } else {
                 c""
             },
@@ -10032,6 +10038,17 @@ fn browser_item_commands(
         project_options(m, row, data, lens)
     }
     if kind == NODE_ASSET {
+        if source >= LIB_MATERIAL {
+            if source != LIB_USER {
+                m.command(45, wide_str!("Edit Material in Plan..."), true);
+            }
+            m.command(46, wide_str!("Duplicate Material..."), true);
+            if source != LIB_USER { m.command(47, wide_str!("Save to User Catalog..."), true); }
+        } else {
+            m.command(45, wide_str!("Open Object..."), true);
+            m.command(46, wide_str!("Customize and Place..."), true);
+            m.command(47, wide_str!("Save Copy to My Library..."), true);
+        }
         if replacing {
             m.command(2, wide_str!("Place a New Object"), true)
         }
@@ -10054,7 +10071,7 @@ fn browser_item_commands(
                 .find_id(row.text(c"ref"))
                 .is_null()
         {
-            m.command(31, wide_str!("Open Object..."), true);
+            m.command(31, wide_str!("Edit Material in User Catalog..."), true);
             m.command(32, wide_str!("Delete from User Catalog..."), true);
         }
     }
@@ -10306,6 +10323,7 @@ enum PopupChoice {
     /// A tool family for the palette, by its position in the list.
     Family(i32),
     Credits,
+    EditAsset(i32),
     FitPalette,
     PaletteDefaults,
     PaletteDisplay(i32),
@@ -10340,6 +10358,7 @@ impl PopupChoice {
         Some(match command {
             PB_RENAME..=PB_CLOSE => Self::Project(command),
             100.. => Self::Family(command - 100),
+            45..=47 => Self::EditAsset(command),
             OBJECT_CREDITS => Self::Credits,
             FIT_TOOLS => Self::FitPalette,
             DEFAULT_TOOLS => Self::PaletteDefaults,
@@ -10427,7 +10446,10 @@ fn panel_menu_numbers_decode_to_one_command_each() {
     assert_eq!(Choice::decode(16), Some(Choice::ExpandAll(false)));
     assert_eq!(Choice::decode(17), Some(Choice::Display(Show::Refresh)));
     // Every number a panel menu offers is a command, and each is distinct.
-    let offered: Vec<_> = (1..=7).chain(10..=37).chain(40..=44).collect();
+    for command in 45..=47 {
+        assert_eq!(Choice::decode(command), Some(Choice::EditAsset(command)));
+    }
+    let offered: Vec<_> = (1..=7).chain(10..=37).chain(40..=47).collect();
     let decoded: Vec<_> = offered
         .iter()
         .map(|&command| Choice::decode(command).unwrap())
@@ -10435,7 +10457,7 @@ fn panel_menu_numbers_decode_to_one_command_each() {
     for (i, choice) in decoded.iter().enumerate() {
         assert!(!decoded[..i].contains(choice));
     }
-    for command in [i32::MIN, -1, 0, 8, 9, 38, 39, 45, 99] {
+    for command in [i32::MIN, -1, 0, 8, 9, 38, 39, 48, 99] {
         assert_eq!(Choice::decode(command), None);
     }
 }
@@ -10520,6 +10542,7 @@ unsafe fn browser_choice(
             }
             return;
         }
+        PopupChoice::EditAsset(which) => return unsafe { edit_asset(row, which, None) },
         PopupChoice::CatalogItem { remove } => {
             // The dialog can rebuild the panel, so it gets its own key.
             let key = row.text(c"ref").to_owned();
@@ -11877,6 +11900,7 @@ unsafe fn catalog_commit(b: &Browser) {
 const PANEL_LAYER_TREE: u32 = 32768 + 55;
 const PANEL_OPEN: u32 = 32768 + 67;
 const PANEL_OPEN_RESULT: u32 = 32768 + 68;
+const PANEL_CUSTOMIZE: u32 = 32768 + 92;
 
 /// One message for a panel host, decoded without following any address
 /// it carries. A record lent with the message is read separately, once
@@ -12886,8 +12910,19 @@ unsafe fn result_notice(b: &Browser, c: &CatalogPane, notice: ListNotice) -> Opt
             }
             Some(Reply::Done(0))
         }
+        ListNotice::Click { double: true, row } if row >= 0 => {
+            unsafe { PostMessageW(b.host.get(), PANEL_CUSTOMIZE, u64::from(b.generation.get()), i64::from(row)) };
+            Some(Reply::Done(0))
+        }
         ListNotice::Click { double: false, row } => {
-            open_result(b, Some(row));
+            // A first click may start a double-click. Only explicit activation
+            // (Enter or Replace) is allowed to change an existing object.
+            if row >= 0 {
+                let selected = catalog_row(b, row);
+                if unsafe { replaceable(selected.view().num(c"source") as i32) } == 0 {
+                    open_result(b, Some(row));
+                }
+            }
             Some(Reply::Done(0))
         }
         ListNotice::Return => {
@@ -13027,6 +13062,13 @@ fn tree_click(b: &Browser, double: bool) -> Reply {
     }
     let row = row_of(b, item);
     let kind = row.view().num(c"type") as i32;
+    if double && kind == NODE_ASSET {
+        unsafe { PostMessageW(b.host.get(), PANEL_CUSTOMIZE, u64::from(b.generation.get()), -1) };
+        return Reply::Done(1);
+    }
+    if kind == NODE_ASSET && unsafe { replaceable(row.view().num(c"source") as i32) } > 0 {
+        return Reply::Done(1);
+    }
     let single = matches!(
         kind,
         NODE_COST | NODE_ASSET | NODE_LAYER | NODE_STEP | NODE_COMMAND
@@ -13293,6 +13335,17 @@ unsafe extern "C" fn browser_proc(
         // SAFETY: forward the original parameters unchanged.
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     };
+    if msg == PANEL_CUSTOMIZE {
+        let b = &owner.state;
+        let current = || wp == u64::from(b.generation.get());
+        if asset_panel(b.index) && current() && (lp == -1 || ResultList::of(b).and_then(|list|list.selected()).map(i64::from)==Some(lp)) {
+            let selected = current_row(b);
+            if current() && selected.view().num(c"type") as i32 == NODE_ASSET {
+                unsafe { edit_asset(selected.view(), 45, None) };
+            }
+        }
+        return 0;
+    }
     let event = PanelEvent::decode(msg, wp, lp);
     let dispatch = ();
     // SAFETY: Windows lends any record in `lp` to this procedure, which

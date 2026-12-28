@@ -351,6 +351,9 @@ pub unsafe extern "system" fn wWinMain(
     _command: *mut u16,
     show: i32,
 ) -> i32 {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        return serve_design_agent();
+    }
     if !bind_editor_thread() {
         return 1;
     }

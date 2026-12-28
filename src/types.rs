@@ -734,6 +734,10 @@ pub const DETAIL_BROWSER: i32 = 5554;
 pub const IMPORT_DETAILS: i32 = 5555;
 pub const EXPORT_DETAIL: i32 = 5556;
 pub const LAYOUT_OPTIONS: i32 = 5557;
+pub const TOOL_GUIDE: i32 = 5558;
+pub const IMPORT_WORKSPACE: i32 = 5559;
+pub const PERSONAL_LIBRARY: i32 = 5560;
+pub const TRACE_PLAN: i32 = 5561;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;
