@@ -484,8 +484,17 @@ fn tokens(source: &str, chief: bool) -> Result<Vec<Token>, String> {
             let end = source[i + 1..]
                 .find('/')
                 .ok_or("Text patterns are not supported.")?;
-            out.push(Token::Pattern(source[i + 1..i + 1 + end].to_owned()));
+            let mut pattern = source[i + 1..i + 1 + end].to_owned();
             i += end + 2;
+            // Options such as i follow the pattern.
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_lowercase) {
+                i += 1;
+            }
+            if i > start {
+                pattern.insert_str(0, &format!("(?{})", &source[start..i]));
+            }
+            out.push(Token::Pattern(pattern));
         } else if chief
             && c == b':'
             && before_value

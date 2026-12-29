@@ -144,7 +144,7 @@ pub(super) const FUNCTIONS: [(&str, usize, usize); 59] = [
 ];
 
 /// Names that stand on their own.
-pub(super) const STARTING_NAMES: [&str; 3] = ["obj", "project", "pi"];
+pub(super) const STARTING_NAMES: [&str; 4] = ["obj", "project", "view", "pi"];
 
 /// Whether every function and starting name exists, so spelling mistakes are
 /// reported while editing. Schedule columns can have any name.
@@ -300,6 +300,13 @@ impl<'a> World<'a> {
         })
     }
 
+    /// Text of one label. A mistake shows the same marker as in other text.
+    pub(super) fn label(&self, template: &Expr) -> String {
+        self.eval(template)
+            .and_then(|value| self.words(&value))
+            .unwrap_or_else(|fault| fault.marker())
+    }
+
     /// A value as text. Lengths and areas follow the units of the plan.
     pub(super) fn words(&self, value: &Value<'a>) -> Result<String, Fault> {
         let text = match value {
@@ -397,6 +404,7 @@ impl<'a> World<'a> {
             Expr::Name(name) => match name.as_str() {
                 "obj" => Value::Thing(self.subject()?),
                 "project" => Value::Thing(self.project()),
+                "view" => Value::Text(self.session.view.name().into()),
                 "pi" => Value::Number(std::f64::consts::PI),
                 name => self.property(&self.subject()?, name)?,
             },
@@ -472,6 +480,7 @@ impl<'a> World<'a> {
             let object = row.field(super::OBJECT);
             let world = World {
                 bound: if object.is_null() { self.bound } else { object },
+                fixed: self.fixed.clone(),
                 session: self.session.clone(),
                 ..*self
             };

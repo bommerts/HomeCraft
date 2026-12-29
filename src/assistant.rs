@@ -402,7 +402,7 @@ fn ring_stamp(ring: &[V]) -> String {
     corners.sort_unstable();
     hash(&[format!("{corners:?}").as_bytes()])
 }
-fn space_id(plan: PlanRef, level: &CStr, room: &Room) -> String {
+pub(crate) fn space_id(plan: PlanRef, level: &CStr, room: &Room) -> String {
     let tag = plan.field(c"roomTags").resolve_child(room.tag);
     if tag.is_null() {
         format!(
@@ -839,7 +839,7 @@ impl ChangeSet {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mark {
+pub(crate) enum Mark {
     Added,
     Changed,
     Removed,
@@ -1943,12 +1943,12 @@ fn object_ring(o: PlanRef) -> [V; 4] {
     footprint_points(o.xy(), o.num(c"rotation"), o.num(c"width"), o.num(c"depth"))
 }
 /// One floor, drawn from the shared data only.
-struct Sheet<'a> {
-    plan: PlanRef<'a>,
-    level: &'a CStr,
-    marks: &'a HashMap<String, Mark>,
-    selected: &'a [String],
-    tags: Option<&'a HashMap<String, String>>,
+pub(crate) struct Sheet<'a> {
+    pub(crate) plan: PlanRef<'a>,
+    pub(crate) level: &'a CStr,
+    pub(crate) marks: &'a HashMap<String, Mark>,
+    pub(crate) selected: &'a [String],
+    pub(crate) tags: Option<&'a HashMap<String, String>>,
 }
 impl Sheet<'_> {
     fn bounds(&self, lo: &mut V, hi: &mut V) {
@@ -1968,17 +1968,22 @@ impl Sheet<'_> {
         for t in self.plan.field(c"annotations").children().filter(here) {
             grow(t.point(c"at"));
         }
+        for (_, line) in compare::floor_lines(self.plan, self.level) {
+            line.points.into_iter().for_each(&mut grow);
+        }
     }
-    fn paint(&self, dc: &mut gdi::SavedDc, r: tagRECT, frame: (V, V)) {
+    pub(crate) fn paint(&self, dc: &mut gdi::SavedDc, r: tagRECT, frame: (V, V)) {
         dc.fill(r, 0xffffff);
         let Some(font) = gdi::UiFont::new(-11, 0, 400, false, false, 5) else {
             return;
         };
         let (lo, hi) = frame;
         let here = |r: &PlanRef| r.is(c"levelId", self.level);
-        let empty = !KINDS
-            .iter()
-            .any(|k| self.plan.field(k.group()).children().any(|r| here(&r)));
+        let lines = compare::floor_lines(self.plan, self.level);
+        let empty = lines.is_empty()
+            && !KINDS
+                .iter()
+                .any(|k| self.plan.field(k.group()).children().any(|r| here(&r)));
         if empty || !(hi.x >= lo.x && hi.y >= lo.y) {
             dc.transparent();
             if let Some(mut run) = dc.font(&font) {
@@ -2029,6 +2034,16 @@ impl Sheet<'_> {
             let name = clip(&text(name.text(c"name")), 24);
             let label = tag.map_or(name.clone(), |t| format!("{t} {name}"));
             labels.push((room.label, label, ink));
+        }
+        for (id, line) in &lines {
+            let ink = color(&text(id), 0xd0d0d0);
+            let points: Vec<_> = line.points.iter().map(|&p| at(p)).collect();
+            for pair in points.windows(2) {
+                dc.line(pair[0], pair[1], ink);
+            }
+            if line.closed {
+                dc.line(points[points.len() - 1], points[0], ink);
+            }
         }
         for o in self.plan.field(c"objects").children().filter(here) {
             let id = text(o.id());
@@ -2095,7 +2110,7 @@ impl Sheet<'_> {
         }
     }
 }
-fn frame(sheets: &[&Sheet]) -> (V, V) {
+pub(crate) fn frame(sheets: &[&Sheet]) -> (V, V) {
     let mut lo = v(f64::INFINITY, f64::INFINITY);
     let mut hi = v(f64::NEG_INFINITY, f64::NEG_INFINITY);
     for sheet in sheets {

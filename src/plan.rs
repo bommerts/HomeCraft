@@ -3289,6 +3289,10 @@ mod canvas {
             self.0.collect || self.0.openings
         }
 
+        pub(super) fn obstacles(&self) -> &[FrameLabelBox] {
+            self.0.obstacles()
+        }
+
         pub(super) fn obstacle(&mut self, bounds: FrameLabelBox) {
             self.0.add_obstacle(bounds);
         }
@@ -9667,6 +9671,45 @@ fn chimney_plan<'a>(canvas: &mut PlanCanvas<'a, '_>, source: FloorPlan<'a>) {
     }
 }
 
+/// Automatic object labels. They follow their objects and cannot be picked.
+fn object_labels(canvas: &mut PlanCanvas<'_, '_>, source: FloorPlan<'_>) {
+    let drawing = source.stored.view();
+    let output = canvas.exporting() || app().printing.get();
+    // Fitting a view or tracing a selection reads the objects themselves.
+    if canvas.fitting() {
+        return;
+    }
+    if !(canvas.on_dc() || canvas.exporting()) || !view_labels::shows_plan_labels(drawing) {
+        return;
+    }
+    let least = view_labels::LEAST_PIXELS / fmax(1e-9, tool_zoom());
+    if !output && view_labels::plan_label_size(drawing) < least {
+        return;
+    }
+    let labels = view_labels::plan_labels(drawing, source.level(), canvas.obstacles());
+    let ink = rgb(0x2b2a26);
+    // Light text needs a dark box over the pale fill of a room.
+    // All boxes go first, so that none covers the text of another line.
+    let boxed = PALETTE.get().dark && canvas.on_dc();
+    canvas.clear_owner(Some(c"text"));
+    for [a, b] in labels.iter().filter_map(|label| label.lead) {
+        canvas.line(a, b, ink, 1);
+    }
+    let mut write = |ink: u32, fill: bool| {
+        for label in &labels {
+            let size = px(clamp(label.size * tool_zoom(), 3., 512.));
+            for (at, line) in label.rows(1.) {
+                canvas.caption(at, line, size, ink, label.angle, false, false, fill, 6);
+            }
+        }
+    };
+    if boxed {
+        // The dark theme turns white into the background color.
+        write(rgb(0xffffff), true);
+    }
+    write(ink, false);
+}
+
 /// # Safety
 /// The drawing, face graph, scene and editor inputs stay live and unchanged
 /// for this pass and consumption of hit identities. The pass exclusively owns
@@ -9690,6 +9733,9 @@ unsafe fn draw_all(draw: &mut Draw) {
         draw.collect = !draw.dc.is_null()
             && (layer_visible(drawing, c"framing-labels", false)
                 || drawing.field(c"roofPlanes").count() != 0);
+        // Automatic labels keep clear of every caption drawn before them.
+        let by_view = view_labels::shows_plan_labels(drawing);
+        draw.collect |= by_view && (!draw.dc.is_null() || draw.writer.is_some());
         draw.note_budget = 4_000_000;
         draw.hatch_budget = 4_000_000;
         if !draw.dc.is_null() && drawing.field(c"wires").count() != 0 {
@@ -9733,6 +9779,7 @@ unsafe fn draw_all(draw: &mut Draw) {
                 FrameProxy::selected(),
             )
         });
+        object_labels(&mut canvas, source);
     }
     draw.collect = false;
     draw.obstacles = Vec::new();
@@ -11832,8 +11879,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     d.overlay = false;
     sheet_outline(dc);
-    draw_all(&mut d);
+    crate::renovation::draw_floor(|| unsafe { draw_all(&mut d) });
     d.overlay = true;
+    crate::renovation::draw_on_plan(dc);
     crate::redlines::draw_on_plan(dc);
     if app().printing.get() {
         return;
@@ -13534,6 +13582,13 @@ pub unsafe extern "C" fn fit_plan() {
     let mut b: Bounds = fit_geometry(false, None);
     if !b.valid {
         b = wall_limits(PlanRef::from_raw(plan()), None);
+    }
+    let drawing = PlanRef::from_raw(plan());
+    if b.valid && view_labels::shows_plan_labels(drawing) {
+        // Leave room for the labels around the building.
+        let room = view_labels::plan_label_size(drawing) * 6.;
+        b.lo = sub(b.lo, v(room, room));
+        b.hi = add(b.hi, v(room, room));
     }
     if b.valid {
         fit_region(b, 48.0f64, 60.0f64);

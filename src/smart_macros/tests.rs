@@ -444,3 +444,156 @@ fn local_macro_exports() {
         );
     }
 }
+
+#[test]
+fn walls_and_floors_lead_to_their_construction_assembly() {
+    let mut plan = sample();
+    let mut edit = plan.edit();
+    let list = json::Owned::from_bytes(
+        br#"[{"id":"a1_1_1","kind":"wall","mark":"W7","typeId":"T1","description":"Typical"},
+             {"id":"a1_1_2","kind":"floor","mark":"F3","name":"Joists","layers":[
+               {"name":"R-19 batts","thickness":6,"material":"insulation","role":"standard"}]}]"#,
+    );
+    edit.replace(c"assemblies", list.unwrap());
+    edit.field(c"levels").at(0).set_text(c"assemblyId", c"a1_1_2");
+    assert_eq!(value(&mut plan, c"A5", "assembly.mark"), "W7");
+    assert_eq!(value(&mut plan, c"A5", "assembly.name + \": \" + assembly.notes"), "Exterior 2x6: Typical");
+    assert_eq!(value(&mut plan, c"A5", "length(assembly.layers)"), "3");
+    assert_eq!(value(&mut plan, c"A5", "floor.assembly.r_value"), "19");
+    assert_eq!(value(&mut plan, c"A2", "object(\"a1_1_2\").mark"), "F3");
+    // Each layer says what it belongs to.
+    assert_eq!(value(&mut plan, c"A5", "layers[0].kind"), "Wall layer");
+    assert_eq!(value(&mut plan, c"A5", "floor.assembly.layers[0].kind"), "Floor layer");
+    // Text on a sheet shows assembly fields too.
+    assert_eq!(sheet_value(plan.view(), b"assembly.a1_1_2.mark").as_deref(), Some("F3"));
+    assert_eq!(sheet_value(plan.view(), b"assembly"), None);
+    plan.edit().field(c"assemblies").at(0).set_text(c"mark", c"W1");
+    assert_eq!(value(&mut plan, c"A5", "assembly.mark"), "W1");
+    assert_eq!(value(&mut plan, c"A2", "\"%assembly.a1_1_1.mark%\""), "W1");
+}
+
+/// A macro in the style of the automatic labels people share: it finds its
+/// object, reads values through small helpers and skips the ones not there.
+const AUTOMATIC: &str = r##"begin
+  obj = nil
+  begin
+    obj = referenced if defined?(referenced) && referenced
+  rescue StandardError
+    obj = nil
+  end
+  if obj.nil?
+    'NOTHING HERE'
+  else
+    found = []
+    begin
+      found = Array(obj.names).map { |n| n.to_s.downcase } if obj.respond_to?(:names)
+    rescue StandardError
+      found = []
+    end
+    read = lambda do |k|
+      v = nil
+      begin
+        ks = k.to_s
+        if found.include?(ks.downcase) && obj.respond_to?(k.to_sym)
+          res = obj.public_send(k.to_sym)
+          v = res unless res.nil? || res.to_s.strip.empty?
+        end
+      rescue StandardError
+        v = nil
+      end
+      v
+    end
+    tidy = lambda do |v|
+      s = v.to_s.strip
+      s.gsub(/\Adefault:\s*/i, '').gsub(/\s+/, ' ').strip
+    end
+    type = (read.call('object_type') || '').to_s.downcase
+    if type.include?('room') || found.include?('standard_area')
+      lines = [tidy.call(read.call('room_name') || 'SPACE').upcase]
+      lines << "HIGH: #{read.call('ceiling_height')}" if read.call('ceiling_height')
+      lines.join("\n")
+    elsif type.include?('door') || found.include?('is_exterior_door')
+      maker = read.call('door_maker_code')
+      lines = []
+      lines << "BY #{tidy.call(maker)}" if maker
+      lines << "DOOR #{tidy.call(read.call('width'))}"
+      lines << "HEADER #{tidy.call(read.call('header_type'))}" if read.call('header_type')
+      lines.join("\n")
+    elsif found.include?('wall_type')
+      "WALL #{tidy.call(read.call('wall_type')).upcase}"
+    else
+      "OTHER #{tidy.call(type).upcase}"
+    end
+  end
+rescue StandardError => e
+  'PROBLEM: ' + e.class.to_s
+end"##;
+
+#[test]
+fn automatic_label_macros_become_one_live_expression() {
+    let source = match translate(AUTOMATIC, true) {
+        Ok(Translated::Live(source)) => source,
+        other => panic!("{other:?}"),
+    };
+    let mut plan = sample();
+    assert_eq!(value(&mut plan, c"A4", &source), "OFFICE\nHIGH: 8' 1 1/8\"");
+    assert!(value(&mut plan, c"A1", &source).starts_with("DOOR 3' 0\"\nHEADER "));
+    assert_eq!(value(&mut plan, c"A5", &source), "WALL EXTERIOR 2X6");
+    assert_eq!(value(&mut plan, c"A3", &source), "OTHER WINDOW");
+    // What a helper cannot do safely is still refused.
+    for source in [
+        "f = lambda do |k|\nf.call(k)\nend\nf.call('a')",
+        "f = lambda do |k|\nsystem(k)\nend\nf.call('a')",
+        "f = lambda do |k|\nk\nf.call('a')",
+        "f = lambda do |k|\nobj.public_send(k)\nend\nf.call('secret_code')",
+        "f = lambda do |k|\nk\nend\nf",
+        "obj.names.join(', ')",
+        "$shared[:masters].call(obj)",
+    ] {
+        assert!(translate(source, true).is_err(), "{source}");
+    }
+    // Helpers that double their work at every step stop early.
+    let started = std::time::Instant::now();
+    let mut calls = "f0 = lambda do |k|\nk\nend\n".to_owned();
+    let mut values = "v = width.to_s\ntwice = lambda do |k|\nk + k\nend\n".to_owned();
+    for i in 1..200 {
+        let before = i - 1;
+        calls += &format!("f{i} = lambda do |k|\nf{before}.call(k) + f{before}.call(k)\nend\n");
+        values += "v = twice.call(v)\n";
+    }
+    assert!(translate(&format!("{calls}f199.call(width)"), true).is_err());
+    assert!(translate(&format!("{values}v"), true).is_err());
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn a_macro_can_depend_on_the_view() {
+    let mut plan = sample();
+    add(&mut plan, c"m", "view == \"plan\" ? width : height", true);
+    assert_eq!(text(&plan, c"A1"), "3' 0\"");
+    {
+        let _view = View::Section.enter();
+        assert_eq!(text(&plan, c"A1"), "6' 8\"");
+        let _inner = View::Plan.enter();
+        assert_eq!(text(&plan, c"A1"), "3' 0\"");
+    }
+    assert_eq!(value(&mut plan, c"A1", "view"), "plan");
+}
+
+#[test]
+fn imported_sizes_with_a_fallback_have_no_second_unit() {
+    for source in [
+        "begin\n a = area\nrescue\n a = \"\"\nend\n\"#{a} SQ FT\"",
+        "a = area ? area : \"\"\n\"#{a} SQ FT\"",
+    ] {
+        let mut p = sample();
+        let shown = value(&mut p, c"A4", &live(source));
+        assert!(shown.ends_with(" SQ FT") && !shown.contains("sq ft"), "{shown}");
+        assert!(shown[..shown.len() - 6].trim().parse::<f64>().is_ok(), "{shown}");
+    }
+    // Without a unit in the text, the area keeps its own.
+    let mut p = sample();
+    let source = live("a = area ? area : \"\"\n\"#{a} SFX\"");
+    let shown = value(&mut p, c"A4", &source);
+    assert!(shown.ends_with("sq ft SFX"), "{shown}");
+}

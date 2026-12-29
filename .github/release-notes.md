@@ -1,20 +1,25 @@
-HomeCraft 0.2.2 brings in whole Chief Architect projects, tracks PDF markups, reads priced materials lists and lets a local assistant suggest edits that you review.
+HomeCraft 0.2.3 checks drawing sets for problems, compares revisions, builds complete sheet sets and shares office standards between projects.
 
-Fix: Imported Chief Architect shortcuts for Find/Replace, Build Foundation, Floor Overview, Point to Point Dimension and about 40 others now run the right command. Shortcuts that share a key are no longer dropped silently.
+Fix: Clearing the note or assignee of a redline no longer fails with a message about the size of the plan.
 
-Fix: Imported shortcuts show readable names, list the built-in shortcuts they replace and ask before overriding one of yours.
+Fix: Macros in section notes now show their values, and renaming a macro updates the notes that use it. Older notes that show a macro's name will now print its value.
 
-Fix: Saving a drawing, picture or export no longer fails when HomeCraft is reading a PDF or ZIP at the same moment.
+Fix: Undo and redo no longer leave old Smart Macro text on the drawing.
 
-Fix: Materials list amounts are rounded to the cent on every line, so subtotals always add up. Totals in older plans can shift slightly.
+Fix: A sheet material with no price now shows as missing in the wall takeoff instead of costing zero.
 
-- **Smart Macros:** Choose **CAD > Text > Smart Macros** to add text that follows openings, walls, framing, rooms, schedules and project details. Supported Chief macros import as live text. Scripts never run, and anything skipped is listed with the reason.
-- **Whole projects:** Choose **File > Import > Import Chief Project** to bring in the plans, layout pages, CAD details and pictures from a `.caproj`. A summary lists anything missing or not supported. Import is partial. Check each drawing against the original.
-- **PDF markups:** **CAD > Redline Manager** lists the comments on review PDFs, jumps to each one on your sheets or floors and tracks corrections to completion.
-- **Estimating:** **Tools > Materials List > Import Priced Materials List** reviews every line before anything changes and avoids counting items twice. See subtotals by category, floor, supplier or accounting code.
-- **Wall insulation:** **Tools > Wall Insulation Calculator** estimates effective R, RSI and U-values and prints a summary. It is a calculation aid, not a code compliance finding.
-- **Materials:** **3D > Materials > Material Generator** makes seamless wood, masonry, stone and tile finishes at real size.
-- **Design assistant:** Share a drawing with a compatible local assistant, then accept or skip each suggested change in **Tools > Review Assistant Changes**. One Undo reverses them all. See the [guide](https://github.com/bommerts/HomeCraft/blob/v0.2.2/README.md#optional-local-design-assistant-connection).
+Fix: The Detail Browser is less likely to treat two nearly identical details as the same.
+
+- **Drawing Inspector:** **Tools > Checks > Drawing Inspector** lists broken references, unresolved text, conflicting notes, items off the paper and missing information. Go to each one, or ignore it.
+- **Object labels by view:** **CAD > Text > Object Labels by View** gives an object different label text in plans, elevations and sections.
+- **Construction assemblies:** Define a wall, floor or roof once in **Build > Construction Assemblies**. Details, schedules and quantities follow it.
+- **Compare revisions:** **Tools > Compare Drawing Revisions** shows what changed on the drawing and in a list. Add revision clouds if you want them.
+- **Redline tasks:** **CAD > Redline Manager** suggests which PDF markups belong together. Merge, split and track them as tasks.
+- **Office standards:** **Tools > Office Standards** shares templates, details, macros, assemblies and drawing standards from one library. Review each difference before anything changes.
+- **Sheet sets:** **Tools > Layout > Generate Sheet Set** builds a full set from a reusable template and keeps pages you made or changed.
+- **Complete estimate:** **Tools > Materials List > Complete Estimate** finds missing prices, quantities and codes, then suggests matches from your own price lists. You approve each line.
+- **Renovation overlay:** **Tools > Renovation Overlay** compares existing and proposed work, shows demolition and lists material differences. Quantities are estimates and demolition is not priced.
+- **Property Inspector:** **CAD > Text > Property Inspector** shows an object's live values and turns them into Smart Macros without typing names.
 
 ## Downloads
 

@@ -276,6 +276,18 @@ fn match_names(s: &CStr, wanted: PlanRef<'_>) -> bool {
     false
 }
 
+/// Whether a filter by this name accepts a joined field.
+pub(crate) fn name_in(joined: &CStr, name: &CStr) -> bool {
+    let mut rest = joined.to_bytes();
+    while !rest.is_empty() {
+        if match_name(rest, name.to_bytes()) {
+            return true;
+        }
+        rest = next_name(rest).1;
+    }
+    false
+}
+
 /// Show a number in the units of the plan. Infinite values are left blank.
 fn number_text(n: f64, format: &CStr, p: PlanItem<'_>) -> TextBuf<64> {
     let shown = if format == c"count" {
@@ -344,6 +356,25 @@ fn sort_table<'a>(rows: &mut Vec<PlanItem<'a>>, key: &CStr, descending: bool) {
         order.then(i.cmp(j))
     });
     *rows = order.into_iter().map(|(_, r)| r.row).collect();
+}
+
+/// Sort assemblies by their heading rows, each with its layers below it.
+fn sort_assemblies(rows: &mut Vec<PlanItem<'_>>, key: &CStr, descending: bool) {
+    let mut blocks: Vec<Vec<PlanItem<'_>>> = Vec::new();
+    for &row in rows.iter() {
+        match blocks.last_mut() {
+            Some(block) if !row.view().has(c"mark") => block.push(row),
+            _ => blocks.push(vec![row]),
+        }
+    }
+    let mut heads: Vec<_> = blocks.iter().map(|block| block[0]).collect();
+    sort_table(&mut heads, key, descending);
+    *rows = heads
+        .iter()
+        .filter_map(|head| blocks.iter().find(|b| b[0].view().same_node(head.view())))
+        .flatten()
+        .copied()
+        .collect();
 }
 
 fn grouped_column(c: PlanRef<'_>) -> bool {
@@ -525,6 +556,9 @@ fn build_table(
     spec: PlanRef<'_>,
     sum: bool,
 ) -> ScheduleTree {
+    // Layers belong to one assembly, so equal ones are never joined.
+    let assemblies = construction::is_schedule(def.view().id());
+    let sum = sum && !assemblies;
     let all = available_columns(p.view(), def, rows.view(), true);
     let columns = chosen_columns(p.view(), def, rows.view(), all.item(), spec, sum);
     let cols = columns.item().view();
@@ -532,7 +566,8 @@ fn build_table(
     let mut shown = filtered_rows(rows, all.item(), spec, &mut limited);
     let sort = spec.text(c"sortBy");
     if !sort.is_empty() {
-        sort_table(&mut shown, sort, spec.flag(c"sortDesc"));
+        let arrange = if assemblies { sort_assemblies } else { sort_table };
+        arrange(&mut shown, sort, spec.flag(c"sortDesc"));
     }
     let groups = sum.then(|| group_rows(&shown, cols, &mut limited));
     if let Some(groups) = &groups {
@@ -548,6 +583,7 @@ fn build_table(
     let mut lines = ScheduleTree::array();
     let mut out = lines.edit();
     let mut bytes = 0;
+    let mut numbered = 0;
     for (i, r) in shown.iter().enumerate() {
         if (i + 1) * totals.len() > MAX_CELLS as usize || bytes >= TABLE_BYTES {
             limited = true;
@@ -561,8 +597,9 @@ fn build_table(
             }
             let number;
             let mut text = cell_text(r.view(), key, c.text(c"format"), p);
-            if mark == Some(j) {
-                number = custom_mark(spec, i);
+            if mark == Some(j) && (!assemblies || r.view().has(c"mark")) {
+                number = custom_mark(spec, numbered);
+                numbered += 1;
                 text = Cow::Borrowed(number.text());
             }
             if text.count_bytes() > CELL_BYTES {
@@ -639,6 +676,28 @@ unsafe fn current_table(
     table
 }
 
+/// The table a placed schedule shows, without the editor's cache.
+pub(crate) fn placed_table_in(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    item: PlanRef<'_>,
+    sum: bool,
+) -> ScheduleTree {
+    let key = item.text(c"scheduleId");
+    let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
+    let (rows, limited) = schedule_rows_in(library, drawing, key, sum);
+    let mut spec = item.field(c"spec");
+    if spec.is_null() {
+        spec = drawing.field(c"scheduleSpecs").field(key);
+    }
+    let similar = item.flag(c"sumSimilar");
+    let mut table = build_table(PlanItem::from_view(drawing), def, rows.item(), spec, similar);
+    if limited {
+        table.edit().set_flag(c"limited", true);
+    }
+    table
+}
+
 /// Every row the drawing's own schedule shows, with the full set of fields
 /// and the marks it prints. Similar rows are not merged any further.
 pub(crate) fn schedule_records(
@@ -650,13 +709,16 @@ pub(crate) fn schedule_records(
     let def = PlanItem::from_view(library.field(c"schedules").find_id(key));
     let (rows, _) = schedule_rows_in(library, drawing, key, sum);
     let spec = drawing.field(c"scheduleSpecs").field(key);
+    let assemblies = construction::is_schedule(key);
     let all = available_columns(drawing, def, rows.item().view(), true);
     let mut shown = filtered_rows(rows.item(), all.item(), spec, &mut false);
     let sort = spec.text(c"sortBy");
     if !sort.is_empty() {
-        sort_table(&mut shown, sort, spec.flag(c"sortDesc"));
+        let arrange = if assemblies { sort_assemblies } else { sort_table };
+        arrange(&mut shown, sort, spec.flag(c"sortDesc"));
     }
     let renumber = !spec.field(c"prefix").is_null() || !spec.field(c"start").is_null();
+    let mut numbered = 0;
     let mut result = json::Owned::empty_array();
     let mut out = result.edit();
     for (i, row) in shown.iter().enumerate() {
@@ -670,7 +732,10 @@ pub(crate) fn schedule_records(
                 .into_iter()
                 .find(|mark| row.view().has(mark));
             if let Some(mark) = mark {
-                row.set_text(mark, custom_mark(spec, i).text());
+                row.set_text(mark, custom_mark(spec, numbered).text());
+            }
+            if mark.is_some() || !assemblies {
+                numbered += 1;
             }
         }
     }

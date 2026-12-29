@@ -19,15 +19,22 @@ try {
     if ($Test) {
         cargo test --release --locked --offline --lib --target-dir $output
         if ($LASTEXITCODE) { throw 'Rust unit tests failed.' }
-        Push-Location (Join-Path $output 'release')
-        try {
-            foreach ($name in 'house', 'shell') {
-                & (Join-Path $PWD ($name + '_tests.exe'))
-                if ($LASTEXITCODE) { throw "$name regression suite failed ($LASTEXITCODE)." }
-            }
-        } finally {
-            Pop-Location
+        # Each suite uses its own folders and windows, so run them together.
+        $work = Join-Path $output 'release'
+        $suites = foreach ($name in 'house', 'shell') {
+            $log = Join-Path $work "$($name)_tests.log"
+            $run = Start-Process (Join-Path $work "$($name)_tests.exe") -WorkingDirectory $work -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+            # Keep the handle so the exit code stays available.
+            $null = $run.Handle
+            [pscustomobject]@{ Name = $name; Run = $run; Log = $log }
         }
+        $failed = foreach ($suite in $suites) {
+            $suite.Run.WaitForExit()
+            Get-Content -LiteralPath $suite.Log, "$($suite.Log).err" | Out-Host
+            Remove-Item -LiteralPath $suite.Log, "$($suite.Log).err"
+            if ($suite.Run.ExitCode) { "$($suite.Name) ($($suite.Run.ExitCode))" }
+        }
+        if ($failed) { throw "Regression suites failed: $($failed -join ', ')." }
     }
     Copy-Item -LiteralPath "$output\release\homecraft.exe" -Destination 'HomeCraft.exe' -Force
     Write-Output "Built $PSScriptRoot\HomeCraft.exe"

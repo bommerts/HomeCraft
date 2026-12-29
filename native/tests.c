@@ -9340,9 +9340,13 @@ static void test_plan_schedules(void) {
     CHECK(new_run(p, id(l), "supply-duct", pts, false));
     CHECK(new_run(p, id(l), "supply-duct", pts, false));
     drop(pts);
+    put(p, "assemblies",
+        json("[{\"id\":\"a\",\"kind\":\"wall\",\"mark\":\"W1\"},"
+             "{\"id\":\"b\",\"kind\":\"floor\",\"mark\":\"F1\",\"name\":\"Floor\",\"layers\":[]},"
+             "{\"id\":\"c\",\"kind\":\"roof\",\"mark\":\"R1\",\"name\":\"Roof\",\"layers\":[]}]"));
     CHECK(commit(&app.doc));
     Json *defs = get(app.lib.data, "schedules");
-    CHECK(count(defs) == 14);
+    CHECK(count(defs) == 18);
     EACH (defs, i) {
         Json *def = at(defs, i), *table = schedule_table(p, id(def), NULL, false);
         Json *cols = get(table, "columns"), *rows = get(table, "rows");

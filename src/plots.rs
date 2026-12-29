@@ -63,6 +63,8 @@ struct Plot {
     stamp: u64,
     revision: u64,
     lines: Vec<Segment>,
+    /// Automatic object labels, in the units of the lines.
+    labels: Vec<view_labels::ViewLabel>,
     ext: Bounds,
     live: bool,
     valid: bool,
@@ -890,6 +892,12 @@ unsafe fn calculate_plot(plot: &mut Plot, view: LineView) -> bool {
     if !unsafe { view.project(&mut p) } {
         return false;
     }
+    if view.camera.horizontal {
+        let right = v(view.camera.right.x, view.camera.right.z);
+        // SAFETY: the caller keeps the drawing alive and unchanged.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        plot.labels = view_labels::sight_labels(drawing, view.pose(), right, &[], Some(plot.ext));
+    }
     finish_projection(plot, p, extent)
 }
 
@@ -1158,6 +1166,53 @@ impl Plot {
                 let start = point(line.x, line.y);
                 let end = point(line.u, line.v);
                 if (start.x != end.x || start.y != end.y) && !stroke.segment(start, end) {
+                    return false;
+                }
+            }
+        }
+        self.paint_labels(dc, &point, sy, dpi)
+    }
+
+    /// Text stands on its base line and covers the lines behind it.
+    fn paint_labels(
+        &self,
+        dc: &mut SavedDc,
+        point: &dyn Fn(f32, f32) -> tagPOINT,
+        scale: f64,
+        dpi: f64,
+    ) -> bool {
+        const INK: u32 = 0x181b1c;
+        let width = (dpi * 0.13 / 25.4).round().max(1.) as i32;
+        let Some(pen) = Pen::solid(width, INK) else {
+            return false;
+        };
+        for label in &self.labels {
+            let height = label.size * scale;
+            if height < 1.5 {
+                continue;
+            }
+            if let Some(ends) = label.lead {
+                let [a, b] = ends.map(|p| point(p.x as f32, p.y as f32));
+                let Some(stroke) = dc.pen(&pen) else {
+                    return false;
+                };
+                if !stroke.segment(a, b) {
+                    return false;
+                }
+            }
+            let size = height.round().clamp(1., 4096.) as i32;
+            let Some(font) = UiFont::new(-size, 0, 400, false, false, 4) else {
+                return false;
+            };
+            let Some(mut run) = dc.font(&font) else {
+                return false;
+            };
+            run.style(INK, 6 | 24, Some(0xffffff));
+            for (at, line) in label.rows(-1.) {
+                let mut at = point(at.x as f32, at.y as f32);
+                at.y = at.y.saturating_add((height * 0.35).round() as i32);
+                let text: Vec<u16> = line.to_string_lossy().encode_utf16().collect();
+                if !text.is_empty() && !run.draw(at, &text) {
                     return false;
                 }
             }

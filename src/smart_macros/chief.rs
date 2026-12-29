@@ -4,7 +4,7 @@
 use super::{
     evaluate::check,
     language::{read, Expr, Op, Reader, Token, MAX_SOURCE},
-    objects::{canonical, measured},
+    objects::{canonical, kinds_with, measured},
 };
 use crate::*;
 use std::collections::HashMap;
@@ -33,6 +33,14 @@ const KNOWN: &str = "\u{1}known";
 const MAPPED: &str = "\u{1}mapped";
 /// The item inside a list block.
 const ITEM: &str = "\u{1}item";
+/// The names of every property of the object.
+const NAMES: &str = "\u{1}names";
+/// Whether the object has the named property.
+const HAS: &str = "\u{1}has";
+/// A list item that is only there if its test is true.
+const MAYBE: &str = "\u{1}maybe";
+/// A property HomeCraft does not have. It is an error only if it is used.
+const MISSING: &str = "\u{1}missing";
 
 #[derive(Clone, Default)]
 struct Formatter {
@@ -49,6 +57,8 @@ enum Variable {
     Formatter(Formatter),
     /// The problem inside a rescue block. Its message is left out.
     Problem,
+    /// A small helper: its value names, and where its steps start.
+    Helper(Vec<String>, usize),
 }
 
 struct Script {
@@ -67,6 +77,79 @@ fn known() -> Expr {
 
 fn is_known(expr: &Expr) -> bool {
     matches!(expr, Expr::Call(name, _) if name == KNOWN)
+}
+
+fn all_names() -> Expr {
+    Expr::call(NAMES, Vec::new())
+}
+
+fn is_call(expr: &Expr, kind: &str) -> bool {
+    matches!(expr, Expr::Call(name, _) if name == kind)
+}
+
+/// Whether the object has a property. Unknown names are never there.
+fn has(name: &str) -> Expr {
+    if name == "object_type" {
+        known()
+    } else if canonical(name).is_some() {
+        Expr::call(HAS, vec![Expr::text(name)])
+    } else {
+        Expr::Flag(false)
+    }
+}
+
+/// A check for a property that is not about to be read becomes a check for
+/// the kinds of object that have it.
+fn settled(test: Expr) -> Expr {
+    let kinds = match &test {
+        Expr::Call(kind, args) if kind == HAS => match args.as_slice() {
+            [Expr::Text(name)] => kinds_with(name),
+            _ => Vec::new(),
+        },
+        _ => return test,
+    };
+    let kind = Expr::Name("kind".into());
+    let mut names: Vec<_> = kinds.into_iter().map(Expr::text).collect();
+    match names.len() {
+        0 => Expr::Flag(false),
+        1 => Expr::binary(Op::Same, kind, names.remove(0)),
+        _ => {
+            names.insert(0, kind);
+            Expr::call("one_of", names)
+        }
+    }
+}
+
+/// Whether a test is only true when the value is missing or blank.
+fn tests_blank(test: &Expr, value: &Expr) -> bool {
+    match test {
+        Expr::Binary(Op::Or, a, b) => tests_blank(a, value) && tests_blank(b, value),
+        Expr::Binary(Op::Same, a, b) => **a == *value && **b == Expr::Nothing,
+        Expr::Member(base, name, _) if name == "empty" => {
+            let mut base = &**base;
+            while let Expr::Member(inner, name, args) = base {
+                if !args.is_empty() || !matches!(name.as_str(), "to_s" | "strip" | "plain") {
+                    break;
+                }
+                base = inner;
+            }
+            base == value
+        }
+        _ => false,
+    }
+}
+
+/// A list that has more items if a test is true.
+fn longer(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
+    let (Expr::List(more), Expr::List(less)) = (yes, no) else {
+        return None;
+    };
+    let added = more.strip_prefix(less.as_slice())?;
+    let mut list = less.clone();
+    list.extend(added.iter().map(|item| {
+        Expr::call(MAYBE, vec![test.clone(), item.clone()])
+    }));
+    Some(Expr::List(list))
 }
 
 fn object() -> Expr {
@@ -112,7 +195,37 @@ fn choose(test: Expr, yes: Expr, no: Expr) -> Expr {
         }
         Expr::Not(inner) => choose(*inner, no, yes),
         test if is_known(&test) => attempt(yes, no),
-        test => Expr::choose(test, yes, no),
+        // Reading the property finds out whether it is there.
+        Expr::Call(kind, args)
+            if kind == HAS
+                && matches!(args.as_slice(), [Expr::Text(name)] if reads(&yes, name)) =>
+        {
+            attempt(yes, no)
+        }
+        test if yes == Expr::Nothing && tests_blank(&test, &no) => no,
+        test => {
+            let test = settled(test);
+            match longer(&test, &yes, &no) {
+                Some(list) => list,
+                None => Expr::choose(test, yes, no),
+            }
+        }
+    }
+}
+
+/// Whether an expression always fails if the object lacks one property.
+fn reads(expr: &Expr, name: &str) -> bool {
+    // These names belong to one kind of object, but others have the property.
+    if name.starts_with("wall_") || name.starts_with("room_") {
+        return false;
+    }
+    match expr {
+        Expr::Name(read) => Some(read.as_str()) == canonical(name),
+        // A fallback hides the failure, and a branch may not be used.
+        Expr::Call(call, _) if call == "try" || call == MAYBE => false,
+        Expr::Choose(test, _, _) => reads(test, name),
+        Expr::Binary(Op::And | Op::Or, a, _) => reads(a, name),
+        expr => expr.children().into_iter().any(|part| reads(part, name)),
     }
 }
 
@@ -120,6 +233,7 @@ fn attempt(value: Expr, other: Expr) -> Expr {
     if matches!(value, Expr::Text(_) | Expr::Number(_) | Expr::Flag(_) | Expr::Nothing)
         || value == other
         || value == object()
+        || is_call(&value, NAMES)
     {
         return value;
     }
@@ -138,7 +252,7 @@ fn negate(test: Expr) -> Expr {
         Expr::Flag(on) => Expr::Flag(!on),
         Expr::Nothing => Expr::Flag(true),
         Expr::Not(inner) => *inner,
-        test => Expr::Not(Box::new(test)),
+        test => Expr::Not(Box::new(settled(test))),
     }
 }
 
@@ -230,6 +344,40 @@ fn shown(expr: Expr) -> Expr {
     }
 }
 
+/// Whether text goes on with the unit of an area, as in " SQ FT".
+fn starts_with_area_unit(text: &str) -> bool {
+    let text = text.trim_start().to_lowercase();
+    ["sq ft", "sq. ft", "sqft", "square feet", "sf", "s.f"]
+        .iter()
+        .filter_map(|unit| text.strip_prefix(unit))
+        .any(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+/// An area with a fallback, as a number without its unit.
+fn bare_area(expr: Expr) -> Expr {
+    match expr {
+        Expr::Name(name) if name.ends_with("area") => shown(Expr::Name(name)),
+        Expr::Choose(test, yes, no) => {
+            Expr::Choose(test, Box::new(bare_area(*yes)), Box::new(bare_area(*no)))
+        }
+        Expr::Call(name, args) if name == "try" => {
+            Expr::Call(name, args.into_iter().map(bare_area).collect())
+        }
+        expr => expr,
+    }
+}
+
+/// Text from its parts. An area does not repeat a unit that follows it.
+fn joined_values(parts: Vec<Expr>) -> Expr {
+    let mut parts = parts.into_iter().peekable();
+    let mut out = Vec::new();
+    while let Some(part) = parts.next() {
+        let unit = matches!(parts.peek(), Some(Expr::Text(text)) if starts_with_area_unit(text));
+        out.push(shown(if unit { bare_area(part) } else { part }));
+    }
+    Expr::joined(out)
+}
+
 fn expression(source: &str) -> Read<Expr> {
     let mut script = Script::new(source)?;
     let raw = script.reader.expression()?;
@@ -304,6 +452,9 @@ impl Script {
                     self.reader.next();
                     self.reader.next();
                     self.reader.skip_lines();
+                    if self.reader.word("lambda") || self.reader.word("proc") {
+                        return self.helper(name).map(|()| None);
+                    }
                     return self.assign(&name).map(Some);
                 }
                 Token::Symbol("+=" | "<<") if self.names.contains_key(&name) => {
@@ -366,6 +517,72 @@ impl Script {
                 return Ok(value);
             }
         }
+    }
+
+    /// `name = lambda do |value| ... end`. The steps are read where the
+    /// helper is used, with the values it gets there.
+    fn helper(&mut self, name: String) -> Read<()> {
+        let unread = || "a helper in the script could not be read".to_owned();
+        let mut values = Vec::new();
+        if !self.reader.word("do") {
+            return Err(unread());
+        }
+        if self.reader.symbol("|") {
+            loop {
+                match self.reader.next() {
+                    Token::Word(value) => values.push(value),
+                    Token::Symbol(",") => {}
+                    Token::Symbol("|") => break,
+                    _ => return Err(unread()),
+                }
+            }
+        }
+        let start = self.reader.mark();
+        // Find the end that belongs to this helper.
+        let (mut open, mut first) = (1usize, true);
+        while open > 0 {
+            if self.reader.ended() {
+                return Err(unread());
+            }
+            let token = self.reader.next();
+            match &token {
+                Token::Word(word) => match word.as_str() {
+                    "begin" | "case" | "do" | "def" => open += 1,
+                    // After a value these are conditions without an end.
+                    "if" | "unless" | "while" | "until" if first => open += 1,
+                    "end" => open -= 1,
+                    _ => {}
+                },
+                _ => {}
+            }
+            first = match &token {
+                Token::Line | Token::Symbol(";" | "=" | "(" | "||" | "&&") => true,
+                Token::Word(word) => matches!(
+                    word.as_str(),
+                    "then" | "else" | "begin" | "do" | "rescue" | "ensure"
+                ),
+                _ => false,
+            };
+        }
+        self.names.insert(name, Variable::Helper(values, start));
+        Ok(())
+    }
+
+    /// The result of a helper for the values given to it.
+    fn use_helper(&mut self, values: Vec<String>, start: usize, args: Vec<Expr>) -> Read<Expr> {
+        if values.len() != args.len() {
+            return Err("a helper in the script gets the wrong number of values".into());
+        }
+        let args = self.list(args)?;
+        let before = self.names.clone();
+        let back = self.reader.mark();
+        self.names
+            .extend(values.into_iter().zip(args.into_iter().map(Variable::Value)));
+        self.reader.rewind(start);
+        let result = self.deeper(|s| s.block(&["end"]));
+        self.reader.rewind(back);
+        self.names = before;
+        Ok(result?.unwrap_or(Expr::Nothing))
     }
 
     fn assign(&mut self, name: &str) -> Read<Expr> {
@@ -626,7 +843,7 @@ impl Script {
             Expr::Name(name) => return self.name(&name),
             Expr::Macro(name) => token_name(&name),
             Expr::Join(parts) => {
-                Expr::joined(self.list(parts)?.into_iter().map(shown).collect())
+                joined_values(self.list(parts)?)
             }
             Expr::List(list) => Expr::List(self.list(list)?),
             Expr::Not(a) => negate(self.translate(*a)?),
@@ -667,6 +884,7 @@ impl Script {
                 }
                 Variable::Problem => Ok(empty()),
                 Variable::Formatter(_) => Err("a number format is used as a value".into()),
+                Variable::Helper(..) => Err("a helper in the script is used as a value".into()),
             };
         }
         match name {
@@ -712,12 +930,12 @@ impl Script {
                 };
                 return printf(&format, args);
             }
-            (op, a, b) => Expr::binary(op, a, b),
+            (op, a, b) => Expr::binary(op, settled(a), settled(b)),
         })
     }
 
     fn call(&mut self, name: &str, args: Vec<Expr>) -> Read<Expr> {
-        if name == "defined?" {
+        if matches!(name, "defined?" | "respond_to?") {
             return Ok(known());
         }
         let mut args = self.list(args)?;
@@ -726,6 +944,7 @@ impl Script {
                 Expr::Text(format) => printf(&format, args),
                 _ => Err("a number format could not be read".into()),
             },
+            ("Array", 1) => Ok(args.remove(0)),
             ("Float", 1) => Ok(args.remove(0).member("to_f", Vec::new())),
             ("Integer", 1) => Ok(args.remove(0).member("to_i", Vec::new())),
             ("String", 1) => Ok(args.remove(0).member("to_s", Vec::new())),
@@ -744,6 +963,10 @@ impl Script {
                     return format.apply(value);
                 }
                 Some(Variable::Problem) => return Ok(empty()),
+                Some(Variable::Helper(values, start)) if name == "call" => {
+                    let (values, start) = (values.clone(), *start);
+                    return self.use_helper(values, start, args);
+                }
                 Some(_) => {}
                 None if owner == "macros" => {
                     return if name == "respond_to?" {
@@ -786,6 +1009,18 @@ impl Script {
         let args = self.list(args)?;
         let method = |base: Expr, name: &str, args: Vec<Expr>| Ok(base.member(name, args));
         match (name, args.len()) {
+            ("names", 0) if base == object() => Ok(all_names()),
+            ("include?", 1) if is_call(&base, NAMES) => match &args[0] {
+                Expr::Text(name) => Ok(has(name)),
+                _ => Err("a property name is worked out by the script".into()),
+            },
+            ("to_s" | "strip" | "downcase" | "upcase", 0) if base == Expr::Nothing => Ok(empty()),
+            ("to_s" | "to_sym", 0) if matches!(base, Expr::Text(_)) => Ok(base),
+            ("downcase", 0) if matches!(base, Expr::Text(_)) => match base {
+                Expr::Text(text) => Ok(Expr::text(text.to_lowercase())),
+                base => Ok(base),
+            },
+            ("to_s" | "strip", 0) if is_trimmed(&base) => Ok(base),
             ("nil?", 0) if base == object() => Ok(Expr::Flag(false)),
             ("nil?", 0) if is_known(&base) => Ok(Expr::Flag(false)),
             ("nil?", 0) => self.operation(Op::Same, base, Expr::Nothing),
@@ -848,6 +1083,21 @@ impl Script {
                         let before = parts.remove(1);
                         Ok(Expr::call("join", vec![parts.remove(0), between, before]))
                     }
+                    Expr::List(list) if list.iter().any(|item| is_call(item, MAYBE)) => {
+                        // Lines that do not apply are left out.
+                        let list = list
+                            .into_iter()
+                            .map(|item| match item {
+                                Expr::Call(kind, mut parts) if kind == MAYBE && parts.len() == 2 => {
+                                    let value = parts.remove(1);
+                                    choose(parts.remove(0), value, empty())
+                                }
+                                item => item,
+                            })
+                            .collect();
+                        let list = Expr::call("compact", vec![Expr::List(list)]);
+                        Ok(Expr::call("join", vec![list, between]))
+                    }
                     base => Ok(match (fixed_list(&base), &between) {
                         (Some(list), Expr::Text(between)) => Expr::text(list.join(between)),
                         _ => base.member("join", vec![between]),
@@ -855,6 +1105,9 @@ impl Script {
                 }
             }
             ("send" | "public_send", 1) => match &args[0] {
+                Expr::Text(property) if canonical(property).is_none() && property != "object_type" => {
+                    Ok(Expr::call(MISSING, vec![Expr::text(property.as_str())]))
+                }
                 Expr::Text(property) => self.property(base, property),
                 _ => Err("a property name is worked out by the script".into()),
             },
@@ -871,6 +1124,11 @@ impl Script {
     fn property(&mut self, base: Expr, name: &str) -> Read<Expr> {
         if name == "names" {
             return Err("it lists the names of all properties".into());
+        }
+        if name == "object_type" && base == object() {
+            // Furniture and cabinets go by the category in the library.
+            let [category, kind] = ["category", "kind"].map(|n| Expr::Name(n.into()));
+            return Ok(Expr::call("try", vec![category, kind]));
         }
         let Some(name) = canonical(name) else {
             return Err(format!("the property {name} has no match in HomeCraft"));
@@ -901,6 +1159,7 @@ impl Script {
             result
         };
         match (name, base) {
+            ("map" | "collect", base) if is_call(&base, NAMES) => Ok(base),
             ("map" | "collect", Expr::List(list)) => {
                 list.into_iter().map(apply).collect::<Read<_>>().map(Expr::List)
             }
@@ -961,6 +1220,23 @@ fn without_blanks(list: Expr) -> Vec<Expr> {
     list
 }
 
+/// Text without spaces around it.
+fn is_trimmed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Text(text) => {
+            text.trim() == text
+                && !text.contains(['\n', '\t'])
+                && !text.contains("  ")
+                && !text.to_lowercase().starts_with("default:")
+        }
+        Expr::Member(_, name, args) if args.is_empty() && name == "strip" => true,
+        Expr::Member(base, name, _) if matches!(name.as_str(), "upper" | "lower") => {
+            is_trimmed(base)
+        }
+        _ => false,
+    }
+}
+
 fn text_like(expr: &Expr) -> bool {
     match expr {
         Expr::Text(_) | Expr::Join(_) | Expr::List(_) => true,
@@ -991,6 +1267,11 @@ fn layer_like(expr: &Expr) -> bool {
 
 /// Only the plainest patterns: fixed text, or fixed text at the start.
 fn replaced(base: Expr, method: &str, pattern: &str, to: &str) -> Read<Expr> {
+    // Names in HomeCraft have no such prefix and no repeated spaces.
+    let tidy = matches!((pattern, to), (r"\Adefault:\s*" | r"(?i)\Adefault:\s*", "") | (r"\s+", " "));
+    if tidy && is_trimmed(&base) {
+        return Ok(base);
+    }
     let (start, fixed) = match pattern.strip_prefix('^') {
         Some(rest) => (true, rest),
         None => (false, pattern),
@@ -1110,9 +1391,28 @@ fn plain_text(expr: &Expr) -> Option<String> {
         .then_some(out)
 }
 
+fn find_missing(expr: &Expr, found: &mut Option<String>) {
+    match expr {
+        Expr::Call(kind, args) if kind == MISSING => {
+            if let [Expr::Text(name)] = args.as_slice() {
+                found.get_or_insert_with(|| name.clone());
+            }
+        }
+        _ => expr.children().into_iter().for_each(|e| find_missing(e, found)),
+    }
+}
+
 fn finished(expr: Expr) -> Read<Translated> {
     if let Some(text) = plain_text(&expr) {
         return Ok(Translated::Text(text));
+    }
+    let mut missing = None;
+    find_missing(&expr, &mut missing);
+    if let Some(name) = missing {
+        return Err(format!("the property {name} has no match in HomeCraft"));
+    }
+    if expr.any(&|e| is_call(e, NAMES)) {
+        return Err("it lists the names of all properties".into());
     }
     if expr.any(&|e| {
         matches!(e, Expr::Call(name, _) | Expr::Name(name) if name.starts_with('\u{1}'))

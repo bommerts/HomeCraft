@@ -428,6 +428,7 @@ The submenu order is inferred [I]. Plumbing and HVAC follows Electrical.
 | **Trim ▸** Molding Line · Molding Polyline · Corner Boards · Quoins · Auto Place Corner Boards · Auto Place Quoins · Replace Moldings | MISSING (skip) |
 | **Slab ▸** Slab · Slab Hole · Slab With Footing · Round Pier · Square Pad | → `slab` · `slab-hole` · `slab-with-footing` · `pier-round` · `pad-square` |
 | **Slab ▸** Patio Slab | → `patio` (OURS) |
+| Construction Assemblies… | → `build.assemblies` (OURS: one definition for details, schedules and quantities) |
 | **Fireplace** (legacy masonry tool [M p.756]) | → `fixtures.place.fx-fireplace-masonry` |
 | **3D Solid ▸** · **Distributed Object** · **Image ▸** | MISSING (skip) |
 
@@ -498,6 +499,8 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Text Line with Arrow | → `arrow` (the same tool also appears under Lines) |
 | Note · Leader Line · Note Type Management · Text Macro Management | → `note`, `leader-line`, `annotate.noteTypes`, `annotate.textMacros` (Tools > Schedules > Place Note Schedule → `note-schedule`, the table placed in the plan; Tools > Schedules > Note Schedule → `schedules.note` lists the same Notes in the Schedules dialog) |
 | Smart Macros… | → `annotate.smartMacros` (OURS: text that follows live sizes) |
+| Property Inspector… | → `annotate.objectProperties` (OURS: browse live values, create macros) |
+| Object Labels by View… | → `annotate.viewLabels` (OURS: plan, elevation and section text) |
 | ——— North Pointer | → `north-arrow` |
 | Sun Angle | MISSING (cheap: a placeable sun symbol whose Open Object runs `rendering.sun.settings`) |
 | Plan Footprint | MISSING (cheap: polyline around the exterior walls) |
@@ -515,6 +518,9 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | **Space Planning ▸** Space Planning · Build House | | MISSING (skip) |
 | Layer Settings ▸ Manage Saved Views | | Save or update the floor, pan and zoom for a layer set. Choose a linked view in Send to Layout to follow that position. |
 | Project Standards and Analysis | | `tools.projectStandards` reports areas, adds view presets and schedules, and transfers details and wording between plans |
+| Office Standards… | | → `tools.officeStandards` (OURS: versioned standards shared by projects) |
+| Compare Drawing Revisions… | | → `tools.compareRevisions` (OURS) |
+| Renovation Overlay… | | → `tools.renovation` (OURS) |
 | Style and Rendering Presets | | `tools.stylePalettes` styles selected objects or changes rendering settings |
 | ——— **Active View ▸** Edit Active View… | | MISSING (cheap: Plan View Specification: GENERAL / SELECTED DEFAULTS / REFERENCE DISPLAY [M p.179]) |
 | Active View ▸ Save Active View | | MISSING (cheap) |
@@ -531,6 +537,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | ——— **Checks ▸** Plan Check… | | MISSING (cheap: room-type guessing already exists in `rooms.autoName`, plus overlap warnings) |
 | Checks ▸ Auto-Name Rooms | | → `rooms.autoName` (OURS) |
 | Checks ▸ Area Summary… | | → `rooms.areaSummary` (OURS) |
+| Checks ▸ Drawing Inspector… | | → `tools.drawingInspector` (OURS) |
 | Checks ▸ Spell Check · Missing Files Check · Reset Notification Icons | | MISSING (skip) |
 | Reverse Plan | | MISSING (cheap if every entity type gets `reflect`; see §4) |
 | Rotate Plan View… | | MISSING (skip) |
@@ -546,6 +553,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | ——— Master List… | | → `estimating.prices` |
 | Materials List Management… | | → `estimating.settings` |
 | Import Priced Materials List… | | → `estimating.importPriced` (OURS) |
+| Complete Estimate… | | → `estimating.complete` (OURS) |
 | Materials List Polyline · Structural Member Reporting | | MISSING (skip) |
 | **Layout ▸** Page Up | **Shift+N** [M p.1417] | → `layout.prevSheet` |
 | Page Down | **Shift+M** [M p.1417] | → `layout.nextSheet` |
@@ -556,6 +564,7 @@ These items are the Terrain Toolbar Configuration's parent tools [M p.1307]. The
 | Delete Page | | → `layout.deleteSheet` |
 | Exchange With Previous Page · Exchange With Next Page | | MISSING (cheap) |
 | Renumber Pages · Create Default Pages | | → `layout.renumber`, `layout.defaultSheets` (OURS) |
+| Generate Sheet Set… | | → `layout.generateSet` (OURS) |
 | Edit Page Information… | | → `layout.titleBlock` |
 | Update Layout Views ▸ Update All Views | | → `layout.refresh3d` |
 | Update Layout Views ▸ Update All Live Views · Update All Plot Line Views | | MISSING (skip) |

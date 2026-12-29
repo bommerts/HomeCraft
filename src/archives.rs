@@ -1434,6 +1434,62 @@ fn closed_recoveries() -> Vec<Recovery> {
     found
 }
 
+/// A copy of a drawing that this program made and still keeps.
+pub(crate) struct KeptCopy {
+    pub(crate) path: DrawingPath,
+    pub(crate) label: CString,
+    pub(crate) hint: CString,
+    pub(crate) recovery: bool,
+}
+
+/// The most copies of each kind to offer in one list.
+const KEPT_COPIES: usize = 60;
+
+/// Backups of the drawing at `path`, then recovery copies, newest first.
+pub(crate) fn kept_copies(path: &DrawingPath) -> Vec<KeptCopy> {
+    let mut found = backups_of(path).unwrap_or_default();
+    let closed = closed_recoveries().into_iter().take(KEPT_COPIES);
+    found.extend(closed.filter_map(|copy| {
+        Some(KeptCopy {
+            path: DrawingPath::new(copy.path.units())?,
+            label: copy.label,
+            hint: copy.hint,
+            recovery: true,
+        })
+    }));
+    found
+}
+
+fn backups_of(path: &DrawingPath) -> Option<Vec<KeptCopy>> {
+    let (dir, _) = archive_location(path.units(), None)?;
+    let group = path_leaf(dir.units());
+    let index = join(archive_folder()?.units(), &utf16_text("archives.json"))?;
+    let mut rows = read_index(&index)?;
+    rows.retain(|row| row.components().is_some_and(|(owner, _)| same_text(&owner, group)));
+    rows.sort_by(|a, b| b.time.total_cmp(&a.time));
+    let found = rows.iter().take(KEPT_COPIES).filter_map(|row| {
+        let (_, file) = row.locate()?;
+        let info = file_info(&file).ok()?;
+        let date = local_date(info.ftLastWriteTime)?;
+        let label = format!(
+            "{:04}-{:02}-{:02}  {:02}:{:02}    {}",
+            date.wYear,
+            date.wMonth,
+            date.wDay,
+            date.wHour,
+            date.wMinute,
+            row.name.to_str().ok()?
+        );
+        Some(KeptCopy {
+            path: DrawingPath::new(file.units())?,
+            label: CString::new(label).ok()?,
+            hint: CString::new(format!("Backup    ({:.1} KB)", row.bytes / 1024.0)).ok()?,
+            recovery: false,
+        })
+    });
+    Some(found.collect())
+}
+
 fn recovery_rows(found: &[Recovery]) -> Tree {
     let rows = Tree::array();
     for copy in found {
@@ -1936,6 +1992,11 @@ mod tests {
         let rows = read_index(&index).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].locate().is_some());
+        let kept = kept_copies(&DrawingPath::new(plan.units()).unwrap());
+        assert_eq!(kept.iter().filter(|copy| !copy.recovery).count(), 1);
+        assert!(same_text(kept[0].path.units(), copy.units()));
+        let other = DrawingPath::new(&w("C:\\Other\\Jones.house")).unwrap();
+        assert!(backups_of(&other).unwrap().is_empty());
 
         // Someone else replaced the backup, so it no longer belongs to us.
         std::fs::write(OsString::from_wide(copy.units()), "someone's file").unwrap();

@@ -7,7 +7,7 @@ use crate::pdf_read::{self, Markup, Point};
 use crate::*;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::{CStr, CString, OsString},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -18,9 +18,13 @@ use std::{
 #[path = "redline_store.rs"]
 mod store;
 use store::*;
+#[path = "redline_tasks.rs"]
+mod tasks;
+use tasks::Task;
 
 const NOTE_LIMIT: usize = 1000;
 const NAME_LIMIT: usize = 100;
+const AUTHOR_LIMIT: usize = 200;
 /// A small list of where PDFs were last found on this computer.
 const PATH_LIMIT: i32 = 64;
 const PICTURE_TIMER: u64 = 1;
@@ -31,26 +35,30 @@ struct Memory {
     page: i32,
     filter: usize,
     search: String,
+    author: String,
+    /// The selected markup, or any markup of the selected task.
     mark: CString,
+    /// List single markups instead of tasks.
+    single: bool,
 }
 
 thread_local! {
     static MEMORY: RefCell<Memory> = RefCell::default();
-    /// The markup last reached with Go To, outlined for a short while.
-    static FOCUS: RefCell<Option<(CString, Instant)>> = const { RefCell::new(None) };
+    /// The markups last reached with Go To, outlined for a short while.
+    static FOCUS: RefCell<Option<(Vec<CString>, Instant)>> = const { RefCell::new(None) };
     static SUPPRESS: Cell<bool> = const { Cell::new(false) };
     static PATHS: RefCell<Vec<(String, PathBuf)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().filter(|&c| c != 0).chain([0]).collect()
 }
 
-fn count_text(count: usize, one: &str) -> String {
+pub(crate) fn count_text(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-unsafe fn tell(text: &str) {
+pub(crate) unsafe fn tell(text: &str) {
     unsafe { notice(wide(text).as_mut_ptr()) };
 }
 
@@ -61,10 +69,10 @@ unsafe fn ask(owner: *mut c_void, text: &str) -> bool {
 
 // Overlay
 
-fn focused() -> Option<CString> {
+fn focused() -> Option<Vec<CString>> {
     FOCUS.with_borrow(|f| {
-        let (id, since) = f.as_ref()?;
-        (since.elapsed() < Duration::from_secs(20)).then(|| id.clone())
+        let (ids, since) = f.as_ref()?;
+        (since.elapsed() < Duration::from_secs(20)).then(|| ids.clone())
     })
 }
 
@@ -103,7 +111,9 @@ fn draw_links(
             continue;
         }
         for row in file.field(c"marks").children().take(TOTAL_MARKS) {
-            let focused = focus.as_deref() == Some(row.id());
+            let focused = focus
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_c_str() == row.id()));
             if row.flag(c"gone") || !shown && !focused {
                 continue;
             }
@@ -337,34 +347,56 @@ impl Pictures {
     }
 }
 
+/// One markup in a page picture.
+struct Shown {
+    no: i32,
+    muted: bool,
+    focused: bool,
+    mark: Markup,
+}
+
 /// A page or floor in a picture control: zoom 1 fits it all.
 #[derive(Clone, Copy)]
-struct Camera {
-    center: V,
-    zoom: f64,
+pub(crate) struct Camera {
+    pub(crate) center: V,
+    pub(crate) zoom: f64,
 }
 
 impl Camera {
-    fn fit(size: V) -> Self {
+    pub(crate) fn fit(size: V) -> Self {
         Self {
             center: mul(size, 0.5),
             zoom: 1.,
         }
     }
-    fn density(&self, size: V, r: tagRECT) -> f64 {
+    /// Show one part of the page, with enough around it to know the place.
+    fn around([lo, hi]: [Point; 2], size: V, r: tagRECT) -> Self {
+        let around = 0.08 * (size.x * size.y).max(0.).sqrt();
+        let part = v(hi[0] - lo[0] + around * 2., hi[1] - lo[1] + around * 2.);
+        let page = Self::fit(size);
+        let zoom = page.density(part, r) / page.density(size, r);
+        if !zoom.is_finite() || zoom <= 1. {
+            return page;
+        }
+        Self {
+            center: v((lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.),
+            zoom: zoom.min(40.),
+        }
+    }
+    pub(crate) fn density(&self, size: V, r: tagRECT) -> f64 {
         let room = v(f64::from(r.right - 12).max(1.), f64::from(r.bottom - 12).max(1.));
         (room.x / size.x.max(0.01)).min(room.y / size.y.max(0.01)) * self.zoom
     }
-    fn to_view(self, p: V, k: f64, r: tagRECT) -> V {
+    pub(crate) fn to_view(self, p: V, k: f64, r: tagRECT) -> V {
         let middle = v(f64::from(r.right) / 2., f64::from(r.bottom) / 2.);
         add(mul(sub(p, self.center), k), middle)
     }
-    fn from_view(self, p: V, k: f64, r: tagRECT) -> V {
+    pub(crate) fn from_view(self, p: V, k: f64, r: tagRECT) -> V {
         let middle = v(f64::from(r.right) / 2., f64::from(r.bottom) / 2.);
         add(mul(sub(p, middle), 1. / k), self.center)
     }
     /// Keep the place under the pointer where it is.
-    fn zoom_at(&mut self, at: V, size: V, r: tagRECT, factor: f64) {
+    pub(crate) fn zoom_at(&mut self, at: V, size: V, r: tagRECT, factor: f64) {
         let before = self.from_view(at, self.density(size, r), r);
         self.zoom = (self.zoom * factor).clamp(1., 40.);
         let after = self.from_view(at, self.density(size, r), r);
@@ -375,7 +407,7 @@ impl Camera {
     }
 }
 
-fn pixel(p: V) -> tagPOINT {
+pub(crate) fn pixel(p: V) -> tagPOINT {
     tagPOINT {
         x: p.x.round().clamp(-1e6, 1e6) as i32,
         y: p.y.round().clamp(-1e6, 1e6) as i32,
@@ -383,14 +415,15 @@ fn pixel(p: V) -> tagPOINT {
 }
 
 /// The page picture, or white paper if the PDF is not at hand, with the
-/// markups of that page drawn over it.
+/// markups of that page drawn over it. `outline` surrounds one task.
 fn paint_page(
     dc: &mut SavedDc,
     r: tagRECT,
     camera: Camera,
     size: Point,
     raster: Option<&Raster>,
-    marks: &[(i32, Status, bool, Markup)],
+    marks: &[Shown],
+    outline: Option<[Point; 2]>,
 ) {
     let k = camera.density(v(size[0], size[1]), r);
     let map = |p: Point| camera.to_view(v(p[0], p[1]), k, r);
@@ -408,17 +441,20 @@ fn paint_page(
         dc.stretch(sheet, image);
     }
     dc.frame(sheet, 0x808080);
-    for (number, status, focused, mark) in marks {
+    for shown in marks {
         let style = Style {
-            muted: status.closed(),
-            focused: *focused,
+            muted: shown.muted,
+            focused: shown.focused,
             output: false,
         };
-        draw_mark(dc, mark, *number, &map, k, &style);
+        draw_mark(dc, &shown.mark, shown.no, &map, k, &style);
+    }
+    if let Some([a, b]) = outline {
+        highlight(dc, map(a), map(b));
     }
 }
 
-fn cursor_in(w: DialogWindow<'_>, id: i32) -> Option<(V, tagRECT)> {
+pub(crate) fn cursor_in(w: DialogWindow<'_>, id: i32) -> Option<(V, tagRECT)> {
     let mut at = tagPOINT::default();
     // SAFETY: Windows fills this local point.
     if unsafe { GetCursorPos(&mut at) } == 0 {
@@ -429,7 +465,7 @@ fn cursor_in(w: DialogWindow<'_>, id: i32) -> Option<(V, tagRECT)> {
     inside.then(|| (v(f64::from(at.x), f64::from(at.y)), r))
 }
 
-fn wheel_factor(wp: u64) -> f64 {
+pub(crate) fn wheel_factor(wp: u64) -> f64 {
     if (wp >> 16) as u16 as i16 > 0 {
         1.25
     } else {
@@ -531,7 +567,7 @@ struct Align {
     file: json::Owned,
     page: usize,
     size: Point,
-    marks: Vec<(i32, Status, bool, Markup)>,
+    marks: Vec<Shown>,
     pictures: Pictures,
     floor: FloorPicture,
     cameras: [Camera; 2],
@@ -567,7 +603,7 @@ impl Align {
         };
         if which == 0 {
             let raster = self.pictures.get(&self.key()).and_then(Option::as_ref);
-            paint_page(dc, r, camera, self.size, raster, &self.marks);
+            paint_page(dc, r, camera, self.size, raster, &self.marks, None);
             let k = camera.density(v(self.size[0], self.size[1]), r);
             for (i, p) in self.paper.iter().enumerate() {
                 spot(dc, camera.to_view(v(p[0], p[1]), k, r), i + 1);
@@ -578,14 +614,14 @@ impl Align {
         let k = camera.density(self.floor.size, r);
         let map = |p: V| camera.to_view(sub(p, self.floor.corner), k, r);
         if let Some(Ok(place)) = self.result() {
-            for (number, status, _, mark) in &self.marks {
+            for shown in &self.marks {
                 let style = Style {
-                    muted: status.closed(),
+                    muted: shown.muted,
                     focused: false,
                     output: false,
                 };
                 let at = |p: Point| map(place.apply(p));
-                draw_mark(dc, mark, *number, &at, place.scale * k, &style);
+                draw_mark(dc, &shown.mark, shown.no, &at, place.scale * k, &style);
             }
         }
         for (i, p) in self.plan.iter().enumerate() {
@@ -743,7 +779,7 @@ impl Align {
 }
 
 /// Paint into memory first, so zooming does not flicker.
-fn buffered(target: *mut c_void, r: tagRECT, paint: impl FnOnce(&mut SavedDc, tagRECT)) {
+pub(crate) fn buffered(target: *mut c_void, r: tagRECT, paint: impl FnOnce(&mut SavedDc, tagRECT)) {
     // SAFETY: the draw message lends its device context until it returns.
     // The surface outlives the saved state made from it.
     unsafe {
@@ -778,10 +814,179 @@ fn picture_step<'a>(
     (changed, again)
 }
 
+// Splitting a task
+
+/// Choose the markups that go into a task of their own.
+struct Split {
+    file: json::Owned,
+    marks: Vec<i32>,
+    picked: Vec<bool>,
+    page: usize,
+    size: Point,
+    area: Option<[Point; 2]>,
+    camera: Camera,
+    pictures: Pictures,
+}
+
+impl Split {
+    fn row(&self, i: usize) -> PlanRef<'_> {
+        self.file.view().field(c"marks").at(self.marks[i])
+    }
+
+    fn paint(&self, dc: &mut SavedDc, r: tagRECT) {
+        let shown = |(i, &focused): (usize, &bool)| {
+            let row = self.row(i);
+            Some(Shown {
+                no: row.num(c"no") as i32,
+                muted: false,
+                focused,
+                mark: read_mark(row)?,
+            })
+        };
+        let marks: Vec<_> = self.picked.iter().enumerate().filter_map(shown).collect();
+        let key = (string(self.file.view().text(c"hash")), self.page);
+        let raster = self.pictures.get(&key).and_then(Option::as_ref);
+        paint_page(dc, r, self.camera, self.size, raster, &marks, None);
+    }
+
+    fn refresh(&self, w: DialogWindow<'_>) {
+        let count = self.picked.iter().filter(|on| **on).count();
+        let line = if count == 0 {
+            "Check the markups to move into a new task.".to_owned()
+        } else if count == self.picked.len() {
+            "Leave at least one markup in this task.".to_owned()
+        } else {
+            format!("{} to move, {} to stay.", count, self.picked.len() - count)
+        };
+        w.child_text(12, &wide(&line));
+        w.enable_child(1, count > 0 && count < self.picked.len());
+        w.invalidate_child(10);
+    }
+
+    fn click(&mut self, list: ReportList<'_>, at: V, r: tagRECT) {
+        let k = self.camera.density(v(self.size[0], self.size[1]), r);
+        let p = self.camera.from_view(at, k, r);
+        let reach = f64::from(ui_px(6)) / k;
+        let hit = (0..self.marks.len())
+            .filter_map(|i| {
+                let [a, b] = mark_box(&read_mark(self.row(i))?);
+                box_holds([a, b], p, reach).then(|| ((b[0] - a[0]) * (b[1] - a[1]), i))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, i)) = hit {
+            self.picked[i] = !self.picked[i];
+            list.check_row(i as i32, self.picked[i]);
+            list.select(i as i32);
+        }
+    }
+
+    /// # Safety
+    /// Resource 320 dispatches its own messages to this handler.
+    unsafe fn message(&mut self, w: DialogWindow<'_>, msg: u32, wp: u64, lp: i64) -> i64 {
+        if !w.is_live() {
+            return 0;
+        }
+        // SAFETY: resource 320 owns this standard list view.
+        let Some(list) = (unsafe { ReportList::attach(w, 11) }) else {
+            return 0;
+        };
+        match (msg, wp as u16) {
+            (43, 10) => {
+                let Some(item) = (unsafe { w.draw_item(wp, lp) }) else {
+                    return 0;
+                };
+                buffered(item.hDC, item.rcItem, |dc, r| self.paint(dc, r));
+                1
+            }
+            (272, _) => {
+                list.single_selection(true);
+                list.checked_columns(
+                    [wide_str!("No."), wide_str!("Type"), wide_str!("Comment")],
+                    [38, 46, 106],
+                    &[],
+                );
+                for i in 0..self.marks.len() {
+                    let row = self.row(i);
+                    let text = string(row.text(c"text")).replace(['\r', '\n', '\t'], " ");
+                    let cells = [
+                        format!("{}", row.num(c"no")),
+                        kind_label(row).to_owned(),
+                        text.chars().take(200).collect(),
+                    ]
+                    .map(|s| wide(&s));
+                    list.insert(cells.each_ref().map(Vec::as_slice), 0);
+                }
+                list.select(0);
+                if let (Some(area), Some(r)) = (self.area, w.child_client(10)) {
+                    self.camera = Camera::around(area, v(self.size[0], self.size[1]), r);
+                }
+                w.restart_timer(PICTURE_TIMER, 150);
+                self.refresh(w);
+                list.focus();
+                0
+            }
+            (78, _) => {
+                if let Some(ReportEvent::Changed) = unsafe { list.event(wp, lp) } {
+                    // SAFETY: the sender and the notification code matched.
+                    if let Some((row, _, Some(on))) = unsafe { list.state_change(lp) } {
+                        if let Some(slot) = self.picked.get_mut(row as usize) {
+                            *slot = on;
+                            self.refresh(w);
+                        }
+                    }
+                }
+                0
+            }
+            (275, _) => {
+                let (changed, again) = picture_step(w, &mut self.pictures, || {
+                    let hash = string(self.file.view().text(c"hash"));
+                    Some(((hash, self.page), self.file.view()))
+                });
+                if changed {
+                    w.invalidate_child(10);
+                }
+                if !again {
+                    w.stop_timer(PICTURE_TIMER);
+                }
+                1
+            }
+            (522, _) => {
+                let Some((at, r)) = cursor_in(w, 10) else {
+                    return 0;
+                };
+                let size = v(self.size[0], self.size[1]);
+                self.camera.zoom_at(at, size, r, wheel_factor(wp));
+                w.invalidate_child(10);
+                1
+            }
+            (273, 10) if wp >> 16 == 0 => {
+                if let Some((at, r)) = cursor_in(w, 10) {
+                    self.click(list, at, r);
+                    self.refresh(w);
+                }
+                1
+            }
+            (273, 1) if w.child_enabled(1) => {
+                w.end(true);
+                1
+            }
+            (273, 2) => {
+                w.end(false);
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+
+fn box_holds([a, b]: [Point; 2], p: V, reach: f64) -> bool {
+    p.x >= a[0] - reach && p.x <= b[0] + reach && p.y >= a[1] - reach && p.y <= b[1] + reach
+}
+
 // The list
 
 const FILTERS: [&str; 7] = [
-    "All markups",
+    "Any status",
     "Unfinished",
     "Open",
     "In progress",
@@ -790,14 +995,17 @@ const FILTERS: [&str; 7] = [
     "Changed or missing in latest PDF",
 ];
 
-fn passes(filter: usize, row: PlanRef<'_>) -> bool {
-    let status = Status::read(row);
+fn passes(filter: usize, status: Status, updated: bool) -> bool {
     match filter {
         1 => !status.closed(),
         2..=5 => status == Status::ALL[filter - 2],
-        6 => row.flag(c"gone") || row.flag(c"changed"),
+        6 => updated,
         _ => true,
     }
+}
+
+fn updated(row: PlanRef<'_>) -> bool {
+    row.flag(c"gone") || row.flag(c"changed")
 }
 
 fn status_text(row: PlanRef<'_>) -> String {
@@ -820,6 +1028,11 @@ fn page_index(row: PlanRef<'_>) -> usize {
 }
 
 fn matches_text(row: PlanRef<'_>, find: &str) -> bool {
+    let all = search_text(row);
+    find.split_whitespace().all(|word| all.contains(word))
+}
+
+fn search_text(row: PlanRef<'_>) -> String {
     let mut all = String::new();
     for key in [c"text", c"author", c"note", c"assignee"] {
         all += &row.text(key).to_string_lossy().to_lowercase();
@@ -830,8 +1043,12 @@ fn matches_text(row: PlanRef<'_>, find: &str) -> bool {
         all.push('\n');
     }
     all += &kind_label(row).to_lowercase();
-    all += &format!("\n#{}", row.num(c"no"));
-    find.split_whitespace().all(|word| all.contains(word))
+    all += &format!("\n#{}\n", row.num(c"no"));
+    all
+}
+
+fn by_author(row: PlanRef<'_>, author: &str) -> bool {
+    author.is_empty() || row.text(c"author").to_bytes() == author.as_bytes()
 }
 
 fn page_name(file: PlanRef<'_>, page: usize) -> String {
@@ -903,7 +1120,8 @@ fn list_rows(list: PlanRef<'_>, memory: &Memory) -> Vec<Slot> {
             .enumerate()
             .filter(|(_, row)| {
                 (memory.page < 0 || memory.file.is_empty() || page_index(*row) as i32 == memory.page)
-                    && passes(memory.filter, *row)
+                    && passes(memory.filter, Status::read(*row), updated(*row))
+                    && by_author(*row, &memory.author)
                     && matches_text(*row, &find)
             })
             .map(|(i, row)| (page_index(row), row.num(c"no") as i64, i as i32))
@@ -912,6 +1130,69 @@ fn list_rows(list: PlanRef<'_>, memory: &Memory) -> Vec<Slot> {
         rows.extend(found.into_iter().map(|(.., i)| (f as i32, i)));
     }
     rows
+}
+
+/// One line of the list: a task, or a single markup.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    file: i32,
+    page: usize,
+    marks: Vec<i32>,
+    /// The place in the file's list of tasks.
+    task: Option<usize>,
+}
+
+impl Row {
+    fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.marks.iter().map(|&m| (self.file, m))
+    }
+}
+
+fn all_tasks(list: PlanRef<'_>) -> Vec<Vec<Task>> {
+    list.field(c"files").children().map(tasks::tasks).collect()
+}
+
+fn task_rows(list: PlanRef<'_>, groups: &[Vec<Task>], memory: &Memory) -> Vec<Row> {
+    let find = memory.search.trim().to_lowercase();
+    let mut out = vec![];
+    for (f, (file, tasks)) in list.field(c"files").children().zip(groups).enumerate() {
+        if !memory.file.is_empty() && file.id() != memory.file.as_c_str() {
+            continue;
+        }
+        for (i, task) in tasks.iter().enumerate() {
+            if memory.page >= 0 && !memory.file.is_empty() && task.page as i32 != memory.page {
+                continue;
+            }
+            let rows = task.rows(file);
+            let fits = rows.iter().any(|r| by_author(*r, &memory.author))
+                && passes(memory.filter, task.status(file), rows.iter().any(|r| updated(*r)));
+            if !fits {
+                continue;
+            }
+            if !find.is_empty() {
+                let mut all: String = rows.iter().map(|r| search_text(*r)).collect();
+                all += &format!("{}\n{}", task.title(file), task.note(file)).to_lowercase();
+                if !find.split_whitespace().all(|word| all.contains(word)) {
+                    continue;
+                }
+            }
+            out.push(Row {
+                file: f as i32,
+                page: task.page,
+                marks: task.marks.clone(),
+                task: Some(i),
+            });
+        }
+    }
+    out
+}
+
+/// "Text", or "3 markups" for a larger task.
+fn task_kind(file: PlanRef<'_>, task: &Task) -> String {
+    match task.marks[..] {
+        [only] => kind_label(file.field(c"marks").at(only)).to_owned(),
+        _ => count_text(task.marks.len(), "markup"),
+    }
 }
 
 const HEADINGS: [&CStr; 9] = [
@@ -951,13 +1232,46 @@ fn printed_rows(list: PlanRef<'_>, slots: &[Slot]) -> json::Owned {
     out
 }
 
+fn printed_tasks(list: PlanRef<'_>, groups: &[Vec<Task>], rows: &[Row]) -> json::Owned {
+    let mut out = json::Owned::empty_array();
+    for row in rows {
+        let file = list.field(c"files").at(row.file);
+        let task = row.task.and_then(|t| groups.get(row.file as usize)?.get(t));
+        let Some(task) = task else { continue };
+        let mut cells = json::Owned::empty_array();
+        for cell in [
+            task.no.to_string(),
+            string(file.text(c"name")),
+            page_name(file, task.page),
+            task_kind(file, task),
+            task.title(file),
+            task.status_text(file),
+            task.values(file, c"assignee").join(", "),
+            task.values(file, c"done").join(", "),
+            task.all_notes(file),
+        ] {
+            cells.edit().append_owned(json::Owned::text(&cstring(&cell)));
+        }
+        out.edit().append_owned(cells);
+    }
+    out
+}
+
 fn csv(drawing: PlanRef<'_>, list: PlanRef<'_>, slots: &[Slot]) -> Option<Vec<u8>> {
     let mut out = "\u{feff}".as_bytes().to_vec();
-    out.extend_from_slice(b"PDF,Page,Page Name,No.,Type,Author,Date,Comment,Replies,Status,Assigned To,Completed,Note,Linked To,In Latest PDF\r\n");
+    out.extend_from_slice(b"PDF,Page,Page Name,No.,Type,Author,Date,Comment,Replies,Status,Assigned To,Completed,Note,Linked To,In Latest PDF,Task No.,Task,Task Note\r\n");
+    let groups = all_tasks(list);
+    let mut places = HashMap::new();
+    for (f, tasks) in groups.iter().enumerate() {
+        for task in tasks {
+            places.extend(task.marks.iter().map(|&m| ((f as i32, m), task)));
+        }
+    }
     for &(f, m) in slots {
         let file = list.field(c"files").at(f);
         let row = file.field(c"marks").at(m);
         let page = file.field(c"pages").at(page_index(row) as i32);
+        let place = places.get(&(f, m));
         let replies: Vec<_> = row
             .field(c"replies")
             .children()
@@ -979,6 +1293,9 @@ fn csv(drawing: PlanRef<'_>, list: PlanRef<'_>, slots: &[Slot]) -> Option<Vec<u8
             row.text(c"note").to_owned(),
             cstring(&link_label(drawing, page).unwrap_or_default()),
             cstring(if row.flag(c"gone") { "No" } else { "Yes" }),
+            cstring(&place.map_or(String::new(), |t| t.no.to_string())),
+            cstring(&place.map_or(String::new(), |t| t.title(file))),
+            cstring(&place.map_or(String::new(), |t| t.note(file))),
         ]
         .iter()
         .enumerate()
@@ -1030,7 +1347,12 @@ fn apply_form(mut row: PlanEdit<'_>, before: PlanRef<'_>, after: PlanRef<'_>, on
     for (key, limit) in [(c"note", NOTE_LIMIT), (c"assignee", NAME_LIMIT)] {
         if changed(key) {
             let value = pdf_read::clean(&string(after.text(key)), limit);
-            row.set_optional_text(key, (!value.is_empty()).then(|| cstring(&value)).as_deref());
+            // A text without a value cannot be saved.
+            if value.is_empty() {
+                row.unset(key);
+            } else {
+                row.set_text(key, &cstring(&value));
+            }
         }
     }
     let date = after.text(c"done");
@@ -1040,11 +1362,12 @@ fn apply_form(mut row: PlanEdit<'_>, before: PlanRef<'_>, after: PlanRef<'_>, on
     row.unset(c"changed");
 }
 
-static ANCHORS: [DialogAnchor; 20] = {
+static ANCHORS: [DialogAnchor; 26] = {
     const fn at(id: i32, flags: i32) -> DialogAnchor {
         DialogAnchor { id, flags }
     }
     [
+        at(12, GROW_X),
         at(13, GROW_X),
         at(14, GROW_X | GROW_Y),
         at(15, MOVE_X | GROW_Y),
@@ -1061,6 +1384,11 @@ static ANCHORS: [DialogAnchor; 20] = {
         at(26, MOVE_Y),
         at(29, MOVE_Y),
         at(30, MOVE_Y),
+        at(35, MOVE_Y),
+        at(36, MOVE_Y),
+        at(37, MOVE_Y),
+        at(38, MOVE_Y),
+        at(39, MOVE_Y),
         at(1, MOVE_X | MOVE_Y),
         at(2, MOVE_X | MOVE_Y),
         at(31, MOVE_X),
@@ -1071,26 +1399,53 @@ static ANCHORS: [DialogAnchor; 20] = {
 struct Manager {
     mark: PropertyMark,
     list: json::Owned,
+    /// The tasks of each file, worked out again after every change.
+    groups: Vec<Vec<Task>>,
     memory: Memory,
-    rows: Vec<Slot>,
+    rows: Vec<Row>,
+    authors: Vec<String>,
     layout: DialogFrame,
     pictures: Pictures,
     /// The page on show: file and page number.
     page: Option<(i32, usize)>,
     camera: Camera,
-    go: Option<CString>,
+    /// The task that the picture was last moved to.
+    cropped: Option<Row>,
+    go: Vec<CString>,
 }
 
 impl Manager {
     fn files(&self) -> PlanRef<'_> {
         self.list.view().field(c"files")
     }
-    fn row(&self, slot: Slot) -> PlanRef<'_> {
+    fn mark(&self, slot: Slot) -> PlanRef<'_> {
         self.files().at(slot.0).field(c"marks").at(slot.1)
     }
-    fn selected(&self) -> Option<Slot> {
-        let id = &self.memory.mark;
-        self.rows.iter().copied().find(|&s| self.row(s).id() == id.as_c_str())
+    fn position(&self) -> Option<usize> {
+        let id = self.memory.mark.as_c_str();
+        self.rows
+            .iter()
+            .position(|row| row.slots().any(|s| self.mark(s).id() == id))
+    }
+    fn selected(&self) -> Option<Row> {
+        self.rows.get(self.position()?).cloned()
+    }
+    fn task(&self, row: &Row) -> Option<&Task> {
+        self.groups.get(row.file as usize)?.get(row.task?)
+    }
+    fn closed(&self, row: &Row) -> bool {
+        row.slots().all(|s| Status::read(self.mark(s)).closed())
+    }
+    /// Select a line of the list and show it.
+    unsafe fn select(&mut self, w: DialogWindow<'_>, at: usize) {
+        let Some(slot) = self.rows.get(at).and_then(|row| row.slots().next()) else {
+            return;
+        };
+        self.memory.mark = self.mark(slot).id().to_owned();
+        if let Some(report) = unsafe { ReportList::attach(w, 14) } {
+            report.select(at as i32);
+        }
+        self.show_selection(w);
     }
     fn size(&self) -> Option<Point> {
         let (file, page) = self.page?;
@@ -1124,22 +1479,28 @@ impl Manager {
         };
         self.mark = mark;
         self.list = draft;
+        self.groups = all_tasks(self.list.view());
         true
     }
 
-    /// Change one or more rows and commit them together.
+    /// Change the PDFs of one or more rows and commit them together.
     unsafe fn edit_rows(
         &mut self,
         w: DialogWindow<'_>,
         name: &CStr,
-        slots: &[Slot],
-        mut edit: impl FnMut(PlanEdit<'_>),
+        rows: &[Row],
+        mut edit: impl FnMut(&mut PlanEdit<'_>, &Row, Option<&Task>),
     ) -> bool {
         let Some(mut draft) = self.list.view().duplicate() else {
             return false;
         };
-        for &(f, m) in slots {
-            edit(draft.edit().into_field(c"files").into_at(f).into_field(c"marks").into_at(m));
+        for row in rows {
+            let mut file = draft.edit().into_field(c"files").into_at(row.file);
+            edit(&mut file, row, self.task(row));
+        }
+        if let Err(message) = within_limits(draft.view()) {
+            unsafe { tell(message) };
+            return false;
         }
         unsafe { self.commit(w, name, draft) }
     }
@@ -1165,59 +1526,188 @@ impl Manager {
         w.combo(10, names.iter().map(Vec::as_slice), file.map_or(0, |i| i + 1));
         w.combo(11, pages.iter().map(Vec::as_slice), self.memory.page + 1);
         w.enable_child(11, pages.len() > 1);
+        let mut authors = BTreeSet::new();
+        for file in files.children() {
+            if self.memory.file.is_empty() || file.id() == self.memory.file.as_c_str() {
+                let marks = file.field(c"marks").children();
+                authors.extend(marks.map(|m| string(m.text(c"author"))));
+            }
+        }
+        authors.remove("");
+        self.authors = authors.into_iter().take(AUTHOR_LIMIT).collect();
+        let author = self.authors.iter().position(|a| *a == self.memory.author);
+        if author.is_none() {
+            self.memory.author.clear();
+        }
+        let names: Vec<_> = ["All authors"]
+            .into_iter()
+            .chain(self.authors.iter().map(String::as_str))
+            .map(wide)
+            .collect();
+        w.combo(33, names.iter().map(Vec::as_slice), author.map_or(0, |i| i as i32 + 1));
+        w.enable_child(33, !self.authors.is_empty());
     }
 
-    /// Refill the list. If the selected markup no longer passes the filter,
+    /// Refill the list. If the selected line no longer passes the filter,
     /// the one that takes its place is selected.
     unsafe fn refill(&mut self, w: DialogWindow<'_>) {
-        let before = self
-            .rows
-            .iter()
-            .position(|&s| self.row(s).id() == self.memory.mark.as_c_str())
-            .unwrap_or(0);
-        self.rows = list_rows(self.list.view(), &self.memory);
+        let before = self.position().unwrap_or(0);
+        let list = self.list.view();
+        self.rows = if self.memory.single {
+            let slots = list_rows(list, &self.memory);
+            let row = |(file, mark)| Row {
+                file,
+                page: page_index(list.field(c"files").at(file).field(c"marks").at(mark)),
+                marks: vec![mark],
+                task: None,
+            };
+            slots.into_iter().map(row).collect()
+        } else {
+            task_rows(list, &self.groups, &self.memory)
+        };
         // SAFETY: resource 247 owns this standard list view.
         let Some(report) = (unsafe { ReportList::attach(w, 14) }) else {
             return;
         };
         let redraw = report.refill();
-        for &slot in &self.rows {
-            let file = self.files().at(slot.0);
-            let row = self.row(slot);
-            let one_line = string(row.text(c"text")).replace(['\r', '\n', '\t'], " ");
-            let cells = [
-                format!("{}", row.num(c"no")),
-                string(file.text(c"name")),
-                page_name(file, page_index(row)),
-                kind_label(row).to_owned(),
-                string(row.text(c"author")),
-                one_line.chars().take(200).collect(),
-                status_text(row),
-                string(row.text(c"assignee")),
-            ]
-            .map(|s| wide(&s));
+        for row in &self.rows {
+            let file = self.files().at(row.file);
+            let page = page_name(file, row.page);
+            let name = string(file.text(c"name"));
+            let cells = if let Some(task) = self.task(row) {
+                [
+                    task.no.to_string(),
+                    name,
+                    page,
+                    task_kind(file, task),
+                    task.values(file, c"author").join(", "),
+                    task.title(file),
+                    task.status_text(file),
+                    task.values(file, c"assignee").join(", "),
+                ]
+            } else {
+                let mark = file.field(c"marks").at(row.marks[0]);
+                [
+                    format!("{}", mark.num(c"no")),
+                    name,
+                    page,
+                    kind_label(mark).to_owned(),
+                    string(mark.text(c"author")),
+                    string(mark.text(c"text")),
+                    status_text(mark),
+                    string(mark.text(c"assignee")),
+                ]
+            };
+            let one_line = |s: String| -> String {
+                s.replace(['\r', '\n', '\t'], " ").chars().take(200).collect()
+            };
+            let cells = cells.map(|s| wide(&one_line(s)));
             report.insert(cells.each_ref().map(Vec::as_slice), 0);
         }
         std::mem::drop(redraw);
-        let at = self
-            .rows
-            .iter()
-            .position(|&s| self.row(s).id() == self.memory.mark.as_c_str())
-            .unwrap_or_else(|| before.min(self.rows.len().saturating_sub(1)));
-        self.memory.mark = self
-            .rows
-            .get(at)
-            .map_or_else(CString::default, |&s| self.row(s).id().to_owned());
+        let at = self.position();
+        let at = at.unwrap_or_else(|| before.min(self.rows.len().saturating_sub(1)));
+        if self.position().is_none() {
+            let slot = self.rows.get(at).and_then(|row| row.slots().next());
+            self.memory.mark =
+                slot.map_or_else(CString::default, |s| self.mark(s).id().to_owned());
+        }
         if !self.rows.is_empty() {
             report.select(at as i32);
         }
         self.show_selection(w);
     }
 
+    /// The part of the page that a line of the list covers.
+    fn row_box(&self, row: &Row) -> Option<[Point; 2]> {
+        let marks: Vec<_> = row.slots().filter_map(|s| read_mark(self.mark(s))).collect();
+        (!marks.is_empty()).then(|| tasks::marks_box(marks.iter()))
+    }
+
+    fn move_picture(&mut self, w: DialogWindow<'_>, row: Option<&Row>, page: Option<(i32, usize)>) {
+        let turned = page != self.page;
+        if turned {
+            self.page = page;
+            if let Some(size) = self.size() {
+                self.camera = Camera::fit(v(size[0], size[1]));
+            }
+        }
+        let cropped = row.filter(|row| row.task.is_some()).cloned();
+        if cropped.is_some() && (turned || cropped != self.cropped) {
+            let area = row.and_then(|row| self.row_box(row));
+            if let (Some(area), Some(size), Some(r)) = (area, self.size(), w.child_client(15)) {
+                self.camera = Camera::around(area, v(size[0], size[1]), r);
+            }
+        } else if cropped.is_none() && !turned && self.camera.zoom > 1. {
+            if let Some([a, b]) = row.and_then(|row| self.row_box(row)) {
+                self.camera.center = v((a[0] + b[0]) / 2., (a[1] + b[1]) / 2.);
+            }
+        }
+        self.cropped = cropped;
+    }
+
+    fn mark_lines(row: PlanRef<'_>, lines: &mut Vec<String>) {
+        let mut head = format!("{} {}", kind_label(row), row.num(c"no"));
+        for (lead, key) in [(" by ", c"author"), (", ", c"date")] {
+            if !row.text(key).is_empty() {
+                head += &format!("{lead}{}", string(row.text(key)));
+            }
+        }
+        lines.push(head);
+        for (lead, key) in [
+            ("", c"text"),
+            ("Note: ", c"note"),
+            ("Assigned to: ", c"assignee"),
+            ("Completed: ", c"done"),
+        ] {
+            if !row.text(key).is_empty() {
+                lines.push(format!("{lead}{}", string(row.text(key))));
+            }
+        }
+        for reply in row.field(c"replies").children().take(50) {
+            lines.push(format!(
+                "Reply from {}: {}",
+                string(reply.text(c"author")),
+                string(reply.text(c"text"))
+            ));
+        }
+    }
+
+    fn row_lines(&self, row: &Row) -> Vec<String> {
+        let mut lines = vec![];
+        let file = self.files().at(row.file);
+        if let Some(task) = self.task(row).filter(|t| t.marks.len() > 1) {
+            lines.push(format!("Task {}: {}", task.no, task.title(file)));
+            lines.push(format!("Status: {}", task.status_text(file)));
+            let note = task.note(file);
+            if !note.is_empty() {
+                lines.push(format!("Note: {note}"));
+            }
+            lines.push(String::new());
+        } else if let Some(task) = self.task(row) {
+            let title = task.title(file);
+            if title != task.suggested_title(file) {
+                lines.push(format!("Task {}: {title}", task.no));
+            }
+            let note = task.shared_note(file);
+            if !note.is_empty() {
+                lines.push(format!("Task note: {note}"));
+            }
+        }
+        for slot in row.slots().take(100) {
+            Self::mark_lines(self.mark(slot), &mut lines);
+        }
+        if row.marks.len() > 100 {
+            lines.push(format!("And {} more markups", row.marks.len() - 100));
+        }
+        lines
+    }
+
     fn show_selection(&mut self, w: DialogWindow<'_>) {
-        let slot = self.selected();
-        let page = match slot {
-            Some(slot) => Some((slot.0, page_index(self.row(slot)))),
+        let at = self.position();
+        let selected = self.selected();
+        let page = match &selected {
+            Some(row) => Some((row.file, row.page)),
             // A chosen page can be linked before it has any markups.
             None => self
                 .files()
@@ -1225,17 +1715,7 @@ impl Manager {
                 .filter(|_| !self.memory.file.is_empty() && self.memory.page >= 0)
                 .map(|f| (f, self.memory.page as usize)),
         };
-        if page != self.page {
-            self.page = page;
-            if let Some(size) = self.size() {
-                self.camera = Camera::fit(v(size[0], size[1]));
-            }
-        } else if self.camera.zoom > 1. {
-            if let Some(mark) = slot.and_then(|s| read_mark(self.row(s))) {
-                let [a, b] = mark_box(&mark);
-                self.camera.center = v((a[0] + b[0]) / 2., (a[1] + b[1]) / 2.);
-            }
-        }
+        self.move_picture(w, selected.as_ref(), page);
         // SAFETY: the modal dialog keeps this plan open.
         let drawing = unsafe { PlanRef::from_raw(plan()) };
         let mut lines = vec![];
@@ -1244,32 +1724,8 @@ impl Manager {
             let file = self.files().at(f);
             let row = file.field(c"pages").at(page as i32);
             found = find_pdf(file).is_some();
-            if let Some(slot) = slot {
-                let row = self.row(slot);
-                let mut head = format!("{} {}", kind_label(row), row.num(c"no"));
-                for (lead, key) in [(" by ", c"author"), (", ", c"date")] {
-                    if !row.text(key).is_empty() {
-                        head += &format!("{lead}{}", string(row.text(key)));
-                    }
-                }
-                lines.push(head);
-                for (lead, key) in [
-                    ("", c"text"),
-                    ("Note: ", c"note"),
-                    ("Assigned to: ", c"assignee"),
-                    ("Completed: ", c"done"),
-                ] {
-                    if !row.text(key).is_empty() {
-                        lines.push(format!("{lead}{}", string(row.text(key))));
-                    }
-                }
-                for reply in row.field(c"replies").children().take(50) {
-                    lines.push(format!(
-                        "Reply from {}: {}",
-                        string(reply.text(c"author")),
-                        string(reply.text(c"text"))
-                    ));
-                }
+            if let Some(row) = &selected {
+                lines = self.row_lines(row);
             }
             lines.push(link_label(drawing, row).map_or(
                 "This page is not linked yet. Use Link Page to choose its sheet or floor.".into(),
@@ -1288,20 +1744,37 @@ impl Manager {
                 format!("{}, page {}", string(file.text(c"name")), page_name(file, page))
             })),
         );
-        let all = self.files().children().flat_map(|f| f.field(c"marks").children());
-        w.child_text(17, &wide(&progress(all.map(|r| (Status::read(r), r.flag(c"gone"))))));
-        let closed = slot.is_some_and(|s| Status::read(self.row(s)).closed());
+        let files = || self.files().children();
+        let line = if self.memory.single {
+            let all = files().flat_map(|f| f.field(c"marks").children());
+            progress(all.map(|r| (Status::read(r), r.flag(c"gone"))))
+        } else {
+            let all = files().zip(&self.groups);
+            let all = all.flat_map(|(f, tasks)| tasks.iter().map(move |t| (t.status(f), t.gone(f))));
+            progress(all)
+        };
+        w.child_text(17, &wide(&line));
+        let closed = selected.as_ref().is_some_and(|row| self.closed(row));
         w.child_text(30, &wide(if closed { "Reopen" } else { "Mark &Done" }));
-        let any = !self.rows.is_empty();
+        let count = self.rows.len();
+        w.child_text(39, &wide(&at.map_or(String::new(), |i| format!("{} of {count}", i + 1))));
+        let task = selected.as_ref().and_then(|row| self.task(row));
+        let near = |t: &&Task| task.is_some_and(|own| own.page == t.page);
+        let same_page = selected.as_ref().and_then(|row| self.groups.get(row.file as usize));
+        let same_page: Vec<_> = same_page.into_iter().flatten().filter(near).collect();
         for (id, on) in [
-            (1, slot.is_some()),
-            (21, slot.is_some()),
-            (30, slot.is_some()),
+            (1, selected.is_some()),
+            (21, selected.is_some()),
+            (30, selected.is_some()),
             (23, self.page.is_some()),
             (24, self.files().count() > 0),
-            (25, any),
-            (26, any),
+            (25, count > 0),
+            (26, count > 0),
             (29, self.page.is_some() && !found),
+            (35, same_page.len() > 1 || same_page.iter().any(|t| t.kept)),
+            (36, task.is_some_and(|t| t.marks.len() > 1)),
+            (37, at.is_some_and(|i| i > 0)),
+            (38, at.is_some_and(|i| i + 1 < count)),
         ] {
             w.enable_child(id, on);
         }
@@ -1311,16 +1784,28 @@ impl Manager {
         }
     }
 
-    fn page_marks(&self) -> Vec<(i32, Status, bool, Markup)> {
+    /// The markups of the page on show. `task` makes those outside the
+    /// selected task paler, instead of the finished ones.
+    fn page_marks(&self, task: bool) -> Vec<Shown> {
         let Some((f, page)) = self.page else {
             return vec![];
         };
-        let marks = self.files().at(f).field(c"marks");
-        let all = marks.children().filter(|r| page_index(*r) == page);
-        all.filter(|r| !r.flag(c"gone") || r.id() == self.memory.mark.as_c_str())
-            .filter_map(|r| {
-                let focused = r.id() == self.memory.mark.as_c_str();
-                Some((r.num(c"no") as i32, Status::read(r), focused, read_mark(r)?))
+        let selected = self.selected();
+        let task = task && selected.as_ref().is_some_and(|row| row.task.is_some());
+        let marks = self.files().at(f).field(c"marks").children().enumerate();
+        marks
+            .filter(|(_, r)| page_index(*r) == page)
+            .filter_map(|(i, r)| {
+                let chosen = selected.as_ref().is_some_and(|row| row.marks.contains(&(i as i32)));
+                if r.flag(c"gone") && !chosen {
+                    return None;
+                }
+                Some(Shown {
+                    no: r.num(c"no") as i32,
+                    muted: if task { !chosen } else { Status::read(r).closed() },
+                    focused: chosen && !task,
+                    mark: read_mark(r)?,
+                })
             })
             .collect()
     }
@@ -1337,7 +1822,9 @@ impl Manager {
         };
         let key = (string(self.files().at(f).text(c"hash")), page);
         let raster = self.pictures.get(&key).and_then(Option::as_ref);
-        paint_page(dc, r, self.camera, size, raster, &self.page_marks());
+        let task = self.selected().filter(|row| row.task.is_some());
+        let outline = task.and_then(|row| self.row_box(&row));
+        paint_page(dc, r, self.camera, size, raster, &self.page_marks(true), outline);
     }
 
     /// Select the markup under the pointer, or move there while zoomed in.
@@ -1352,22 +1839,15 @@ impl Manager {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, s)| Some((s.0, page_index(self.row(**s)))) == self.page)
-            .filter_map(|(i, &s)| {
-                let [a, b] = mark_box(&read_mark(self.row(s))?);
-                let inside = p.x >= a[0] - reach
-                    && p.x <= b[0] + reach
-                    && p.y >= a[1] - reach
-                    && p.y <= b[1] + reach;
-                inside.then(|| ((b[0] - a[0]) * (b[1] - a[1]), i))
+            .filter(|(_, row)| Some((row.file, row.page)) == self.page)
+            .flat_map(|(i, row)| row.slots().map(move |s| (i, s)))
+            .filter_map(|(i, s)| {
+                let [a, b] = mark_box(&read_mark(self.mark(s))?);
+                box_holds([a, b], p, reach).then(|| ((b[0] - a[0]) * (b[1] - a[1]), i))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, i)) = hit {
-            self.memory.mark = self.row(self.rows[i]).id().to_owned();
-            if let Some(report) = unsafe { ReportList::attach(w, 14) } {
-                report.select(i as i32);
-            }
-            self.show_selection(w);
+            unsafe { self.select(w, i) };
         } else if self.camera.zoom > 1. {
             self.camera.center = p;
             w.invalidate_child(15);
@@ -1449,6 +1929,7 @@ impl Manager {
                     CString::default()
                 },
                 page: -1,
+                single: self.memory.single,
                 ..Memory::default()
             };
             w.child_text(13, &wide(""));
@@ -1479,48 +1960,102 @@ impl Manager {
         }
     }
 
-    unsafe fn update_status(&mut self, w: DialogWindow<'_>) {
-        let Some(slot) = self.selected() else {
+    unsafe fn toggle_done(&mut self, w: DialogWindow<'_>) {
+        let Some(row) = self.selected() else {
             return;
         };
-        let row = self.row(slot);
+        let reopen = self.closed(&row);
+        let today = local_calendar_date();
+        let ok = unsafe {
+            self.edit_rows(w, c"Update Redline Status", &[row], |file, row, task| {
+                if let Some(task) = task {
+                    tasks::describe_task(file, task, None, None);
+                }
+                let mut marks = file.field(c"marks");
+                for &m in &row.marks {
+                    let mark = marks.at(m);
+                    if reopen {
+                        set_status(mark, Status::Open, &today);
+                    } else if !Status::read(mark.view()).closed() {
+                        set_status(mark, Status::Done, &today);
+                    }
+                }
+            })
+        };
+        if ok {
+            unsafe { self.refill(w) };
+        }
+    }
+
+    unsafe fn update_status(&mut self, w: DialogWindow<'_>) {
+        let Some(selected) = self.selected() else {
+            return;
+        };
+        let file = self.files().at(selected.file);
+        let first = self.mark((selected.file, selected.marks[0]));
         let mut draft = json::Owned::empty_object();
-        draft.edit().set_text(c"status", Status::read(row).key());
-        for key in [c"note", c"assignee", c"done"] {
-            draft.edit().set_text(key, row.text(key));
+        let mut mixed = false;
+        if let Some(task) = self.task(&selected) {
+            let status = task.common_status(file);
+            mixed = status.is_none();
+            draft.edit().set_text(c"title", &cstring(&task.title(file)));
+            draft.edit().set_text(c"status", status.map_or(c"mixed", Status::key));
+            draft.edit().set_text(c"note", &cstring(&task.note(file)));
+            for key in [c"assignee", c"done"] {
+                let values = task.values(file, key);
+                let value = if let [only] = &values[..] { only } else { "" };
+                draft.edit().set_text(key, &cstring(value));
+            }
+        } else {
+            draft.edit().set_text(c"status", Status::read(first).key());
+            for key in [c"note", c"assignee", c"done"] {
+                draft.edit().set_text(key, first.text(key));
+            }
         }
         draft.edit().set_text(c"scope", c"one");
-        let page: Vec<Slot> = self
+        let single = selected.task.is_none();
+        let page: Vec<Row> = self
             .rows
             .iter()
-            .copied()
-            .filter(|&s| s.0 == slot.0 && page_index(self.row(s)) == page_index(row))
+            .filter(|row| (row.file, row.page) == (selected.file, selected.page))
+            .cloned()
             .collect();
+        let (what, what_title) = if single { ("markup", "Markup") } else { ("task", "Task") };
         let scopes = cstring(&format!(
-            "one=This markup|page=Listed markups on this page ({})|all=All listed markups ({})",
+            "one=This {what}|page=Listed {what}s on this page ({})|all=All listed {what}s ({})",
             page.len(),
             self.rows.len()
         ));
         let Some(before) = draft.view().duplicate() else {
             return;
         };
+        let mut statuses = String::from("open=Open|progress=In progress|done=Done|wontfix=Won't fix");
+        if mixed {
+            statuses.insert_str(0, "mixed=Different (leave as they are)|");
+        }
+        let statuses = cstring(&statuses);
+        let title = if single { "Update Markup" } else { "Update Task" };
         loop {
-            let tab = wide_str!("Markup");
+            let tab = wide(what_title);
+            let tab = tab.as_slice();
             let mut fields = InspectorFields::default();
             fields
                 .add(tab, c"status", wide_str!("Status"), CHOICE)
-                .options(c"open=Open|progress=In progress|done=Done|wontfix=Won't fix");
+                .options(&statuses);
             fields.add(tab, c"assignee", wide_str!("Assigned to"), LABEL);
             fields.add(tab, c"note", wide_str!("Note"), LABEL);
             fields.add(tab, c"done", wide_str!("Completed (YYYY-MM-DD)"), LABEL);
             fields
                 .add(tab, c"scope", wide_str!("Apply to"), CHOICE)
                 .options(&scopes);
+            if !single {
+                fields.add(tab, c"title", wide_str!("Title of this task"), LABEL);
+            }
             let options = Inspector {
                 owner: w.handle,
                 ..Inspector::default()
             };
-            if !unsafe { fields.edit_using(wide_str!("Update Markup"), &mut draft, options) } {
+            if !unsafe { fields.edit_using(&wide(title), &mut draft, options) } {
                 return;
             }
             let date = string(draft.view().text(c"done"));
@@ -1532,23 +2067,151 @@ impl Manager {
             unsafe { tell("Enter the completion date as year-month-day, such as 2026-03-15.") };
         }
         let after = draft.view();
-        let slots = if after.is(c"scope", c"all") {
+        let rows = if after.is(c"scope", c"all") {
             self.rows.clone()
         } else if after.is(c"scope", c"page") {
             page
         } else {
-            vec![slot]
+            vec![selected.clone()]
         };
-        let only = slots.len() > 1;
         let today = local_calendar_date();
+        let changed = |key: &CStr| {
+            (after.text(key) != before.view().text(key)).then(|| string(after.text(key)))
+        };
+        let (title, note) = (changed(c"title"), changed(c"note"));
+        // The note of a task is stored once, not with each markup.
+        let mut shared = before.view().duplicate().unwrap_or_else(json::Owned::empty_object);
+        shared.edit().set_text(c"note", after.text(c"note"));
+        let only = !single || rows.len() > 1;
         let ok = unsafe {
-            self.edit_rows(w, c"Update Redline Status", &slots, |row| {
-                apply_form(row, before.view(), after, only, &today)
+            self.edit_rows(w, c"Update Redline Status", &rows, |file, row, task| {
+                if let Some(task) = task {
+                    let title = title.as_deref().filter(|_| *row == selected);
+                    tasks::describe_task(file, task, title, note.as_deref());
+                }
+                let before = if single { before.view() } else { shared.view() };
+                let mut marks = file.field(c"marks");
+                for &m in &row.marks {
+                    apply_form(marks.at(m), before, after, only, &today);
+                }
             })
         };
         if ok {
             unsafe { self.refill(w) };
-            w.child_text(18, &wide(&format!("Updated {}.", count_text(slots.len(), "markup"))));
+            w.child_text(18, &wide(&format!("Updated {}.", count_text(rows.len(), what))));
+        }
+    }
+
+    unsafe fn merge(&mut self, w: DialogWindow<'_>) {
+        let Some(row) = self.selected() else {
+            return;
+        };
+        let Some(task) = self.task(&row).cloned() else {
+            return;
+        };
+        let file = self.files().at(row.file);
+        let area = self.row_box(&row);
+        let all = &self.groups[row.file as usize];
+        let kept = all.iter().any(|t| t.page == task.page && t.kept);
+        let mut others: Vec<(f64, &Task)> = all
+            .iter()
+            .filter(|t| t.page == task.page && t.marks != task.marks)
+            .map(|t| {
+                let marks: Vec<_> = t.rows(file).iter().filter_map(|r| read_mark(*r)).collect();
+                let away = area.filter(|_| !marks.is_empty()).map(|[a, b]| {
+                    let [c, d] = tasks::marks_box(marks.iter());
+                    let gap = |i: usize| (a[i] - d[i]).max(c[i] - b[i]).max(0.);
+                    gap(0).hypot(gap(1))
+                });
+                (away.unwrap_or(f64::MAX), t)
+            })
+            .collect();
+        others.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let others: Vec<Task> = others.into_iter().map(|(_, t)| t.clone()).collect();
+        let mut choices: Vec<_> = others
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let title = cstring(&format!("{}  {}", t.no, t.title(file)));
+                let count = count_text(t.marks.len(), "markup");
+                let hint = cstring(&format!("{count}, {}", t.status_text(file)));
+                ListChoice::new(&title, &hint, i as i32 + 1, true)
+            })
+            .collect();
+        if kept {
+            choices.push(ListChoice::new(
+                c"Use the suggested groups on this page again",
+                c"Removes task titles and shared notes. Every markup keeps its status.",
+                0,
+                true,
+            ));
+        }
+        if choices.is_empty() {
+            return;
+        }
+        let prompt =
+            ChoicePrompt::new(wide_str!("Merge Task With"), choices, 0, wide_str!("Merge"));
+        let choice = unsafe { prompt.show(w.handle) };
+        let (name, done) = if choice == 0 {
+            (c"Suggest Redline Groups", "The suggested groups are back.")
+        } else {
+            (c"Merge Redline Tasks", "Tasks merged.")
+        };
+        let other = usize::try_from(choice - 1).ok().and_then(|i| others.get(i));
+        if choice != 0 && other.is_none() {
+            return;
+        }
+        let ok = unsafe {
+            self.edit_rows(w, name, &[row], |file, _, _| match other {
+                Some(other) => tasks::merge(file, &task, other),
+                None => tasks::suggest_again(file, task.page),
+            })
+        };
+        if ok {
+            unsafe { self.refill(w) };
+            w.child_text(18, &wide(done));
+        }
+    }
+
+    unsafe fn split(&mut self, w: DialogWindow<'_>) {
+        let (Some(row), Some(size)) = (self.selected(), self.size()) else {
+            return;
+        };
+        if row.marks.len() < 2 || row.task.is_none() {
+            return;
+        }
+        let Some(file) = self.files().at(row.file).duplicate() else {
+            return;
+        };
+        let camera = self.camera;
+        let state = Split {
+            file,
+            marks: row.marks.clone(),
+            page: row.page,
+            size,
+            picked: vec![false; row.marks.len()],
+            area: self.row_box(&row),
+            camera,
+            pictures: std::mem::take(&mut self.pictures),
+        };
+        // SAFETY: resource 320 belongs to this handler.
+        let (ok, state) = unsafe { run_form(w.handle, 320, state, Split::message) };
+        self.pictures = state.pictures;
+        let picked = state.marks.iter().zip(&state.picked).filter(|(_, on)| **on);
+        let leaving: Vec<i32> = picked.map(|(&m, _)| m).collect();
+        if ok != 1 || leaving.is_empty() || leaving.len() == row.marks.len() {
+            return;
+        }
+        let ok = unsafe {
+            self.edit_rows(w, c"Split Redline Task", &[row], |file, _, task| {
+                if let Some(task) = task {
+                    tasks::split(file, task, &leaving);
+                }
+            })
+        };
+        if ok {
+            unsafe { self.refill(w) };
+            w.child_text(18, wide_str!("Task split."));
         }
     }
 
@@ -1658,7 +2321,10 @@ impl Manager {
             unsafe { tell("Draw something on that floor first, so its position can be matched.") };
             return None;
         };
-        let marks = self.page_marks().into_iter().map(|(n, s, _, m)| (n, s, false, m));
+        let marks = self.page_marks(false).into_iter().map(|shown| Shown {
+            focused: false,
+            ..shown
+        });
         let state = Align {
             file: self.files().at(f).duplicate()?,
             page,
@@ -1746,11 +2412,12 @@ impl Manager {
             return;
         };
         let drawing = unsafe { PlanRef::from_raw(plan()) };
-        let saved = csv(drawing, self.list.view(), &self.rows).is_some_and(|bytes| {
+        let slots: Vec<_> = self.rows.iter().flat_map(Row::slots).collect();
+        let saved = csv(drawing, self.list.view(), &slots).is_some_and(|bytes| {
             StagedFile::create(&target).is_some_and(|file| file.write_all(&bytes))
         });
         if saved {
-            let line = format!("Exported {}.", count_text(self.rows.len(), "listed markup"));
+            let line = format!("Exported {}.", count_text(slots.len(), "listed markup"));
             w.child_text(18, &wide(&line));
         } else {
             unsafe {
@@ -1760,7 +2427,12 @@ impl Manager {
     }
 
     unsafe fn print(&mut self, w: DialogWindow<'_>) {
-        let lines = printed_rows(self.list.view(), &self.rows);
+        let lines = if self.memory.single {
+            let slots: Vec<_> = self.rows.iter().flat_map(Row::slots).collect();
+            printed_rows(self.list.view(), &slots)
+        } else {
+            printed_tasks(self.list.view(), &self.groups, &self.rows)
+        };
         unsafe {
             crate::table::print_rows(
                 w.handle,
@@ -1773,7 +2445,7 @@ impl Manager {
     }
 
     unsafe fn go_to(&mut self, w: DialogWindow<'_>) {
-        let Some((f, page)) = self.page.filter(|_| self.selected().is_some()) else {
+        let (Some((f, page)), Some(row)) = (self.page, self.selected()) else {
             return;
         };
         let linked = {
@@ -1781,7 +2453,7 @@ impl Manager {
             target(drawing, self.files().at(f).field(c"pages").at(page as i32)).is_some()
         };
         if linked || unsafe { self.link_page(w) } {
-            self.go = Some(self.memory.mark.clone());
+            self.go = row.slots().map(|s| self.mark(s).id().to_owned()).collect();
             w.end_with(1);
         }
     }
@@ -1821,6 +2493,8 @@ impl Manager {
                 let filters = FILTERS.map(wide);
                 w.child_text(13, &wide(&self.memory.search));
                 w.combo(12, filters.iter().map(Vec::as_slice), self.memory.filter as i32);
+                let views = ["Tasks", "Single markups"].map(wide);
+                w.combo(34, views.iter().map(Vec::as_slice), i32::from(self.memory.single));
                 w.check(27, !self.list.view().flag(c"hide"));
                 w.check(28, self.list.view().flag(c"print"));
                 self.fill_filters(w);
@@ -1850,11 +2524,11 @@ impl Manager {
                 };
                 match event {
                     ReportEvent::Changed => {
-                        let slot = list.selected().and_then(|i| self.rows.get(i as usize));
-                        if let Some(&slot) = slot {
-                            let id = self.row(slot).id().to_owned();
-                            if id != self.memory.mark {
-                                self.memory.mark = id;
+                        let at = list.selected().map(|i| i as usize);
+                        if let Some(at) = at.filter(|_| at != self.position()) {
+                            let slot = self.rows.get(at).and_then(|row| row.slots().next());
+                            if let Some(slot) = slot {
+                                self.memory.mark = self.mark(slot).id().to_owned();
                                 self.show_selection(w);
                             }
                         }
@@ -1920,6 +2594,17 @@ impl Manager {
                 self.memory.search = String::from_utf16_lossy(words);
                 unsafe { self.refill(w) };
             }
+            (33, 1) => {
+                let index = w.combo_index(33).unwrap_or(0);
+                let author = usize::try_from(index - 1).ok().and_then(|i| self.authors.get(i));
+                self.memory.author = author.cloned().unwrap_or_default();
+                unsafe { self.refill(w) };
+            }
+            (34, 1) => {
+                self.memory.single = w.combo_index(34) == Some(1);
+                self.page = None;
+                unsafe { self.refill(w) };
+            }
             (15, 0) => unsafe { self.click(w) },
             (20, 0) => unsafe { self.import(w) },
             (21, 0) => unsafe { self.update_status(w) },
@@ -1930,19 +2615,18 @@ impl Manager {
             (25, 0) => unsafe { self.export(w) },
             (26, 0) => unsafe { self.print(w) },
             (29, 0) => unsafe { self.find(w) },
-            (30, 0) => {
-                let Some(slot) = self.selected() else {
+            (30, 0) => unsafe { self.toggle_done(w) },
+            (35, 0) => unsafe { self.merge(w) },
+            (36, 0) => unsafe { self.split(w) },
+            (37 | 38, 0) => {
+                let Some(at) = self.position() else {
                     return 1;
                 };
-                let status = if Status::read(self.row(slot)).closed() {
-                    Status::Open
-                } else {
-                    Status::Done
-                };
-                let today = local_calendar_date();
-                let edit = |row: PlanEdit<'_>| set_status(row, status, &today);
-                if unsafe { self.edit_rows(w, c"Update Redline Status", &[slot], edit) } {
-                    unsafe { self.refill(w) };
+                let next = if id == 37 { at.wrapping_sub(1) } else { at + 1 };
+                unsafe { self.select(w, next) };
+                // Keep the keyboard working when the button turns off.
+                if !w.child_enabled(i32::from(id)) {
+                    w.focus_child(14);
                 }
             }
             (27 | 28, 0) => {
@@ -2024,22 +2708,33 @@ fn link_sheets(draft: &mut json::Owned, links: &[Suggestion], sheets: &[SheetInf
     }
 }
 
-/// Open the sheet or floor and center the markup.
-unsafe fn visit(id: &CStr) {
+/// Whether a stored markup still needs work.
+pub(crate) fn is_open(row: PlanRef<'_>) -> bool {
+    !row.flag(c"gone") && !Status::read(row).closed()
+}
+
+/// Open the sheet or floor and center the markups, which share a page.
+///
+/// # Safety
+/// Run on the editor thread with no borrow of the drawing.
+pub(crate) unsafe fn visit(ids: Vec<CString>) -> bool {
     let found = {
         let drawing = unsafe { PlanRef::from_raw(plan()) };
         let files = drawing.property(c"redlines.files");
         files.children().find_map(|file| {
-            let row = file.field(c"marks").find_id(id);
-            let page = file.field(c"pages").at(page_index(row) as i32);
-            let mark = read_mark(row)?;
-            Some((target(drawing, page)?, page_size(page)?, mark_box(&mark)))
+            let rows = file.field(c"marks").children();
+            let rows: Vec<_> = rows.filter(|r| ids.iter().any(|id| id.as_c_str() == r.id())).collect();
+            let page = file.field(c"pages").at(page_index(*rows.first()?) as i32);
+            let marks: Vec<_> = rows.iter().filter_map(|r| read_mark(*r)).collect();
+            marks.first()?;
+            let area = tasks::marks_box(marks.iter());
+            Some((target(drawing, page)?, page_size(page)?, area))
         })
     };
     let Some((target, size, [a, b])) = found else {
-        return;
+        return false;
     };
-    FOCUS.set(Some((id.to_owned(), Instant::now())));
+    FOCUS.set(Some((ids, Instant::now())));
     match target {
         Target::Sheet(sheet) => {
             let frame = {
@@ -2052,35 +2747,44 @@ unsafe fn visit(id: &CStr) {
             }
         }
         Target::Floor(floor, place) => {
-            unsafe { show_view(PLAN_VIEW) };
-            // The view change can run other commands. Look the floor up again.
-            let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
-            let Some(level) = levels.id_index(&floor) else {
-                return;
-            };
-            if app().view.get() != PLAN_VIEW {
-                return;
-            }
-            if level != app().level.get() {
-                unsafe { switch_editor_floor(level) };
-            }
             let corners = [a, [b[0], a[1]], b, [a[0], b[1]]].map(|p| place.apply(p));
             let lo = corners.iter().fold(corners[0], |m, p| v(m.x.min(p.x), m.y.min(p.y)));
             let hi = corners.iter().fold(corners[0], |m, p| v(m.x.max(p.x), m.y.max(p.y)));
-            unsafe { remember_zoom() };
-            // Leave enough around a small markup to recognize the place.
-            let span = v((hi.x - lo.x).max(120.), (hi.y - lo.y).max(120.));
-            let scale = 0.5
-                * (f64::from(app().width.get()) / span.x)
-                    .min(f64::from(app().height.get()) / span.y);
-            app().center.set(mul(add(lo, hi), 0.5));
-            app().zoom.set(scale.clamp(0.002, 80.));
-            unsafe {
-                redraw();
-                update_ui();
-            }
+            unsafe { show_area(&floor, lo, hi) };
         }
     }
+    true
+}
+
+/// Open a floor plan and center an area of it.
+///
+/// # Safety
+/// Run on the editor thread with no borrow of the drawing.
+pub(crate) unsafe fn show_area(floor: &CStr, lo: V, hi: V) -> bool {
+    unsafe { show_view(PLAN_VIEW) };
+    // The view change can run other commands. Look the floor up again.
+    let levels = unsafe { PlanRef::from_raw(plan()) }.field(c"levels");
+    let Some(level) = levels.id_index(floor) else {
+        return false;
+    };
+    if app().view.get() != PLAN_VIEW {
+        return false;
+    }
+    if level != app().level.get() {
+        unsafe { switch_editor_floor(level) };
+    }
+    unsafe { remember_zoom() };
+    // Leave enough around a small markup to recognize the place.
+    let span = v((hi.x - lo.x).max(120.), (hi.y - lo.y).max(120.));
+    let scale = 0.5
+        * (f64::from(app().width.get()) / span.x).min(f64::from(app().height.get()) / span.y);
+    app().center.set(mul(add(lo, hi), 0.5));
+    app().zoom.set(scale.clamp(0.002, 80.));
+    unsafe {
+        redraw();
+        update_ui();
+    }
+    true
 }
 
 /// # Safety
@@ -2094,22 +2798,26 @@ pub(crate) unsafe fn show() {
         return;
     };
     let list = unsafe { PlanRef::from_raw(plan()) }.field(c"redlines").duplicate();
+    let list = list.unwrap_or_else(json::Owned::empty_object);
     let manager = Manager {
         mark,
-        list: list.unwrap_or_else(json::Owned::empty_object),
+        groups: all_tasks(list.view()),
+        list,
         memory: MEMORY.take(),
         rows: vec![],
+        authors: vec![],
         layout: DialogFrame::default(),
         pictures: Pictures::default(),
         page: None,
         camera: Camera::fit(v(1., 1.)),
-        go: None,
+        cropped: None,
+        go: vec![],
     };
     // SAFETY: the manager owns its data. Resource 247 matches the handler.
     let (_, manager) = unsafe { run_form(app().main.get(), 247, manager, Manager::message) };
     MEMORY.set(manager.memory);
-    if let Some(id) = manager.go {
-        unsafe { visit(&id) };
+    if !manager.go.is_empty() {
+        unsafe { visit(manager.go) };
     }
 }
 

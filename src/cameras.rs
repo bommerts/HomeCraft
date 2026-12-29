@@ -645,7 +645,7 @@ pub unsafe extern "C" fn name_camera_copy(p: *mut Json, camera: *mut Json) {
     copy.apply_copy(unsafe { PlanEdit::from_raw(camera) });
 }
 
-fn section_data(a: V, b: V, center: V) -> json::Owned {
+pub(crate) fn section_data(a: V, b: V, center: V) -> json::Owned {
     let mut section = json::Owned::empty_object();
     let mut row = section.edit();
     row.set_point(c"a", a);

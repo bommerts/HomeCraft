@@ -1,4 +1,4 @@
-use crate::estimate::{caseless_order, cost_categories};
+use crate::estimate::{caseless_order, cost_categories, planning_price, ALLOWANCE, BY_OTHERS, NOT_PRICED};
 use crate::*;
 use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
@@ -640,6 +640,12 @@ fn saved_line(row: PlanRef<'_>) -> json::Owned {
     );
     dest.set_text(c"item", row.text(c"description"));
     dest.set_text(c"code", shown_text(row, c"code"));
+    if row.is(c"source", BY_OTHERS) {
+        dest.unset(c"unitCost");
+        dest.set_flag(NOT_PRICED, true);
+    } else if planning_price(row) {
+        dest.set_number(ALLOWANCE, row.num(c"unitCost"));
+    }
     line
 }
 
@@ -783,7 +789,7 @@ fn push_prices(costs: PlanRef<'_>, mut master: PlanEdit<'_>, rows: PlanRef<'_>) 
     let mut applied = 0;
     for row in rows.children() {
         let key = master_key(row);
-        if !price_code(&key) {
+        if !price_code(&key) || row.is(c"source", BY_OTHERS) {
             continue;
         }
         let mut entry = if master.view().has(&key) {
@@ -1389,6 +1395,9 @@ fn cell_text(row: PlanRef<'_>, col: CostColumn, metric: bool) -> std::borrow::Co
     }
     if col.key == c"unitCost" && row.flag(c"missing") {
         return Cow::Borrowed(c"Missing");
+    }
+    if col.key == c"unitCost" && row.is(c"source", BY_OTHERS) {
+        return Cow::Borrowed(BY_OTHERS);
     }
     let x = field_number(row, col.key, factor);
     let mut text = if money_field(col.key) {
@@ -4595,7 +4604,8 @@ impl CostDraft {
             let metric = plan_units(drawing) >= MM;
             let factor = display_unit(row, metric).1;
             let text = if column.numeric {
-                if row.has(column.key) && !(column.key == c"unitCost" && row.flag(c"missing")) {
+                let unpriced = row.flag(c"missing") || row.is(c"source", BY_OTHERS);
+                if row.has(column.key) && !(column.key == c"unitCost" && unpriced) {
                     CString::new(significant_text(field_number(row, column.key, factor), 12))
                         .ok()?
                 } else {
@@ -5997,6 +6007,26 @@ mod order_tests {
             assert_eq!(CostEntry::read(&vec![0x00e9; n], notes, 1.).is_some(), ok);
         }
         assert!(CostEntry::read(&[49], column_for(c"qty").unwrap(), 0.).is_none());
+    }
+
+    #[test]
+    fn saved_lines_remember_allowances_and_work_by_others() {
+        let rows = json::Owned::from_bytes(
+            br#"[{"code":"a","source":"Built-in","unitCost":2},{"code":"b","source":"By others","unitCost":0},
+                {"code":"c","source":"Plan","unitCost":3},{"code":"d","source":"Plan","unitCost":4,"allowance":4},
+                {"code":"assembly-a1-l1","source":"Item","unitCost":5}]"#,
+        )
+        .unwrap();
+        let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| saved_line(rows.view().at(i)));
+        // An accepted allowance stays one. The price of a layer was typed.
+        assert!(d.view().num(ALLOWANCE) == 4. && !e.view().has(ALLOWANCE));
+        assert_eq!(a.view().num(ALLOWANCE), 2.);
+        assert!(b.view().flag(NOT_PRICED) && !b.view().has(c"unitCost"));
+        assert!(!c.view().has(ALLOWANCE) && !c.view().has(NOT_PRICED));
+        // A line by others has no price to share.
+        let mut master = json::Owned::empty_object();
+        push_prices(PlanRef::empty(), master.edit(), rows.view());
+        assert!(master.view().has(c"a") && !master.view().has(c"b") && master.view().has(c"c"));
     }
 
     #[test]

@@ -13328,6 +13328,13 @@ unsafe extern "C" fn browser_proc(
     sid: u64,
     data: u64,
 ) -> i64 {
+    // LVN_DELETEALLITEMS: rows own nothing, so decline a notification for
+    // each of the thousands of library rows. This must also apply to a
+    // retired panel, whose lists are emptied as the window is destroyed.
+    // SAFETY: a notification that carries a record begins with its header.
+    if msg == 78 && lp != 0 && unsafe { (*(lp as *const tagNMHDR)).code } as i32 == -104 {
+        return 1;
+    }
     // The registry is local to the editor thread. Any other caller, or a
     // retired ticket, finds no panel and leaves the message untouched.
     let owner = registered_panel(data).filter(|owner| owner.state.host.get() == h && sid == 1);

@@ -211,14 +211,14 @@ pub unsafe extern "C" fn migrate_templates() {
     };
 }
 
-fn blank_drawing(library: PlanRef<'_>, metric: bool) -> PlanRef<'_> {
+pub(crate) fn blank_drawing(library: PlanRef<'_>, metric: bool) -> PlanRef<'_> {
     library
         .field(c"templates")
         .find_id(blank_id(metric))
         .field(c"plan")
 }
 
-fn template_drawing(
+pub(crate) fn template_drawing(
     library: PlanRef<'_>,
     source: PlanRef<'_>,
     defaults_only: bool,
@@ -644,7 +644,7 @@ pub extern "C" fn template_preferences_begin() {
 /// # Safety
 /// On the editor thread the templates field owns its current tree.
 /// All reads from the previous library must finish before replacement.
-unsafe fn store_templates(next: json::Owned) -> bool {
+pub(crate) unsafe fn store_templates(next: json::Owned) -> bool {
     let preview = template_preferences_active();
     let stored = if preview {
         save_json(&[], next.view(), ProfileFile::Templates.limit())
@@ -697,7 +697,7 @@ pub(crate) fn timestamp() -> std::ffi::CString {
 
 /// Replace the chosen slot without changing its ID. New entries reuse
 /// the first unused number, preserving the order of the other templates.
-fn put_template(
+pub(crate) fn put_template(
     mut data: PlanEdit<'_>,
     sample: json::Owned,
     units: &CStr,

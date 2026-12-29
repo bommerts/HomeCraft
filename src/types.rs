@@ -745,6 +745,15 @@ pub const MATERIAL_GENERATOR: i32 = 5565;
 pub const ASSISTANT_REVIEW: i32 = 5566;
 pub const ESTIMATE_IMPORT: i32 = 5567;
 pub const SMART_MACROS: i32 = 5568;
+pub const OBJECT_PROPERTIES: i32 = 5569;
+pub const VIEW_LABELS: i32 = 5570;
+pub const ASSEMBLIES: i32 = 5571;
+pub const DRAWING_INSPECTOR: i32 = 5572;
+pub const OFFICE_STANDARDS: i32 = 5573;
+pub const COMPARE_REVISIONS: i32 = 5574;
+pub const RENOVATION: i32 = 5575;
+pub const GENERATE_SET: i32 = 5576;
+pub const COMPLETE_ESTIMATE: i32 = 5577;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;

@@ -405,28 +405,79 @@ pub unsafe extern "C" fn section_note(
     camera.field(c"notes").at(index).as_mut_ptr()
 }
 
-fn hit_note(notes: PlanRef<'_>, q: V, mut tolerance: f64) -> Option<i32> {
+/// Text of a note as the drawing shows it, with macros worked out for an
+/// elevation or a section.
+pub(crate) fn note_shown(drawing: PlanRef<'_>, camera: PlanRef<'_>, note: PlanRef<'_>) -> CString {
+    let text = note.text(c"text");
+    if !text.to_bytes().contains(&b'%') {
+        return text.to_owned();
+    }
+    let _view = view_labels::camera_view(drawing, camera).enter();
+    let macros = drawing.settings().field(c"textMacros");
+    expanded_with(drawing, camera.text(c"levelId"), text, macros)
+}
+
+fn plain_note(note: PlanRef<'_>) -> CString {
+    note.text(c"text").to_owned()
+}
+
+/// Width and height of the text of a note.
+fn text_extent(text: &CStr) -> V {
+    let mut width = 1usize;
+    let mut height = 8.;
+    let mut count = 0;
+    for ch in windows_units(text) {
+        if ch == 10 {
+            height += 9.6;
+            count = 0;
+        } else {
+            count += 1;
+            width = width.max(count);
+        }
+    }
+    v(width as f64 * 4.48, height)
+}
+
+/// Boxes around the text notes, moved by `shift` along the view.
+fn note_boxes(
+    drawing: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    notes: PlanRef<'_>,
+    shift: V,
+) -> Vec<FrameLabelBox> {
+    notes
+        .children()
+        .take(MAX_NOTES)
+        .filter(|note| note.is(c"kind", c"text"))
+        .map(|note| {
+            let size = text_extent(&note_shown(drawing, camera, note));
+            FrameLabelBox {
+                center: add(add(note.point(c"a"), shift), v(0., size.y * 0.5)),
+                axis: v(1., 0.),
+                half_width: size.x * 0.5,
+                half_height: size.y * 0.5,
+                wall: false,
+            }
+        })
+        .collect()
+}
+
+fn hit_note(
+    notes: PlanRef<'_>,
+    q: V,
+    mut tolerance: f64,
+    shown: impl Fn(PlanRef<'_>) -> CString,
+) -> Option<i32> {
     let mut best = None;
     for i in 0..notes.count() {
         let note = notes.at(i);
         let a = note.point(c"a");
         let b = note.point(c"b");
         let distance = if note.is(c"kind", c"text") {
-            let mut width = 1usize;
-            let mut height = 8.;
-            let mut count = 0;
-            for ch in windows_units(note.text(c"text")) {
-                if ch == 10 {
-                    height += 9.6;
-                    count = 0;
-                } else {
-                    count += 1;
-                    width = width.max(count);
-                }
-            }
+            let size = text_extent(&shown(note));
             hypot(
-                fmax(0., fabs(q.x - a.x) - width as f64 * 2.24),
-                fmax(0., fabs(q.y - a.y - height * 0.5) - height * 0.5),
+                fmax(0., fabs(q.x - a.x) - size.x * 0.5),
+                fmax(0., fabs(q.y - a.y - size.y * 0.5) - size.y * 0.5),
             )
         } else {
             let d = dist(q, closest(q, a, b));
@@ -449,7 +500,8 @@ fn hit_note(notes: PlanRef<'_>, q: V, mut tolerance: f64) -> Option<i32> {
 #[no_mangle]
 pub unsafe extern "C" fn section_hit(cam: *mut Json, q: V, tolerance: f64) -> *mut Json {
     let notes = unsafe { PlanRef::from_raw(cam) }.field(c"notes");
-    hit_note(notes, q, tolerance).map_or(null_mut(), |i| notes.at(i).as_ptr().cast_mut())
+    hit_note(notes, q, tolerance, plain_note)
+        .map_or(null_mut(), |i| notes.at(i).as_ptr().cast_mut())
 }
 
 fn nearest(notes: PlanRef<'_>, q: V, scale: f64, align: Option<V>) -> V {
@@ -1014,7 +1066,8 @@ unsafe fn pointer(edit: &SectionEdit, msg: u32, keys: u64, pixel: V) -> bool {
         };
         return true;
     }
-    let Some(index) = hit_note(notes, q, 6. / view.scale) else {
+    let shown = |note: PlanRef<'_>| note_shown(drawing, camera, note);
+    let Some(index) = hit_note(notes, q, 6. / view.scale, shown) else {
         if !edit.selection.borrow().is_empty() {
             edit.highlight(c"");
             unsafe {
@@ -1130,6 +1183,7 @@ fn print_text(
 struct MarkCanvas<'a, 'dc> {
     canvas: &'a mut SurfaceDrawing<'dc>,
     drawing: PlanRef<'a>,
+    camera: PlanRef<'a>,
     view: SectionTransform,
 }
 
@@ -1173,6 +1227,52 @@ impl MarkCanvas<'_, '_> {
         print_text(self.canvas, at, &label, 6. * scale, atan2(d.y, d.x), ink);
     }
 
+    /// Automatic object labels, in the ink of the section notes. They stand
+    /// on paper, since the materials behind them can be any color.
+    fn labels(
+        &mut self,
+        labels: &[view_labels::ViewLabel],
+        shift: V,
+        palette: PlanPalette,
+        output: bool,
+    ) {
+        let ink = if palette.dark { 0xf2f2f2 } else { 0x111111 };
+        // Black would be left out of the overlay.
+        let behind = palette.background.max(0x010101);
+        let scale = self.view.scale;
+        for label in labels {
+            let height = label.size * scale;
+            if !output && height < view_labels::LEAST_PIXELS {
+                continue;
+            }
+            if let Some(ends) = label.lead {
+                let [a, b] = ends.map(|p| pixel_point(self.view.pixel(add(p, shift))));
+                if let Some(pen) = Pen::solid(coord(clamp(0.4 * scale, 1., 6.)), ink) {
+                    if let Some(stroke) = self.canvas.pen(&pen) {
+                        stroke.line(&[a, b]);
+                    }
+                }
+            }
+            for (at, line) in label.rows(-1.) {
+                let mut at = self.view.pixel(add(at, shift));
+                let half = mul(v(paper_width(line, false, false) + 0.3, 1.25), height * 0.5);
+                let [a, b] = [sub(at, half), add(at, half)].map(pixel_point);
+                let row = tagRECT {
+                    left: a.x,
+                    top: a.y,
+                    right: b.x,
+                    bottom: b.y,
+                };
+                if !line.is_empty() {
+                    self.canvas.fill(row, behind);
+                }
+                // Text stands on its base line.
+                at.y += height * 0.35;
+                print_text(self.canvas, at, line, height, 0., ink);
+            }
+        }
+    }
+
     fn paint(
         &mut self,
         notes: PlanRef<'_>,
@@ -1198,7 +1298,7 @@ impl MarkCanvas<'_, '_> {
                 tool,
                 add(note.point(c"a"), shift),
                 add(note.point(c"b"), shift),
-                note.text(c"text"),
+                &note_shown(self.drawing, self.camera, note),
                 if selected { palette.line } else { ink },
             );
         }
@@ -1229,15 +1329,35 @@ pub unsafe extern "C" fn section_overlay() {
         return;
     }
     let lens = unsafe { PlanRef::from_raw(app().lens.get()) };
-    if !lens.has(c"section") {
-        return;
-    }
     let drawing = unsafe { PlanRef::from_raw(plan()) };
     let cam = saved_camera(drawing, lens);
-    let notes = if cam.is_null() { lens } else { cam }.field(c"notes");
+    let camera = if cam.is_null() { lens } else { cam };
+    // Only a view with a section line has notes, but any level view that is
+    // drawn to scale can have automatic labels.
+    let notes = if lens.has(c"section") {
+        camera.field(c"notes")
+    } else {
+        PlanRef::empty()
+    };
+    let yaw = app().yaw.get();
+    let axis = CutAxis::new(lens.field(c"section"), yaw);
+    // A preview of one object has no labels, and neither does a tilted view
+    // or a framing view, which leaves out walls and openings.
+    let flat = app().preview_hosts.get().is_null()
+        && app().view.get() != FRAME_VIEW
+        && fabs(app().pitch.get()) < 1e-3
+        && unsafe { orthographic_view() };
+    // The view shows labels from the start of the section line.
+    let shift = v(-dot(axis.origin, axis.along), 0.);
+    let labels = if flat && view_labels::shows_sight_labels(drawing) {
+        let taken = note_boxes(drawing, camera, notes, mul(shift, -1.));
+        unsafe { view_labels::live_labels(drawing, lens, axis.along, &taken) }
+    } else {
+        Rc::default()
+    };
     let printing = app().printing.get();
-    let preview = !printing && EDIT.with(|edit| matches!(edit.gesture.get(), Gesture::Line { .. }));
-    if notes.count() == 0 && !preview {
+    let preview = !printing && lens.has(c"section") && EDIT.with(|edit| matches!(edit.gesture.get(), Gesture::Line { .. }));
+    if notes.count() == 0 && labels.is_empty() && !preview {
         return;
     }
     let Some(mut surface) = MemorySurface::dib(width, height) else {
@@ -1257,8 +1377,11 @@ pub unsafe extern "C" fn section_overlay() {
         let mut marks = MarkCanvas {
             canvas: &mut canvas,
             drawing,
+            camera,
             view: SectionTransform::current(lens),
         };
+        let output = printing || app().image_output.get();
+        marks.labels(&labels, shift, palette, output);
         EDIT.with(|edit| marks.paint(notes, edit, printing, palette));
     }
     let mut bitmap = surface.finish();
@@ -1343,10 +1466,10 @@ mod tests {
             );
         }
         let notes = camera.view().field(c"notes");
-        assert_eq!(hit_note(notes, v(4.45, 17.5), 0.), Some(1));
-        assert_eq!(hit_note(notes, v(4.5, 17.5), 0.), None);
-        assert_eq!(hit_note(notes, v(0., 17.65), 0.), None);
-        assert_eq!(hit_note(notes, v(0., 10.), -1.), None);
+        assert_eq!(hit_note(notes, v(4.45, 17.5), 0., plain_note), Some(1));
+        assert_eq!(hit_note(notes, v(4.5, 17.5), 0., plain_note), None);
+        assert_eq!(hit_note(notes, v(0., 17.65), 0., plain_note), None);
+        assert_eq!(hit_note(notes, v(0., 10.), -1., plain_note), None);
     }
 
     #[test]

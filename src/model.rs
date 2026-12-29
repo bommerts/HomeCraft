@@ -628,6 +628,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
         true,
         old,
     );
+    construction::clean(PlanEdit::from_raw(p));
     normalize_openings(p, true);
     prune_roof_links(PlanEdit::from_raw(p));
     normalize_decks(p, true);
@@ -694,6 +695,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     );
     site_normalize(p, true);
     normalize_living_labels(&mut PlanEdit::from_raw(p));
+    view_labels::normalize_view_labels(PlanEdit::from_raw(p));
     settle_regions(PlanEdit::from_raw(p));
     prune_layers(PlanEdit::from_raw(p));
     return true;
@@ -1473,9 +1475,12 @@ fn display_field(key: &[u8]) -> bool {
     )
 }
 
-/// Fields that only affect sheets, so they carry no drawing stamp.
+/// Fields that only affect sheets and overlays, so they carry no drawing stamp.
 fn sheet_field(key: &[u8]) -> bool {
-    matches!(key, b"layout" | b"layoutImages" | b"drawingSheet")
+    matches!(
+        key,
+        b"layout" | b"layoutImages" | b"drawingSheet" | b"renovation" | b"renovationBase"
+    )
 }
 
 /// The step that `delta` leads to, if the history holds it.
@@ -2215,6 +2220,7 @@ unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
         false,
         false,
     );
+    construction::clean(PlanEdit::from_raw((*d).plan));
     normalize_openings((*d).plan, false);
     prune_roof_links(PlanEdit::from_raw((*d).plan));
     normalize_decks((*d).plan, false);

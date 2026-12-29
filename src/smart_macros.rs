@@ -8,13 +8,16 @@ use std::{
     rc::Rc,
 };
 
+pub(crate) mod browse;
 mod chief;
 mod evaluate;
+mod labels;
 mod language;
 mod objects;
 
 pub(crate) use chief::{translate, Translated};
-pub(crate) use objects::Session;
+pub(crate) use labels::{Labels, Subject, Template};
+pub(crate) use objects::{forget_facts, FactsMark, Session, View};
 
 use evaluate::{check, Fault};
 use language::MAX_SOURCE;
@@ -57,6 +60,7 @@ pub(crate) fn live_text<'a>(
         level,
         note,
         bound: if object.is_null() { bound } else { object },
+        fixed: None,
         session,
     };
     world.show(row.text(c"name"), row.text(c"value"))
@@ -65,10 +69,12 @@ pub(crate) fn live_text<'a>(
 /// A live macro in the text of a layout sheet. Other names are left alone.
 pub(crate) fn sheet_value(plan: PlanRef<'_>, name: &[u8]) -> Option<String> {
     let macros = plan.settings().field(c"textMacros");
-    let row = macros
-        .children()
-        .find(|m| m.text(c"name").to_bytes() == name)
-        .filter(|m| m.flag(LIVE))?;
+    let Some(row) = macros.children().find(|m| m.text(c"name").to_bytes() == name) else {
+        return construction::token_text(plan, name);
+    };
+    if !row.flag(LIVE) {
+        return None;
+    }
     let none = (PlanRef::empty(), PlanRef::empty());
     Some(live_text(plan, macros, c"", none, row, Session::new()))
 }
@@ -88,15 +94,15 @@ fn catalog<'a>() -> PlanRef<'a> {
     }
 }
 
-fn c_text(text: &str) -> CString {
+pub(crate) fn c_text(text: &str) -> CString {
     CString::new(text.replace('\0', "")).unwrap_or_default()
 }
 
-fn wide_text(text: &str) -> Vec<u16> {
+pub(crate) fn wide_text(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn clipped(text: &str, limit: usize) -> String {
+pub(crate) fn clipped(text: &str, limit: usize) -> String {
     let mut out: String = text
         .chars()
         .take(limit)
@@ -108,7 +114,7 @@ fn clipped(text: &str, limit: usize) -> String {
     out
 }
 
-fn lines(text: &str) -> Vec<u16> {
+pub(crate) fn lines(text: &str) -> Vec<u16> {
     wide_text(&text.replace('\r', "").replace('\n', "\r\n"))
 }
 
@@ -119,6 +125,10 @@ struct Picked {
     note: Option<CString>,
     /// Selected objects a macro can describe.
     objects: Vec<(CString, CString)>,
+    /// The object of an automatic label, by its collection and ID.
+    label: Option<(&'static CStr, CString)>,
+    /// The kind of drawing to preview for.
+    view: View,
 }
 
 impl Picked {
@@ -198,15 +208,21 @@ unsafe fn preview<T>(
     if level.is_empty() {
         level = plan.field(c"levels").at(app().level.get()).id();
     }
-    run(&World {
+    let mut world = World {
         plan,
         lib: catalog(),
         macros,
         level,
         note: sample.view(),
         bound,
-        session: Session::new(),
-    })
+        fixed: None,
+        session: Session::in_view(picked.view),
+    };
+    if let Some((group, id)) = &picked.label {
+        let row = plan.field(group).find_id(id);
+        world.fixed = (!row.is_null()).then(|| world.thing(group, row));
+    }
+    run(&world)
 }
 
 fn explained(world: &World<'_>, name: &CStr, source: &CStr) -> String {
@@ -218,12 +234,14 @@ fn explained(world: &World<'_>, name: &CStr, source: &CStr) -> String {
 }
 
 /// A short description such as "Wall: Interior 2x4".
+fn titled<'a>(world: &World<'a>, thing: &objects::Thing<'a>) -> String {
+    let name = world.display(thing).unwrap_or_default();
+    clipped(&format!("{}: {name}", thing.kind.label()), 90)
+}
+
 fn described(world: &World<'_>, target: PlanRef<'_>) -> String {
     match world.linked(target) {
-        Ok(thing) => {
-            let name = world.display(&thing).unwrap_or_default();
-            clipped(&format!("{}: {name}", thing.kind.label()), 90)
-        }
+        Ok(thing) => titled(world, &thing),
         Err(_) => "Deleted object".into(),
     }
 }
@@ -262,10 +280,7 @@ impl Manager {
                         described(world, row.field(OBJECT))
                     } else if !self.picked.objects.is_empty() || self.picked.note.is_some() {
                         match world.subject() {
-                            Ok(thing) => {
-                                let name = world.display(&thing).unwrap_or_default();
-                                clipped(&format!("{}: {name}", thing.kind.label()), 90)
-                            }
+                            Ok(thing) => titled(world, &thing),
                             Err(_) => "The selected text points to no object".into(),
                         }
                     } else {
@@ -417,9 +432,13 @@ impl Manager {
 }
 
 /// Functions offered in the editor, with the text each one inserts.
-const EXAMPLES: [(&str, &str); 27] = [
+const EXAMPLES: [(&str, &str); 28] = [
     ("\"Text #{width}\"", "Text with a value inside"),
     ("width == 36 ? \"yes\" : \"no\"", "One of two values"),
+    (
+        "view == \"section\" ? thickness : type",
+        "Different text in a plan, elevation or section",
+    ),
     ("try(room, \"-\")", "Another value when the first is not available"),
     ("round(area)", "Round to a whole number, in square feet for areas"),
     ("round(width, \"in\")", "Whole inches, without a unit"),
@@ -608,148 +627,13 @@ impl Editor {
             });
     }
 
-    /// Text for the expression, chosen from what the plan can show.
-    ///
-    /// # Safety
-    /// No view of the plan is held while a list is open.
-    unsafe fn choose_value(&self, window: DialogWindow<'_>) -> Option<String> {
-        let groups = [
-            (c"Object property", c"Size, framing, layers, room and more"),
-            (c"Schedule value", c"One row by its mark, or a count"),
-            (c"Project information", c"Client, address, designer and more"),
-            (c"Function", c"Rounding, units, text and choices"),
-            (c"Another macro", c"Use the value of a saved macro"),
-        ];
-        let choices = (0..)
-            .zip(groups)
-            .map(|(i, (title, hint))| ListChoice::new(title, hint, i, true))
-            .collect();
-        let group = unsafe { ask(window, wide_str!("Insert Value"), choices) }?;
-        match group {
-            0 => unsafe { self.choose_property(window) },
-            1 => unsafe { self.choose_schedule(window) },
-            2 => {
-                let (choices, names) = unsafe {
-                    preview(&self.picked, PlanRef::empty(), PlanRef::empty(), |world| {
-                        listed(world, Some(&world.project()), offered(Kind::Project))
-                    })
-                };
-                let i = unsafe { ask(window, wide_str!("Project Information"), choices) }?;
-                names.get(i).map(|name| format!("project.{name}"))
-            }
-            3 => {
-                let choices = (0..)
-                    .zip(EXAMPLES)
-                    .map(|(i, (example, hint))| {
-                        ListChoice::new(&c_text(example), &c_text(hint), i, true)
-                    })
-                    .collect();
-                let i = unsafe { ask(window, wide_str!("Insert Function"), choices) }?;
-                EXAMPLES.get(i).map(|(example, _)| (*example).to_owned())
-            }
-            _ => {
-                let own = self.draft.index;
-                let macros = self.book.macros.view();
-                let mut names = Vec::new();
-                let mut choices = Vec::new();
-                for (i, row) in macros.children().enumerate() {
-                    let name = row.text(c"name");
-                    if own == Some(i as i32) || !valid_macro_name(name.to_bytes()) {
-                        continue;
-                    }
-                    let hint = clipped(&row.text(c"value").to_string_lossy(), 90);
-                    choices.push(ListChoice::new(name, &c_text(&hint), names.len() as i32, true));
-                    names.push(name.to_string_lossy().into_owned());
-                }
-                if names.is_empty() {
-                    unsafe { notice(wide_ptr!("This plan has no other macros yet.")) };
-                    return None;
-                }
-                let i = unsafe { ask(window, wide_str!("Insert Macro"), choices) }?;
-                names.get(i).map(|name| format!("%{name}%"))
-            }
+    fn chooser(&self) -> Chooser<'_> {
+        Chooser {
+            picked: &self.picked,
+            macros: self.book.macros.view(),
+            target: self.target(),
+            own: self.draft.index,
         }
-    }
-
-    /// # Safety
-    /// No view of the plan is held while the list is open.
-    unsafe fn choose_property(&self, window: DialogWindow<'_>) -> Option<String> {
-        // SAFETY: every label is owned before the list opens.
-        let (choices, names) = unsafe {
-            preview(
-                &self.picked,
-                self.book.macros.view(),
-                self.target(),
-                |world| match world.subject() {
-                    Ok(thing) => listed(world, Some(&thing), offered(thing.kind)),
-                    Err(_) => listed(
-                        world,
-                        None,
-                        PROPERTIES.iter().filter(|p| {
-                            !offered(Kind::Project).any(|q| q == *p) || p.name == "name"
-                        }),
-                    ),
-                },
-            )
-        };
-        let i = unsafe { ask(window, wide_str!("Object Property"), choices) }?;
-        names.get(i).map(|&name| {
-            // A list needs to say how its items are joined.
-            if name == "layers" {
-                "join(layers, \"\\n\", \"- \")".to_owned()
-            } else {
-                name.to_owned()
-            }
-        })
-    }
-
-    /// # Safety
-    /// No view of the plan is held while a list is open.
-    unsafe fn choose_schedule(&self, window: DialogWindow<'_>) -> Option<String> {
-        let none = PlanRef::empty();
-        // SAFETY: every label is owned before each list opens.
-        let choices = unsafe {
-            preview(&self.picked, none, none, |world| {
-                (0..)
-                    .zip(SCHEDULES)
-                    .map(|(i, (_, key, label))| {
-                        let rows = world.rows(key).unwrap_or(0.);
-                        let hint = format!("{rows} {}", if rows == 1. { "row" } else { "rows" });
-                        ListChoice::new(&c_text(label), &c_text(&hint), i, true)
-                    })
-                    .collect()
-            })
-        };
-        let i = unsafe { ask(window, wide_str!("Schedule"), choices) }?;
-        let (short, key, _) = *SCHEDULES.get(i)?;
-        let marks = unsafe { preview(&self.picked, none, none, |world| world.marks(key)) };
-        let mut choices = vec![ListChoice::new(
-            c"How many",
-            c"The total quantity in this schedule",
-            0,
-            true,
-        )];
-        for (value, (mark, hint)) in (1..).zip(&marks) {
-            let hint = clipped(hint, 90);
-            choices.push(ListChoice::new(&c_text(mark), &c_text(&hint), value, true));
-        }
-        let i = unsafe { ask(window, wide_str!("Schedule Row"), choices) }?;
-        let Some((mark, _)) = i.checked_sub(1).and_then(|i| marks.get(i)) else {
-            return Some(format!("count(\"{short}\")"));
-        };
-        let columns = unsafe {
-            preview(&self.picked, none, none, |world| world.columns(key, mark))
-        };
-        let choices = (0..)
-            .zip(&columns)
-            .map(|(i, (name, value))| {
-                ListChoice::new(&c_text(name), &c_text(&clipped(value, 90)), i, true)
-            })
-            .collect();
-        let i = unsafe { ask(window, wide_str!("Schedule Value"), choices) }?;
-        let (column, _) = columns.get(i)?;
-        let mark = language::Expr::text(mark.as_str()).source();
-        Some(format!("schedule(\"{short}\", {mark}).{column}"))
     }
 
     /// # Safety
@@ -782,7 +666,7 @@ impl Editor {
             // Show the result as the expression is typed.
             16 if code == 0x300 => unsafe { self.refresh(window) },
             15 => {
-                if let Some(text) = unsafe { self.choose_value(window) } {
+                if let Some(text) = unsafe { self.chooser().choose_value(window) } {
                     if window.is_live() {
                         window.focus_edit(16, false);
                         unsafe {
@@ -802,6 +686,191 @@ impl Editor {
         }
         1
     }
+}
+
+/// Chooses text for an expression from what the plan can show.
+struct Chooser<'c> {
+    picked: &'c Picked,
+    /// Owned by the open form, never part of the plan itself.
+    macros: PlanRef<'c>,
+    target: PlanRef<'c>,
+    /// The macro being edited, which cannot use itself.
+    own: Option<i32>,
+}
+
+impl Chooser<'_> {
+    /// Text for the expression, chosen from what the plan can show.
+    ///
+    /// # Safety
+    /// No view of the plan is held while a list is open.
+    unsafe fn choose_value(&self, window: DialogWindow<'_>) -> Option<String> {
+        let groups = [
+            (c"Object property", c"Size, framing, layers, room and more"),
+            (c"Schedule value", c"One row by its mark, or a count"),
+            (c"Project information", c"Client, address, designer and more"),
+            (c"Function", c"Rounding, units, text and choices"),
+            (c"Another macro", c"Use the value of a saved macro"),
+        ];
+        let choices = (0..)
+            .zip(groups)
+            .map(|(i, (title, hint))| ListChoice::new(title, hint, i, true))
+            .collect();
+        let group = unsafe { ask(window, wide_str!("Insert Value"), choices) }?;
+        match group {
+            0 => unsafe { self.choose_property(window) },
+            1 => unsafe { self.choose_schedule(window) },
+            2 => {
+                let (choices, names) = unsafe {
+                    preview(self.picked, PlanRef::empty(), PlanRef::empty(), |world| {
+                        listed(world, Some(&world.project()), offered(Kind::Project))
+                    })
+                };
+                let i = unsafe { ask(window, wide_str!("Project Information"), choices) }?;
+                names.get(i).map(|name| format!("project.{name}"))
+            }
+            3 => {
+                let choices = (0..)
+                    .zip(EXAMPLES)
+                    .map(|(i, (example, hint))| {
+                        ListChoice::new(&c_text(example), &c_text(hint), i, true)
+                    })
+                    .collect();
+                let i = unsafe { ask(window, wide_str!("Insert Function"), choices) }?;
+                EXAMPLES.get(i).map(|(example, _)| (*example).to_owned())
+            }
+            _ => {
+                let mut names = Vec::new();
+                let mut choices = Vec::new();
+                for (i, row) in self.macros.children().enumerate() {
+                    let name = row.text(c"name");
+                    if self.own == Some(i as i32) || !valid_macro_name(name.to_bytes()) {
+                        continue;
+                    }
+                    let hint = clipped(&row.text(c"value").to_string_lossy(), 90);
+                    choices.push(ListChoice::new(name, &c_text(&hint), names.len() as i32, true));
+                    names.push(name.to_string_lossy().into_owned());
+                }
+                if names.is_empty() {
+                    unsafe { notice(wide_ptr!("This plan has no other macros yet.")) };
+                    return None;
+                }
+                let i = unsafe { ask(window, wide_str!("Insert Macro"), choices) }?;
+                names.get(i).map(|name| format!("%{name}%"))
+            }
+        }
+    }
+
+    /// # Safety
+    /// No view of the plan is held while the list is open.
+    unsafe fn choose_property(&self, window: DialogWindow<'_>) -> Option<String> {
+        // SAFETY: every label is owned before the list opens.
+        let (choices, names) = unsafe {
+            preview(
+                self.picked,
+                self.macros,
+                self.target,
+                |world| match world.subject() {
+                    Ok(thing) => listed(world, Some(&thing), offered(thing.kind)),
+                    Err(_) => listed(
+                        world,
+                        None,
+                        PROPERTIES.iter().filter(|p| {
+                            !offered(Kind::Project).any(|q| q == *p) || p.name == "name"
+                        }),
+                    ),
+                },
+            )
+        };
+        let i = unsafe { ask(window, wide_str!("Object Property"), choices) }?;
+        names.get(i).map(|&name| {
+            // A list needs to say how its items are joined.
+            if name == "layers" {
+                "join(layers, \"\\n\", \"- \")".to_owned()
+            } else {
+                name.to_owned()
+            }
+        })
+    }
+
+    /// # Safety
+    /// No view of the plan is held while a list is open.
+    unsafe fn choose_schedule(&self, window: DialogWindow<'_>) -> Option<String> {
+        let none = PlanRef::empty();
+        // SAFETY: every label is owned before each list opens.
+        let choices = unsafe {
+            preview(self.picked, none, none, |world| {
+                (0..)
+                    .zip(SCHEDULES)
+                    .map(|(i, (_, key, label))| {
+                        let rows = world.rows(key).unwrap_or(0.);
+                        let hint = format!("{rows} {}", if rows == 1. { "row" } else { "rows" });
+                        ListChoice::new(&c_text(label), &c_text(&hint), i, true)
+                    })
+                    .collect()
+            })
+        };
+        let i = unsafe { ask(window, wide_str!("Schedule"), choices) }?;
+        let (short, key, _) = *SCHEDULES.get(i)?;
+        let marks = unsafe { preview(self.picked, none, none, |world| world.marks(key)) };
+        let mut choices = vec![ListChoice::new(
+            c"How many",
+            c"The total quantity in this schedule",
+            0,
+            true,
+        )];
+        for (value, (mark, hint)) in (1..).zip(&marks) {
+            let hint = clipped(hint, 90);
+            choices.push(ListChoice::new(&c_text(mark), &c_text(&hint), value, true));
+        }
+        let i = unsafe { ask(window, wide_str!("Schedule Row"), choices) }?;
+        let Some((mark, _)) = i.checked_sub(1).and_then(|i| marks.get(i)) else {
+            return Some(format!("count(\"{short}\")"));
+        };
+        let columns = unsafe {
+            preview(self.picked, none, none, |world| world.columns(key, mark))
+        };
+        let choices = (0..)
+            .zip(&columns)
+            .map(|(i, (name, value))| {
+                ListChoice::new(&c_text(name), &c_text(&clipped(value, 90)), i, true)
+            })
+            .collect();
+        let i = unsafe { ask(window, wide_str!("Schedule Value"), choices) }?;
+        let (column, _) = columns.get(i)?;
+        let mark = language::Expr::text(mark.as_str()).source();
+        Some(format!("schedule(\"{short}\", {mark}).{column}"))
+    }
+}
+
+/// Choose a value for the template of an automatic label. `label` is the
+/// object shown in the preview, by its collection and ID.
+///
+/// # Safety
+/// The window is an open form on the editor thread, and no view of the plan
+/// is held.
+pub(crate) unsafe fn insert_value(
+    window: DialogWindow<'_>,
+    label: Option<(&'static CStr, CString)>,
+    view: View,
+) -> Option<String> {
+    // SAFETY: the copy is complete before a list opens.
+    let macros = unsafe { PlanRef::from_raw(plan()) }
+        .settings()
+        .field(c"textMacros")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_array);
+    let picked = Picked {
+        label,
+        view,
+        ..Default::default()
+    };
+    let chooser = Chooser {
+        picked: &picked,
+        macros: macros.view(),
+        target: PlanRef::empty(),
+        own: None,
+    };
+    unsafe { chooser.choose_value(window) }
 }
 
 /// # Safety

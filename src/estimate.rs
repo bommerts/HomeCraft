@@ -966,6 +966,9 @@ fn wall_quantities(
         let thick = std::ffi::CString::new(measurement_text(thickness, INCHES, 16, -1).as_bytes())
             .unwrap_or_default();
         let size = decimal_key(thickness);
+        let part = construction::wall_part(plan, ty, layer);
+        let own = part.as_ref().filter(|p| p.priced);
+        let sheathing = matches!(material.to_bytes(), b"osb" | b"plywood");
         let mut add =
             |category: &CStr, code: &[&CStr], desc: &[&CStr], amount: f64, unit: &CStr| {
                 let code = bounded_label(code, 511);
@@ -976,7 +979,18 @@ fn wall_quantities(
                     row.set_flag(c"wallArea", true);
                 }
             };
-        if layer.is(c"role", c"framing") {
+        if sheathing
+            && !layer.is(c"role", c"framing")
+            && !layer.flag(c"insulation")
+            && (i as f64) < ty.num(c"main")
+            && layers.children().take(i as usize).any(veneer)
+            && !layers.children().any(|l| l.is(c"material", c"house-wrap"))
+        {
+            add(c"Siding", &[c"house-wrap"], &[c"House wrap"], 0.25, c"sf");
+        }
+        if let Some(part) = own {
+            assembly_wall_row(rows, part, wall, area);
+        } else if layer.is(c"role", c"framing") {
             if !layer.flag(c"insulation") {
                 return;
             }
@@ -1017,7 +1031,7 @@ fn wall_quantities(
                 16.0,
                 c"ea",
             );
-        } else if matches!(material.to_bytes(), b"osb" | b"plywood") {
+        } else if sheathing {
             let (label, cost) = if material == c"osb" {
                 (c"OSB", 22.0)
             } else {
@@ -1030,12 +1044,6 @@ fn wall_quantities(
                 cost,
                 c"ea",
             );
-            if (i as f64) < ty.num(c"main")
-                && layers.children().take(i as usize).any(veneer)
-                && !layers.children().any(|l| l.is(c"material", c"house-wrap"))
-            {
-                add(c"Siding", &[c"house-wrap"], &[c"House wrap"], 0.25, c"sf");
-            }
         } else if material == c"house-wrap" {
             add(c"Siding", &[c"house-wrap"], &[c"House wrap"], 0.25, c"sf");
         } else if code_prefix(material, c"concrete") {
@@ -1083,9 +1091,24 @@ fn wall_quantities(
                     cost,
                     c"sf",
                 );
+            } else if let Some(part) = &part {
+                assembly_wall_row(rows, part, wall, area);
             }
         }
     });
+}
+
+/// A layer that only its construction assembly prices or names.
+fn assembly_wall_row(
+    rows: &mut PlanEdit<'_>,
+    part: &construction::Part,
+    wall: PlanRef<'_>,
+    area: f64,
+) {
+    if let Some(mut row) = part.add(rows, area) {
+        reference_item(&mut row, wall);
+        row.set_flag(c"wallArea", true);
+    }
 }
 
 fn finish_wall_counts(mut rows: PlanEdit<'_>) {
@@ -3403,6 +3426,32 @@ fn mapped_category(category: &CStr, code: &CStr) -> &'static CStr {
     CATEGORIES[category_index(category)]
 }
 
+/// The price source of a line that someone else supplies.
+pub(crate) const BY_OTHERS: &CStr = c"By others";
+pub(crate) const NOT_PRICED: &CStr = c"notPriced";
+
+/// Someone marked this line as not priced here. A price of its own wins.
+pub(crate) fn by_others(entry: PlanRef<'_>) -> bool {
+    entry.flag(NOT_PRICED) && !entry.has(c"unitCost")
+}
+
+/// Repeats a unit price that came from the built-in list, which is a
+/// planning allowance and not a quote. It lapses when the price changes.
+pub(crate) const ALLOWANCE: &CStr = c"allowance";
+
+/// A price that repeats a built-in planning number.
+pub(crate) fn is_allowance(entry: PlanRef<'_>) -> bool {
+    entry.has(ALLOWANCE) && entry.num(ALLOWANCE) == entry.num(c"unitCost")
+}
+
+/// Whether the price of a calculated line is a built-in planning number. An
+/// assembly layer has a price only if the user typed one.
+pub(crate) fn planning_price(row: PlanRef<'_>) -> bool {
+    row.is(c"source", c"Built-in")
+        || (row.is(c"source", c"Item") && !code_prefix(row.text(c"code"), c"assembly-"))
+        || is_allowance(row)
+}
+
 struct PriceBooks<'a> {
     settings: PlanRef<'a>,
     local: PlanRef<'a>,
@@ -3453,7 +3502,26 @@ impl<'a> PriceBooks<'a> {
             lookup_price(self.built_in, code, Some((unit, item.text(c"description"))))
         };
         let priced = |entry: PlanRef<'_>| entry.number(c"unitCost", f64::NAN).is_finite();
-        let source = if manual && item.has(c"importFile") {
+        let own = if manual {
+            self.manual.at(item.num(c"manualIndex") as i32)
+        } else {
+            local.exact
+        };
+        let others = by_others(own);
+        // An assembly layer can name a price kept under another code.
+        let links = [
+            (self.local, c"Plan"),
+            (self.master, c"Master"),
+            (self.built_in, c"Built-in"),
+        ];
+        let named = links
+            .into_iter()
+            .map(|(book, source)| (construction::price_link(book, item), source))
+            .find(|(entry, _)| !manual && !priced(item) && !entry.is_null());
+        let base = named.map_or(base, |(entry, _)| entry);
+        let source = if others {
+            BY_OTHERS
+        } else if manual && item.has(c"importFile") {
             c"Imported"
         } else if manual {
             c"Manual"
@@ -3463,6 +3531,8 @@ impl<'a> PriceBooks<'a> {
             c"Master"
         } else if priced(item) {
             c"Item"
+        } else if let Some((_, source)) = named {
+            source
         } else if !base.is_null() {
             c"Built-in"
         } else {
@@ -3491,11 +3561,19 @@ impl<'a> PriceBooks<'a> {
                 base.num(key)
             };
             let fallback = row.view().number(key, initial);
-            let value = local.rate.number(key, shared.rate.number(key, fallback));
+            let value = if others && !manual && key != c"waste" {
+                local.exact.num(key)
+            } else {
+                local.rate.number(key, shared.rate.number(key, fallback))
+            };
             row.set_number(key, value);
+        }
+        if is_allowance(own) {
+            row.set_number(ALLOWANCE, own.num(ALLOWANCE));
         }
         if source == c"Missing"
             || (manual
+                && !others
                 && !self
                     .manual
                     .at(row.view().num(c"manualIndex") as i32)
@@ -3787,7 +3865,8 @@ fn frame_costs(
         limited |= floor_totals(&mut rows, orders.view())
     }
     let levels = plan.field(c"levels");
-    let areas = if let Some(id) = level {
+    let replaced = construction::add_structure(&mut rows, plan, level, f.areas());
+    let mut areas = if let Some(id) = level {
         levels
             .children()
             .zip(f.areas())
@@ -3796,6 +3875,12 @@ fn frame_costs(
     } else {
         f.total()
     };
+    for (i, (floor, done)) in f.areas().iter().zip(&replaced).enumerate() {
+        if level.is_none_or(|id| levels.at(i as i32).id() == id) {
+            areas.subfloor -= if done[0] { floor.subfloor } else { 0. };
+            areas.sheathing -= if done[1] { floor.sheathing } else { 0. };
+        }
+    }
     for (roof, area) in [
         (false, areas.subfloor / 144.),
         (true, areas.sheathing / 144.),
@@ -3806,8 +3891,9 @@ fn frame_costs(
         let qty = if !roof && split && levels.count() <= f.areas().len() as i32 {
             f.areas()
                 .iter()
-                .filter(|floor| floor.subfloor > 144.)
-                .map(|floor| ceil((floor.subfloor / 144.) * 1.08 / 32.))
+                .zip(&replaced)
+                .filter(|(floor, done)| floor.subfloor > 144. && !done[0])
+                .map(|(floor, _)| ceil((floor.subfloor / 144.) * 1.08 / 32.))
                 .sum()
         } else {
             ceil((area * if roof { 1.1 } else { 1.08 }) / 32.)
@@ -4059,6 +4145,12 @@ impl FinishRooms {
                 continue;
             };
             row.set_text(c"notes", line.text(c"notes"));
+            if line.has(c"priceCode") {
+                row.copy_field(line, c"priceCode");
+            }
+            if !line.has(c"unitCost") {
+                row.unset(c"unitCost");
+            }
             for tag in drawing
                 .field(c"roomTags")
                 .children()
@@ -5032,7 +5124,8 @@ fn report_copy(plan: PlanRef<'_>, source: PlanRef<'_>) -> Option<json::Owned> {
         }
         let mut row = saved.duplicate()?;
         row.edit().set_text(c"description", saved.text(c"item"));
-        row.edit().set_text(c"source", c"Report");
+        let source = if by_others(saved) { BY_OTHERS } else { c"Report" };
+        row.edit().set_text(c"source", source);
         row.edit().set_number(c"reportIndex", i as f64);
         price_row(&mut row.edit());
         if !rows.edit().append_owned(row) {
@@ -5781,6 +5874,44 @@ mod amount_tests {
             assert_eq!(row.text(c"label"), c"North");
             assert_eq!(row.field(c"refs").at(0).as_text(), c"w");
         }
+        // An assembly adds only what nothing counted, and a layer with its own
+        // price takes the place of the usual row.
+        let mut linked = plan;
+        let mut edit = linked.edit();
+        let mut list = edit.ensure_array(c"assemblies");
+        let mut row = list.append_object();
+        for (key, value) in [(c"id", c"a"), (c"kind", c"wall"), (c"mark", c"W1"), (c"typeId", c"type")] {
+            row.set_text(key, value);
+        }
+        let mut types = edit.field(c"wallTypes");
+        let mut kind = types.at(0);
+        let mut layers = kind.field(c"layers");
+        layers.at(3).set_text(c"id", c"board");
+        layers.at(3).set_number(c"unitCost", 0.9);
+        let mut film = layers.append_object();
+        film.set_text(c"id", c"film");
+        film.set_text(c"name", c"Vapor barrier");
+        film.set_text(c"material", c"plastic");
+        film.set_number(c"thickness", 0.);
+        let p = linked.view();
+        let walls = p.field(c"walls");
+        let mut table = json::Owned::empty_object();
+        wall_quantities(
+            &mut table.edit(),
+            PlanRef::empty(),
+            p,
+            p,
+            WallSet::all(walls),
+            walls.at(0),
+        );
+        finish_wall_counts(table.edit());
+        let rows = table.view();
+        assert_eq!(rows.count(), 6);
+        assert!(rows.field(c"drywall-0.5").is_null());
+        let board = rows.field(c"assembly-a-board");
+        assert_eq!((board.num(c"qty"), board.num(c"unitCost")), (80., 0.9));
+        assert_eq!(rows.field(c"assembly-a-film").num(c"qty"), 80.);
+        assert_eq!(rows.field(c"wall-insulation-2x6").num(c"qty"), 80.);
         assert!(!code_prefix(c"brickwork", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick"));
         assert!(code_prefix(c"Brick:finish", c"brick:"));
@@ -5958,6 +6089,29 @@ mod order_tests {
         assert_eq!(price.num(c"extra"), 3.);
         assert_eq!(price.num(c"subtotal"), 35.);
         assert_eq!(mapped_category(c"Framing", c"joist-pt/24"), c"Framing");
+    }
+
+    #[test]
+    fn lines_by_others_have_no_item_price_until_they_get_their_own() {
+        let price = |plan: &str, row: &str| {
+            let (plan, mut row) = (tree(plan), tree(row));
+            let library = tree(r#"{"prices":[{"code":"lamp","unit":"ea","unitCost":50,"labor":20}]}"#);
+            let prefs = tree(r#"{"estimatingMasterList":{"lamp":{"unitCost":60,"labor":9}}}"#);
+            PriceBooks::new(plan.view(), library.view(), prefs.view(), false).price(row.edit());
+            row
+        };
+        const LAMP: &str = r#"{"code":"lamp","unit":"ea","qty":2}"#;
+        let row = price(r#"{"costs":{"lamp":{"notPriced":true,"labor":5}}}"#, LAMP);
+        assert!(row.view().is(c"source", BY_OTHERS) && !row.view().has(c"missing"));
+        // Work entered for this plan still counts.
+        assert_eq!(row.view().num(c"subtotal"), 10.);
+        let row = price(r#"{"costs":{"lamp":{"notPriced":true,"unitCost":7}}}"#, LAMP);
+        assert!(row.view().is(c"source", c"Plan"));
+        assert_eq!(row.view().num(c"unitCost"), 7.);
+        let rows = r#"{"materialsListRows":[{"qty":2,"notPriced":true},{"qty":2}]}"#;
+        let row = price(rows, r#"{"manualIndex":0,"qty":2,"notPriced":true}"#);
+        assert!(row.view().is(c"source", BY_OTHERS) && !row.view().has(c"missing"));
+        assert!(price(rows, r#"{"manualIndex":1,"qty":2}"#).view().flag(c"missing"));
     }
 
     #[test]

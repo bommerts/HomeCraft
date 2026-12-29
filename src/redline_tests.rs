@@ -471,3 +471,434 @@ fn wall_ends_come_from_the_chosen_floor() {
     assert_eq!(ends.len(), 2);
     assert!(close(ends[0], v(1., 2.)) && close(ends[1], v(3., 4.)));
 }
+
+// Tasks
+
+/// Build a PDF from annotations and list it.
+fn listed(notes: &[&str]) -> json::Owned {
+    let mut list = json::Owned::empty_object();
+    add(&mut list, "a.pdf", &page_of(notes));
+    list
+}
+
+fn page_of(notes: &[&str]) -> Vec<u8> {
+    one_page("/MediaBox[0 0 1000 1000]", notes).table()
+}
+
+fn first_file(list: &json::Owned) -> PlanRef<'_> {
+    list.view().field(c"files").at(0)
+}
+
+/// The numbers of the markups in each task.
+fn groups(list: &json::Owned) -> Vec<Vec<i32>> {
+    let file = first_file(list);
+    let number = |r: &PlanRef<'_>| r.num(c"no") as i32;
+    tasks::tasks(file)
+        .iter()
+        .map(|t| t.rows(file).iter().map(number).collect())
+        .collect()
+}
+
+fn edit_file(list: &mut json::Owned, edit: impl FnOnce(&mut PlanEdit<'_>, Vec<Task>)) {
+    let tasks = tasks::tasks(first_file(list));
+    edit(&mut list.edit().into_field(c"files").into_at(0), tasks);
+}
+
+fn ink(name: &str, x: i32, y: i32, more: &str) -> String {
+    format!(
+        "/Subtype/Ink/NM({name})/C[1 0 0]/InkList[[{x} {y} {} {}]]/Rect[0 0 9 9]{more}",
+        x + 20,
+        y + 10
+    )
+}
+
+#[test]
+fn nearby_markups_and_arrow_targets_become_tasks() {
+    let notes = [
+        ink("a", 100, 800, "/M(D:20260203101000)"),
+        ink("b", 125, 800, "/M(D:20260203101100)"),
+        ink("far", 700, 200, "/M(D:20260203101200)"),
+        // Points at a box 40 units past its head, and starts at the ink.
+        "/Subtype/Line/NM(arrow)/C[1 0 0]/L[150 805 300 805]/LE[/None/OpenArrow]/Rect[0 0 9 9]".into(),
+        "/Subtype/Square/NM(box)/C[1 0 0]/Rect[340 780 400 830]".into(),
+        // Another color and another reviewer, a little away from the first.
+        ink("c", 100, 770, "/T(Other)/C[0 0 1]"),
+    ];
+    let notes: Vec<_> = notes.iter().map(String::as_str).collect();
+    let list = listed(&notes);
+    assert_eq!(groups(&list), [vec![1, 2, 4, 5], vec![3], vec![6]]);
+    let file = first_file(&list);
+    let tasks = tasks::tasks(file);
+    assert_eq!(
+        tasks[0].title(file),
+        "2 ink strokes, an arrow and a rectangle near the upper left"
+    );
+    assert_eq!(tasks[1].title(file), "An ink stroke near the lower right");
+    // Nothing is stored for suggestions, and the order in the file and of
+    // the stored rows does not matter.
+    assert!(marks(&list).iter().all(|m| m.field(c"task").is_null()));
+    let mut turned = list.view().duplicate().unwrap();
+    turned.edit().into_field(c"files").into_at(0).into_field(c"marks").reverse_rows();
+    assert_eq!(groups(&turned), groups(&list));
+}
+
+#[test]
+fn groups_follow_the_page_size_and_do_not_chain_across_it() {
+    let row: Vec<_> = (0..24).map(|i| ink(&i.to_string(), i * 35, 500, "")).collect();
+    let row: Vec<_> = row.iter().map(String::as_str).collect();
+    let list = listed(&row);
+    let found = groups(&list);
+    assert!(found.len() >= 3 && found.iter().all(|g| g.len() > 1), "{found:?}");
+    // The same gap is large on a small page.
+    let mut list = json::Owned::empty_object();
+    let small = one_page("/MediaBox[0 0 300 300]", &row[..4]).table();
+    add(&mut list, "a.pdf", &small);
+    assert_eq!(groups(&list).len(), 4);
+    // Large frames do not claim what is inside, but touching lines join.
+    let list = listed(&[
+        "/Subtype/Square/NM(frame)/Rect[10 10 990 990]",
+        &ink("in", 500, 500, ""),
+        "/Subtype/Circle/NM(ring)/Rect[480 480 560 560]",
+    ]);
+    assert_eq!(groups(&list), [vec![1], vec![2, 3]]);
+}
+
+#[test]
+fn titles_use_the_written_comment() {
+    let long = "word ".repeat(60);
+    let text = |name: &str, y: i32, words: &str| {
+        format!("/Subtype/FreeText/NM({name})/DA(1 0 0 rg /Helv 12 Tf)/Contents({words})/Rect[100 {y} 200 {}]", y + 30)
+    };
+    let list = listed(&[
+        &text("a", 500, "Move  this\\nwall"),
+        &text("b", 470, "See note"),
+        &text("c", 100, &long),
+    ]);
+    let file = first_file(&list);
+    let tasks = tasks::tasks(file);
+    assert_eq!(tasks[0].title(file), "Move this wall / See note");
+    let title = tasks[1].title(file);
+    assert!(title.ends_with("...") && title.chars().count() <= tasks::TITLE_LIMIT);
+}
+
+#[test]
+fn tasks_merge_split_rename_and_return_to_suggestions() {
+    let mut list = listed(&[
+        &ink("a", 100, 800, ""),
+        &ink("b", 110, 805, ""),
+        &ink("c", 700, 200, ""),
+        &ink("d", 400, 400, ""),
+    ]);
+    assert_eq!(groups(&list), [vec![1, 2], vec![3], vec![4]]);
+    edit_file(&mut list, |file, t| {
+        tasks::describe_task(file, &t[1], Some("Stairs"), Some("Own note"));
+    });
+    assert!(mark_named(&list, c"c").is(c"note", c"Own note"));
+    edit_file(&mut list, |file, t| tasks::merge(file, &t[0], &t[1]));
+    assert_eq!(groups(&list), [vec![1, 2, 3], vec![4]]);
+    let file = first_file(&list);
+    assert_eq!(tasks::tasks(file)[0].title(file), "Stairs");
+    assert_eq!(file.field(c"tasks").count(), 1);
+    edit_file(&mut list, |file, t| {
+        tasks::describe_task(file, &t[0], None, Some("For all"));
+    });
+    // The words stay with the markups that stay.
+    edit_file(&mut list, |file, t| tasks::split(file, &t[0], &[0]));
+    assert_eq!(groups(&list), [vec![1], vec![2, 3], vec![4]]);
+    let file = first_file(&list);
+    let found = tasks::tasks(file);
+    assert_eq!((found[1].title(file), found[1].note(file)), ("Stairs".into(), "For all".into()));
+    assert_ne!(found[0].title(file), "Stairs");
+    // All or none is not a split.
+    let before = groups(&list);
+    edit_file(&mut list, |file, t| {
+        tasks::split(file, &t[1], &[]);
+        tasks::split(file, &t[1], &[1, 2]);
+    });
+    assert_eq!(groups(&list), before);
+    // A title that says the same as the suggestion is not stored.
+    edit_file(&mut list, |file, t| {
+        let same = t[1].suggested_title(file.view());
+        tasks::describe_task(file, &t[1], Some(&same), Some(""));
+    });
+    assert!(first_file(&list).field(c"tasks").is_null());
+    edit_file(&mut list, |file, _| tasks::suggest_again(file, 0));
+    assert_eq!(groups(&list), [vec![1, 2], vec![3], vec![4]]);
+    assert!(marks(&list).iter().all(|m| m.field(c"task").is_null()));
+}
+
+#[test]
+fn task_status_sums_up_its_markups() {
+    let mut list = listed(&[&ink("a", 100, 800, ""), &ink("b", 110, 805, "")]);
+    let mut set = |at: i32, status: Status| {
+        let files = list.edit().into_field(c"files");
+        set_status(files.into_at(0).into_field(c"marks").into_at(at), status, "2026-01-02");
+        let file = first_file(&list);
+        let task = &tasks::tasks(file)[0];
+        (task.status(file), task.common_status(file), task.status_text(file))
+    };
+    let (status, common, text) = set(0, Status::Done);
+    assert!(status == Status::Progress && common.is_none());
+    assert_eq!(text, "In progress (1 of 2 finished)");
+    assert_eq!(set(1, Status::WontFix).0, Status::Done);
+    assert_eq!(set(1, Status::Done).1, Some(Status::Done));
+}
+
+#[test]
+fn a_newer_pdf_keeps_groups_and_their_words() {
+    let first = [
+        ink("a", 100, 800, ""),
+        ink("b", 145, 800, ""),
+        ink("c", 700, 200, ""),
+        ink("d", 600, 600, ""),
+        ink("e", 300, 300, ""),
+        ink("f", 305, 305, ""),
+        ink("g", 850, 850, ""),
+    ];
+    let refs = |notes: &[String]| page_of(&notes.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut list = json::Owned::empty_object();
+    add(&mut list, "a.pdf", &refs(&first));
+    assert_eq!(groups(&list), [vec![1], vec![2], vec![3], vec![4], vec![5, 6], vec![7]]);
+    edit_file(&mut list, |file, t| {
+        tasks::merge(file, &t[2], &t[3]);
+    });
+    edit_file(&mut list, |file, t| {
+        let joined = t.iter().find(|t| t.no == 3).unwrap();
+        tasks::describe_task(file, joined, Some("Beam"), Some("Ask first"));
+    });
+    // One finished markup of a suggested group.
+    let files = list.edit().into_field(c"files");
+    set_status(files.into_at(0).into_field(c"marks").into_at(4), Status::Done, "2026-01-02");
+
+    // The same file: recognized, with nothing regrouped.
+    let before = groups(&list);
+    let again = add(&mut list, "b.pdf", &refs(&first));
+    assert_eq!((again.new_file, again.same, again.added), (false, 7, 0));
+    assert_eq!(groups(&list), before);
+
+    // New ink between "a" and "b" would join them, more is beside the
+    // finished task, and a third belongs with "g". "c" is gone.
+    let mut second = first.to_vec();
+    second.remove(2);
+    second.extend([
+        ink("between", 122, 800, ""),
+        ink("beside", 310, 310, ""),
+        ink("more", 855, 855, ""),
+    ]);
+    let next = add(&mut list, "a2.pdf", &refs(&second));
+    assert_eq!((next.added, next.removed), (3, 1));
+    let found = groups(&list);
+    assert_eq!(
+        found,
+        [vec![1], vec![2], vec![3, 4], vec![5, 6], vec![7, 10], vec![8], vec![9]]
+    );
+    assert!(mark_named(&list, c"c").flag(c"gone"));
+    let file = first_file(&list);
+    let task = &tasks::tasks(file)[2];
+    assert_eq!((task.title(file), task.note(file)), ("Beam".into(), "Ask first".into()));
+    // Reading it again settles on the same groups.
+    add(&mut list, "a2.pdf", &refs(&second));
+    assert_eq!(groups(&list), found);
+}
+
+#[test]
+fn a_task_that_moves_to_two_pages_becomes_two_tasks() {
+    let size = [612., 792.];
+    let mut list = json::Owned::empty_object();
+    add(&mut list, "set.pdf", &sample_pdf(2, size, 0., "Fix"));
+    for i in 0..4 {
+        let files = list.edit().into_field(c"files");
+        files.into_at(0).into_field(c"marks").into_at(i).set_number(c"task", 1.);
+    }
+    edit_file(&mut list, |file, t| {
+        tasks::describe_task(file, &t[0], Some("Both"), None);
+    });
+    add(&mut list, "set.pdf", &sample_pdf(2, size, 0., "Fix"));
+    let file = first_file(&list);
+    let found = tasks::tasks(file);
+    assert_eq!(found.iter().map(|t| t.no).collect::<Vec<_>>(), [1, 3]);
+    assert!(found.iter().all(|t| t.title(file) == "Both"));
+}
+
+#[test]
+fn damaged_task_data_is_safe() {
+    let list = json::Owned::from_bytes(
+        br#"{"files":[{"id":"r","pages":[{"w":0,"h":-3}],"tasks":[{"no":"x","title":5},{"no":7,"title":"Real\u0007"},{"no":1e99}],
+        "marks":[{"id":"a","kind":"line","path":"0,0 20,20","task":-4},{"id":"b","kind":"nope","task":7},
+        {"id":"c","kind":"nope","no":-1e300},{"kind":"line","path":"5,5","task":1e300,"page":1e300},{"id":"d","kind":"ink","path":"5,5 5,5"}]}]}"#,
+    )
+    .unwrap();
+    let file = first_file(&list);
+    let found = tasks::tasks(file);
+    assert_eq!(found.iter().map(|t| t.marks.len()).sum::<usize>(), 5);
+    let titles: Vec<_> = found.iter().map(|t| t.title(file)).collect();
+    assert!(titles.contains(&"Real".to_owned()) && titles.iter().all(|t| !t.is_empty()));
+}
+
+#[test]
+fn crowded_pages_group_in_a_bounded_time() {
+    let mut list = listed(&["/Subtype/Square/NM(z)/Rect[1 1 9 9]"]);
+    let mut marks = list.edit().into_field(c"files").into_at(0).into_field(c"marks");
+    for i in 0..TOTAL_MARKS as i32 - 1 {
+        let mut row = marks.append_object();
+        row.set_text(c"id", &cstring(&format!("m{i}")));
+        row.set_text(c"kind", c"ink");
+        row.set_number(c"no", f64::from(i + 2));
+        let (x, y) = (i % 60 * 300, i / 60 * 300);
+        row.set_text(c"path", &cstring(&format!("{x},{y} {},{}", x + 900, y + 900)));
+    }
+    let start = Instant::now();
+    let found = groups(&list);
+    assert_eq!(found.iter().map(Vec::len).sum::<usize>(), TOTAL_MARKS);
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn task_lists_filter_by_author_status_page_and_words() {
+    let mut list = listed(&[
+        &ink("a", 100, 800, "/T(Ann)"),
+        &ink("b", 110, 805, "/T(Ann)"),
+        &ink("c", 700, 200, "/T(Bob)"),
+    ]);
+    edit_file(&mut list, |file, t| {
+        tasks::describe_task(file, &t[0], Some("Porch"), Some("Call office"));
+    });
+    let groups = all_tasks(list.view());
+    let count = |memory: &Memory| task_rows(list.view(), &groups, memory).len();
+    let memory = |author: &str, search: &str, filter| Memory {
+        author: author.into(),
+        search: search.into(),
+        filter,
+        page: -1,
+        ..Memory::default()
+    };
+    assert_eq!(count(&memory("", "", 0)), 2);
+    assert_eq!(count(&memory("Bob", "", 0)), 1);
+    assert_eq!(count(&memory("", "PORCH office", 0)), 1);
+    assert_eq!(count(&memory("Bob", "porch", 0)), 0);
+    assert_eq!((count(&memory("", "", 1)), count(&memory("", "", 4))), (2, 0));
+    let mut other = memory("", "", 0);
+    other.file = first_file(&list).id().to_owned();
+    other.page = 1;
+    assert_eq!(count(&other), 0);
+    let rows = task_rows(list.view(), &groups, &memory("Ann", "", 0));
+    let printed = printed_tasks(list.view(), &groups, &rows);
+    assert_eq!(printed.view().at(0).count(), HEADINGS.len() as i32);
+    let slots: Vec<_> = rows.iter().flat_map(Row::slots).collect();
+    let text = csv(list.view(), list.view(), &slots).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("Porch") && text.contains("Call office"));
+}
+
+#[test]
+fn a_crop_shows_the_task_with_some_of_its_surroundings() {
+    let r = tagRECT {
+        left: 0,
+        top: 0,
+        right: 412,
+        bottom: 412,
+    };
+    let size = v(1000., 1000.);
+    let camera = Camera::around([[100., 100.], [200., 150.]], size, r);
+    let k = camera.density(size, r);
+    let (a, b) = (
+        camera.to_view(v(100., 100.), k, r),
+        camera.to_view(v(200., 150.), k, r),
+    );
+    assert!(camera.zoom > 2. && a.x > 50. && b.x < 362.);
+    let all = Camera::around([[0., 0.], [1000., 1000.]], size, r);
+    assert_eq!(all.zoom, 1.);
+}
+
+/// Set HOMECRAFT_TEST_PROJECTS to a folder of private sample files.
+#[test]
+fn private_samples_group_into_tasks() {
+    let Some(root) = std::env::var_os("HOMECRAFT_TEST_PROJECTS") else {
+        return;
+    };
+    let folder = Path::new(&root).join("redline markups");
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+        .collect();
+    files.sort();
+    let mut list = json::Owned::empty_object();
+    let mut repeats = vec![];
+    for (i, path) in files.iter().enumerate() {
+        let result = add(&mut list, &format!("{}.pdf", i + 1), &std::fs::read(path).unwrap());
+        if !result.new_file {
+            assert_eq!((result.added, result.updated, result.removed), (0, 0, 0));
+            repeats.push(i + 1);
+        }
+    }
+    let start = Instant::now();
+    let all = all_tasks(list.view());
+    let took = start.elapsed();
+    let mut total = 0;
+    for (file, tasks) in list.view().field(c"files").children().zip(&all) {
+        let marks = file.field(c"marks").count() as usize;
+        assert_eq!(tasks.iter().map(|t| t.marks.len()).sum::<usize>(), marks);
+        let described = |t: &&Task| t.values(file, c"text").is_empty();
+        eprintln!(
+            "Redline sample {}: {marks} markups, {} tasks, {} with several markups, largest {}, {} without words",
+            string(file.text(c"name")).trim_end_matches(".pdf"),
+            tasks.len(),
+            tasks.iter().filter(|t| t.marks.len() > 1).count(),
+            tasks.iter().map(|t| t.marks.len()).max().unwrap_or(0),
+            tasks.iter().filter(described).count()
+        );
+        total += marks;
+    }
+    eprintln!("Redline samples: {} files, {total} markups, repeated file {repeats:?}, {took:?}", files.len());
+    assert_eq!((list.view().field(c"files").count(), repeats.len(), total), (10, 1, 216));
+}
+
+#[test]
+fn a_cleared_note_can_still_be_saved() {
+    let read = |text: &str| json::Owned::from_bytes(text.as_bytes()).unwrap();
+    let mut row = read(r#"{"id":"m","note":"Old","assignee":"Sam"}"#);
+    let (before, after) = (read(r#"{"note":"Old","assignee":"Sam"}"#), read(r#"{"assignee":"Sam"}"#));
+    apply_form(row.edit(), before.view(), after.view(), true, "2026-01-02");
+    assert!(row.view().field(c"note").is_null());
+    assert_eq!(row.view().text(c"assignee"), c"Sam");
+    assert!(row.view().encode_bounded(1000).is_some());
+
+    // The same holds for a task of one markup.
+    let mut list = listed(&[&ink("a", 100, 800, "")]);
+    for note in ["Old", ""] {
+        edit_file(&mut list, |file, t| {
+            tasks::describe_task(file, &t[0], None, Some(note));
+        });
+        assert_eq!(string(mark_named(&list, c"a").text(c"note")), note);
+        assert!(list.view().encode_bounded(100_000).is_some());
+    }
+}
+
+#[test]
+fn no_note_is_hidden_when_a_task_shrinks_or_grows() {
+    let mut list = listed(&[
+        &ink("a", 100, 800, ""),
+        &ink("b", 110, 805, ""),
+        &ink("c", 700, 200, ""),
+    ]);
+    let files = list.edit().into_field(c"files");
+    files.into_at(0).into_field(c"marks").into_at(1).set_text(c"note", c"Own");
+    edit_file(&mut list, |file, t| {
+        tasks::describe_task(file, &t[0], None, Some("Shared"));
+    });
+    edit_file(&mut list, |file, t| tasks::split(file, &t[0], &[0]));
+    // The one that stays has its own note and that of the task.
+    let file = first_file(&list);
+    let left = tasks::tasks(file).into_iter().find(|t| t.no == 2).unwrap();
+    let split_note = left.note(file);
+    // The printed list has the notes of all markups in a task.
+    edit_file(&mut list, |file, t| tasks::merge(file, &t[0], &t[1]));
+    let groups = all_tasks(list.view());
+    let memory = Memory { page: -1, ..Memory::default() };
+    let rows = task_rows(list.view(), &groups, &memory);
+    let printed = printed_tasks(list.view(), &groups, &rows);
+    let words = string(printed.view().at(0).at(HEADINGS.len() as i32 - 1).as_text());
+    assert_eq!((split_note.as_str(), words.as_str()), ("Shared\nOwn", "Shared\nOwn"));
+}

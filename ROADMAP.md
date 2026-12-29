@@ -81,6 +81,15 @@ Completed and planned features for HomeCraft. See the
 - [x] Export to PDF
 - [x] PDF redline manager with linked sheets and correction tracking
 - [x] Smart macros that follow live sizes in notes and labels
+- [x] Property Inspector that builds macros from an object's live values
+- [x] Object labels that change between plans, elevations and sections
+- [x] Redline markups grouped into correction tasks
+- [x] Drawing Inspector for problems to fix before printing
+- [x] Complete sheet sets generated from reusable templates
+- [x] Drawing revision comparison with optional revision clouds
+- [x] Renovation overlay for existing, demolition and proposed work
+- [x] Construction assemblies shared by details, schedules and quantities
+- [x] Office standards library shared between projects
 
 ### Site and landscape
 
@@ -94,6 +103,7 @@ Completed and planned features for HomeCraft. See the
 - [x] Cost estimating from those lists, with CSV and Excel export
 - [x] Priced materials list import with line-by-line review, and subtotals by category, floor, supplier or accounting code
 - [x] Wall insulation calculator with printable summaries
+- [x] Estimate completion from your own prices, with line-by-line review
 
 ### File formats
 

@@ -244,6 +244,26 @@ fn catalog(data: &[u8]) -> Option<*mut Json> {
     })
 }
 
+/// Add the schedules defined in code. The packed rows cannot grow, so their
+/// array moves to an ordinary one that lives as long as the process does.
+///
+/// SAFETY: root must be a catalog from `assemble` that nothing else reads.
+unsafe fn extend_schedules(root: *mut Json) {
+    let list = unsafe { PlanRef::from_raw(root) }.field(c"schedules");
+    let Some(mut rows) = list.duplicate().filter(|r| r.view().kind() == ARRAY) else {
+        return;
+    };
+    crate::construction::add_definitions(rows.edit());
+    let source = rows.into_raw();
+    let target = list.as_ptr().cast_mut();
+    // SAFETY: both nodes are live arrays and the catalog node keeps its key
+    // and its read-only mark. The new rows are never released.
+    unsafe {
+        (*target).child = (*source).child;
+        (*target).n = (*source).n;
+    }
+}
+
 // SAFETY: root must be an unreleased catalog returned by `assemble`.
 pub(crate) unsafe fn drop_catalog(root: *mut Json) {
     free(root.cast());
@@ -260,8 +280,11 @@ fn library() -> Option<Library> {
     {
         return None;
     }
+    let data = catalog(resource(101)?)?;
+    // SAFETY: the new catalog has no other users yet.
+    unsafe { extend_schedules(data) };
     Some(Library {
-        data: catalog(resource(101)?)?,
+        data,
         models: base.as_ptr().cast_mut(),
         bytes: base.len(),
         stock: stock.as_ptr().cast_mut(),

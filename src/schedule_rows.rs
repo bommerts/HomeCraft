@@ -1612,7 +1612,9 @@ fn level_rows(src: Source<'_>, key: &CStr, limited: &mut bool) -> ScheduleTree {
 }
 
 fn build_rows(src: Source<'_>, key: &CStr, sum: bool, limited: &mut bool) -> ScheduleTree {
+    let assemblies = construction::schedule_rows(src.catalog, src.plan.view(), key);
     let mut tree = match key.to_bytes() {
+        _ if assemblies.is_some() => ScheduleTree(assemblies),
         b"window-schedule" => opening_rows(src, true, sum, limited),
         b"door-schedule" => opening_rows(src, false, sum, limited),
         b"plants" => plant_rows(src, limited),

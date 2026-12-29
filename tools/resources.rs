@@ -424,6 +424,7 @@ unsafe fn compile(pack: &Compressor, out: &Path, root: *mut Json) {
 pub fn build(out: &Path) {
     for input in [
         "resources.rc",
+        "dialogs",
         "HomeCraft.ico",
         "library.json",
         "stock.json",

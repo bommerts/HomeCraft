@@ -438,6 +438,9 @@ impl PageOutput {
             (false, false) => wide_str!("Print Layout"),
         };
         output_fields(&mut fields, &mut draft.edit(), pdf);
+        if !quick {
+            crate::drawing_check::output_field(&mut fields, &mut draft.edit());
+        }
         if quick && draft.view().flag(c"mono") {
             draft.edit().set_text(c"color", c"bw");
         }
@@ -466,6 +469,9 @@ impl PageOutput {
                 let selection=if quick{PlanRef::empty()}else{choice};
                 let order=chosen_pages(layout.field(c"sheets"),job.page,selection);
                 if !order.is_empty(){
+                    if !quick&&!crate::drawing_check::allow_output(job.owner,choice){
+                        return
+                    }
                     job.deliver(layout,&order,pdf,choice);
                     return
                 }
@@ -1988,6 +1994,12 @@ fn apply_page_setup(layout: &mut PlanEdit<'_>, before: PlanRef<'_>, after: PlanR
                 if let Some(copy) = field.duplicate() {
                     pages.at(i).replace(key, copy);
                 }
+            }
+        } else if key == c"strip" {
+            // A new project choice also replaces any on single pages.
+            let mut pages = layout.field(c"sheets");
+            for i in 0..pages.view().count() {
+                pages.at(i).unset(key);
             }
         }
     }
@@ -6564,6 +6576,27 @@ pub unsafe extern "C" fn show_layout_page(page_id: *mut i8) -> bool {
 /// of any layout or browser data that might be replaced during activation.
 pub(crate) unsafe fn open_sheet_key(key: &std::ffi::CStr) -> bool {
     unsafe { present_sheet(key, None, None) }
+}
+
+/// Select one item of the open sheet and bring it into view.
+///
+/// # Safety
+/// Run on the editor thread after opening the sheet, with no borrow of it.
+pub(crate) unsafe fn show_sheet_item(id: &std::ffi::CStr) {
+    let Some(host) = workspace_state::<SheetHost>(workspace_find(SHEETS)) else {
+        return;
+    };
+    let bounds = unsafe {
+        host.update(|e| {
+            let index = e.items().id_index(id)?;
+            choose_one(e, index);
+            reload_sheet(e);
+            Some(page_item_bounds(e.layout.view(), e.page_view(), e.item_view()))
+        })
+    };
+    if let Some(b) = bounds.flatten().filter(|b| b.valid) {
+        unsafe { center_sheet(b.lo, b.hi) };
+    }
 }
 
 /// Center part of the open sheet, given by two corners in paper inches.

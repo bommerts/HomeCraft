@@ -307,13 +307,13 @@ pub(super) fn find_file(store: PlanRef<'_>, source: &Source<'_>) -> Match {
     same.map_or(Match::New, |i| Match::SameName(i as i32))
 }
 
-fn tracked(row: PlanRef<'_>) -> bool {
+pub(super) fn tracked(row: PlanRef<'_>) -> bool {
     Status::read(row) != Status::Open
         || !row.text(c"note").is_empty()
         || !row.text(c"assignee").is_empty()
 }
 
-fn within_limits(store: PlanRef<'_>) -> Result<(), &'static str> {
+pub(super) fn within_limits(store: PlanRef<'_>) -> Result<(), &'static str> {
     let (mut marks, mut points, mut words) = (0, 0, 0);
     for row in store
         .field(c"files")
@@ -326,6 +326,13 @@ fn within_limits(store: PlanRef<'_>) -> Result<(), &'static str> {
         for reply in row.field(c"replies").children() {
             words += reply.text(c"text").to_bytes().len();
         }
+    }
+    for task in store
+        .field(c"files")
+        .children()
+        .flat_map(|f| f.field(c"tasks").children())
+    {
+        words += task.text(c"title").to_bytes().len() + task.text(c"note").to_bytes().len();
     }
     if marks > TOTAL_MARKS || points > TOTAL_POINTS || words > TOTAL_TEXT {
         return Err("This plan can hold up to 4,000 markups with 120,000 points and 2 MB of comments. Remove a finished PDF from the list first.");
@@ -359,6 +366,8 @@ pub(super) fn import(
     };
     let mut file = files.at(index);
     result.file = file.view().id().to_owned();
+    let groups = tasks::before_update(&mut file);
+    let described = tasks::described(file.view());
     file.set_text(c"name", &cstring(&clean(source.name, 200)));
     file.set_number(c"size", source.size as f64);
     file.set_text(c"hash", &cstring(&source.hash));
@@ -467,7 +476,7 @@ pub(super) fn import(
         if !row.view().flag(c"gone") {
             result.removed += 1;
         }
-        if tracked(row.view()) {
+        if tracked(row.view()) || tasks::in_described(row.view(), &described) {
             row.edit().set_flag(c"gone", true);
             rows.push(row);
         }
@@ -476,6 +485,7 @@ pub(super) fn import(
     for row in rows {
         list.append_owned(row);
     }
+    tasks::after_update(&mut file, groups);
     within_limits(store.view())?;
     Ok(result)
 }
@@ -860,22 +870,29 @@ pub(super) fn draw_mark(
         }
     }
     if style.focused {
-        let pad = v(f64::from(ui_px(7)), f64::from(ui_px(7)));
-        if let Some(pen) = gdi::Pen::solid(ui_px(3), 0x0a8cff) {
-            if let Some(mut pen) = dc.pen(&pen) {
-                pen.transparent();
-                let (a, b) = (dot(sub(lo, pad)), dot(add(hi, pad)));
-                pen.rectangle(
-                    tagRECT {
-                        left: a.x,
-                        top: a.y,
-                        right: b.x,
-                        bottom: b.y,
-                    },
-                    None,
-                );
-            }
-        }
+        highlight(dc, lo, hi);
+    }
+}
+
+/// Draw the marker for what is selected around two corners.
+pub(super) fn highlight(dc: &mut SavedDc, lo: V, hi: V) {
+    let pad = v(f64::from(ui_px(7)), f64::from(ui_px(7)));
+    let Some(pen) = gdi::Pen::solid(ui_px(3), 0x0a8cff) else {
+        return;
+    };
+    let selected = dc.pen(&pen);
+    if let Some(mut pen) = selected {
+        pen.transparent();
+        let (a, b) = (dot(sub(lo, pad)), dot(add(hi, pad)));
+        pen.rectangle(
+            tagRECT {
+                left: a.x,
+                top: a.y,
+                right: b.x,
+                bottom: b.y,
+            },
+            None,
+        );
     }
 }
 

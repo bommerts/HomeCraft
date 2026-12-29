@@ -472,6 +472,7 @@ impl<'a> TrialDrawing<'a> {
 impl Drop for TrialDrawing<'_> {
     fn drop(&mut self) {
         let editor = app();
+        smart_macros::forget_facts(self.model.view().as_ptr());
         let cache = editor.doc.get().schedule_cache;
         editor.doc.update(|mut doc| {
             doc.schedule_cache = null_mut();

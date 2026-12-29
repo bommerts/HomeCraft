@@ -491,6 +491,7 @@ fn sample_projects_import_completely() {
                 let Some(path) = &line.file else { continue };
                 let doc = load(path);
                 let plan = doc.drawing();
+                crate::drawing_check::tests::sample_counts(plan);
                 let pages = plan.field(c"layout").field(c"sheets");
                 let count = |key: &CStr| plan.field(key).count();
                 let views = pages

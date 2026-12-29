@@ -7,7 +7,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     ffi::{CStr, CString},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 /// Work one displayed text may cause. Each step is one small operation.
@@ -31,6 +31,7 @@ pub(super) enum Kind {
     Other,
     Layer,
     Project,
+    Assembly,
 }
 
 impl Kind {
@@ -45,6 +46,7 @@ impl Kind {
             b"beams" => Self::Beam,
             b"stairs" => Self::Stair,
             b"framingMembers" => Self::Member,
+            b"levels" => Self::Level,
             _ => Self::Other,
         }
     }
@@ -64,6 +66,7 @@ impl Kind {
             Self::Other => "Object",
             Self::Layer => "Wall layer",
             Self::Project => "Project",
+            Self::Assembly => "Construction assembly",
         }
     }
 }
@@ -92,7 +95,7 @@ const fn property(
 }
 
 use self::Kind::{
-    Beam, Layer, Level, Member, Object, Opening, Other, Project, Roof, Room, Slab, Stair, Wall,
+    Assembly, Beam, Layer, Level, Member, Object, Opening, Other, Project, Roof, Room, Slab, Stair, Wall,
 };
 
 const ON_FLOOR: &[Kind] = &[
@@ -100,28 +103,28 @@ const ON_FLOOR: &[Kind] = &[
 ];
 const FRAMED_FLOOR: &[Kind] = &[Room, Slab, Wall, Object, Level];
 
-pub(super) const PROPERTIES: [Property; 79] = [
+pub(super) const PROPERTIES: [Property; 81] = [
     property("size", "Size", &[Opening, Object, Beam, Member], &["formatted_size"]),
     property(
         "name",
         "Name",
-        &[Opening, Wall, Room, Object, Beam, Stair, Roof, Slab, Level, Layer, Other, Project],
-        &["object_name", "library_name"],
+        &[Opening, Wall, Room, Object, Beam, Stair, Roof, Slab, Level, Layer, Other, Project, Assembly],
+        &["object_name", "library_name", "room_name"],
     ),
     property("label", "Label", &[Opening, Object, Beam, Wall, Other], &["automatic_label", "label_text"]),
-    property("type", "Type", &[Opening, Wall, Room, Object, Member], &["type_name", "wall_type", "room_type"]),
+    property("type", "Type", &[Opening, Wall, Room, Object, Member, Assembly], &["type_name", "wall_type", "room_type"]),
     property("kind", "Kind", ON_FLOOR, &[]),
     property(
         "mark",
         "Schedule mark",
-        &[Opening, Wall, Room],
+        &[Opening, Wall, Room, Assembly],
         &["schedule_number", "simple_schedule_number", "number", "callout_label"],
     ),
     property("width", "Width", &[Opening, Object, Beam, Stair, Member, Other], &[]),
     property("height", "Height", &[Opening, Wall, Object, Level], &[]),
     property("depth", "Depth", &[Object, Beam, Member, Other], &[]),
     property("length", "Length", &[Wall, Beam, Member, Other], &["layer_length"]),
-    property("thickness", "Thickness", &[Wall, Roof, Slab, Layer], &["wall_thickness"]),
+    property("thickness", "Thickness", &[Wall, Roof, Slab, Layer, Assembly], &["wall_thickness"]),
     property("rough_opening", "Rough opening", &[Opening], &[]),
     property("rough_width", "Rough opening width", &[Opening], &["rough_opening_total_width", "rough_opening_width"]),
     property("rough_height", "Rough opening height", &[Opening], &["rough_opening_total_height", "rough_opening_height"]),
@@ -141,14 +144,14 @@ pub(super) const PROPERTIES: [Property; 79] = [
     property("tempered", "Tempered glass", &[Opening], &["is_tempered"]),
     property("egress", "Egress", &[Opening], &["is_egress", "meets_egress"]),
     property("fire_door", "Fire door", &[Opening], &["is_fire_door"]),
-    property("notes", "Schedule notes", &[Opening], &["comment", "comments"]),
+    property("notes", "Schedule notes", &[Opening, Layer, Assembly], &["comment", "comments"]),
     property("u_factor", "U-factor", &[Opening], &["ufactor", "u_value"]),
     property("exterior", "Exterior", &[Opening, Wall], &["is_exterior"]),
     property("location", "Interior or exterior", &[Opening, Wall], &[]),
     property("wall", "Wall it is in", &[Opening], &["containing_wall"]),
     property("room", "Room it is in", &[Opening, Object], &["containing_room"]),
-    property("layers", "Layers", &[Wall], &["upper_layers", "wall_layers"]),
-    property("framing", "Framing size and spacing", &[Wall, Roof], &[]),
+    property("layers", "Layers", &[Wall, Assembly], &["upper_layers", "wall_layers"]),
+    property("framing", "Framing size and spacing", &[Wall, Roof, Layer], &[]),
     property("framing_size", "Framing size", &[Wall, Roof], &["stud_size", "rafter_size"]),
     property("framing_spacing", "Framing spacing", &[Wall, Roof], &["stud_spacing", "rafter_spacing"]),
     property("framing_depth", "Framing depth", &[Wall, Roof], &["stud_depth", "rafter_depth"]),
@@ -182,6 +185,8 @@ pub(super) const PROPERTIES: [Property; 79] = [
     property("role", "Role", &[Member, Layer], &[]),
     property("material", "Material", &[Layer], &["material_name", "description"]),
     property("category", "Category", &[Object], &[]),
+    property("assembly", "Construction assembly", &[Wall, Roof, Room, Level], &[]),
+    property("r_value", "Nominal R-value", &[Layer, Assembly], &["rvalue"]),
     property("project", "Project name", &[Project], &["project_name", "job_name"]),
     property("client", "Client", &[Project], &["client_name"]),
     property("address", "Address", &[Project], &[]),
@@ -199,6 +204,34 @@ pub(super) fn canonical(name: &str) -> Option<&'static str> {
         .find(|p| p.name == name)
         .or_else(|| PROPERTIES.iter().find(|p| p.aliases.contains(&name)))
         .map(|p| p.name)
+}
+
+/// Kinds of object that have a property, as the `kind` property names them.
+/// Chief names such as wall_type say which object they belong to.
+pub(super) fn kinds_with(name: &str) -> Vec<&'static str> {
+    let Some(property) = canonical(name).and_then(|n| PROPERTIES.iter().find(|p| p.name == n))
+    else {
+        return Vec::new();
+    };
+    let own = |kind: &Kind| match name.split_once('_') {
+        Some(("wall", _)) => *kind == Wall,
+        Some(("room", _)) => *kind == Room,
+        _ => !matches!(kind, Layer | Project),
+    };
+    let mut names = Vec::new();
+    for kind in property.kinds.iter().filter(|kind| own(kind)) {
+        let labels: &[&str] = if *kind == Opening {
+            &["Door", "Window", "Opening"]
+        } else {
+            &[kind.label()]
+        };
+        for label in labels {
+            if !names.contains(label) {
+                names.push(*label);
+            }
+        }
+    }
+    names
 }
 
 /// Properties that are lengths, areas or volumes.
@@ -231,7 +264,7 @@ pub(super) fn offered(kind: Kind) -> impl Iterator<Item = &'static Property> {
 }
 
 /// Schedule names in expressions, and the schedules behind them.
-pub(super) const SCHEDULES: [(&str, &CStr, &str); 14] = [
+pub(super) const SCHEDULES: [(&str, &CStr, &str); 15] = [
     ("door", c"door-schedule", "Doors"),
     ("window", c"window-schedule", "Windows"),
     ("room", c"room-schedule", "Rooms"),
@@ -246,6 +279,7 @@ pub(super) const SCHEDULES: [(&str, &CStr, &str); 14] = [
     ("plant", c"plants", "Plants"),
     ("note", c"note-schedule", "Notes"),
     ("finish", c"room-finish-schedule", "Room finishes"),
+    ("assembly", c"assembly-schedule", "Assemblies"),
 ];
 
 pub(super) fn schedule_key(name: &str) -> Option<&'static CStr> {
@@ -258,6 +292,46 @@ pub(super) fn schedule_key(name: &str) -> Option<&'static CStr> {
                 || key.to_bytes() == name.as_bytes()
         })
         .map(|&(_, key, _)| key)
+}
+
+/// The kind of drawing a text is shown in, which macros read as `view`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum View {
+    #[default]
+    Plan,
+    Elevation,
+    Section,
+}
+
+thread_local! {
+    static VIEW: Cell<View> = const { Cell::new(View::Plan) };
+}
+
+impl View {
+    pub(crate) const ALL: [Self; 3] = [Self::Plan, Self::Elevation, Self::Section];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Elevation => "elevation",
+            Self::Section => "section",
+        }
+    }
+
+    /// Text shown until the guard drops belongs to this kind of drawing.
+    pub(crate) fn enter(self) -> ViewScope {
+        ViewScope(VIEW.replace(self))
+    }
+}
+
+/// Restores the kind of drawing that was shown before.
+#[must_use]
+pub(crate) struct ViewScope(View);
+
+impl Drop for ViewScope {
+    fn drop(&mut self) {
+        VIEW.set(self.0);
+    }
 }
 
 /// One detected room. Rooms without a tag still have a size.
@@ -297,6 +371,13 @@ impl<'a> Thing<'a> {
     fn fact(&self) -> Option<&RoomFact> {
         self.room.as_ref().map(|(rooms, i)| &rooms[*i])
     }
+    /// Corners of a detected room.
+    pub(super) fn ring(&self) -> &[V] {
+        self.fact().map_or(&[], |fact| &fact.ring)
+    }
+    pub(super) fn ceiling(&self) -> f64 {
+        self.fact().map_or(0., |fact| fact.ceiling)
+    }
 }
 
 /// One row of a schedule, as the drawing's own schedule shows it.
@@ -321,7 +402,8 @@ impl Record {
 
 fn mark_field(key: &CStr) -> &'static CStr {
     match key.to_bytes() {
-        b"door-schedule" | b"window-schedule" | b"hvac-schedule" | b"plumbing-fixture-schedule" => {
+        b"door-schedule" | b"window-schedule" | b"hvac-schedule" | b"plumbing-fixture-schedule"
+        | b"assembly-schedule" => {
             c"mark"
         }
         b"cabinet-schedule" => c"label",
@@ -344,9 +426,11 @@ fn cell(row: PlanRef<'_>, key: &CStr) -> String {
 pub(crate) struct Facts {
     rows: RefCell<HashMap<&'static CStr, Rc<json::Owned>>>,
     rooms: RefCell<HashMap<CString, Rc<Vec<RoomFact>>>>,
-    results: RefCell<HashMap<(CString, CString, u64), String>>,
+    results: RefCell<HashMap<(CString, CString, View, u64), String>>,
+    /// Object labels by template, view and object.
+    pub(super) labels: RefCell<HashMap<(View, u64, u64), Rc<str>>>,
     sum: bool,
-    active: bool,
+    pub(super) active: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -354,7 +438,27 @@ struct Moment {
     plan: *const Json,
     instance: u32,
     revision: u64,
+    /// Undo and redo change the step without a new revision.
+    step: Option<u64>,
     sum: bool,
+}
+
+/// Tells whether facts are still the ones something was made from.
+#[derive(Clone)]
+pub(crate) struct FactsMark(Weak<Facts>);
+
+impl PartialEq for FactsMark {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+/// Drop the facts of a drawing that stops being the open one. Another
+/// drawing can get the same address later.
+pub(crate) fn forget_facts(plan: *const Json) {
+    OPEN.with_borrow_mut(|open| {
+        open.take_if(|(moment, _)| moment.plan == plan);
+    });
 }
 
 thread_local! {
@@ -372,9 +476,14 @@ impl Facts {
             rows: RefCell::default(),
             rooms: RefCell::default(),
             results: RefCell::default(),
+            labels: RefCell::default(),
             sum,
             active,
         })
+    }
+
+    pub(super) fn mark(self: &Rc<Self>) -> FactsMark {
+        FactsMark(Rc::downgrade(self))
     }
 
     fn of(plan: PlanRef<'_>) -> Rc<Self> {
@@ -400,6 +509,7 @@ impl Facts {
             plan: plan.as_ptr(),
             instance: doc.instance,
             revision: doc.revision,
+            step: doc.current_step().map(|step| step.revision),
             sum,
         };
         OPEN.with_borrow_mut(|open| match open {
@@ -473,6 +583,8 @@ impl Facts {
             Ok(())
         })?;
         let _building = Building;
+        // Schedules are shared by every view, so they read the same in each.
+        let _view = View::Plan.enter();
         let rows = Rc::new(schedule_records(lib, plan, key, self.sum));
         self.rows.borrow_mut().insert(key, rows.clone());
         Ok(rows)
@@ -481,6 +593,7 @@ impl Facts {
 
 /// Everything shared by the macros of one displayed text.
 pub(crate) struct Session {
+    pub(super) view: View,
     steps: Cell<usize>,
     pub(super) depth: Cell<usize>,
     /// Live macros being worked out, to stop one that leads back to itself.
@@ -490,7 +603,12 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new() -> Rc<Self> {
+        Self::in_view(VIEW.get())
+    }
+
+    pub(super) fn in_view(view: View) -> Rc<Self> {
         Rc::new(Self {
+            view,
             steps: Cell::new(STEPS),
             depth: Cell::new(0),
             active: RefCell::default(),
@@ -500,7 +618,7 @@ impl Session {
 
     /// Fresh limits for the next text of the same plan.
     pub(crate) fn renewed(&self) -> Rc<Self> {
-        let next = Self::new();
+        let next = Self::in_view(self.view);
         if let Some(facts) = self.facts.get() {
             let _ = next.facts.set(facts.clone());
         }
@@ -549,6 +667,8 @@ pub(super) struct World<'a> {
     pub(super) note: PlanRef<'a>,
     /// The object chosen for the macro itself, if any.
     pub(super) bound: PlanRef<'a>,
+    /// The object an automatic label describes.
+    pub(super) fixed: Option<Thing<'a>>,
     pub(super) session: Rc<Session>,
 }
 
@@ -595,7 +715,7 @@ impl<'a> World<'a> {
             return run();
         }
         let stamp = self.note.stamp(self.bound.stamp(0));
-        let key = (name.to_owned(), self.level.to_owned(), stamp);
+        let key = (name.to_owned(), self.level.to_owned(), self.session.view, stamp);
         if let Some(text) = self.facts().results.borrow().get(&key) {
             return text.clone();
         }
@@ -617,7 +737,7 @@ impl<'a> World<'a> {
         Ok(self.thing(group, row))
     }
 
-    fn thing(&self, group: &CStr, row: PlanRef<'a>) -> Thing<'a> {
+    pub(super) fn thing(&self, group: &CStr, row: PlanRef<'a>) -> Thing<'a> {
         let mut thing = Thing::new(Kind::of_group(group), row);
         if thing.kind == Kind::Room {
             let rooms = self.rooms(row.text(c"levelId"));
@@ -633,10 +753,33 @@ impl<'a> World<'a> {
         self.facts().rooms(self.plan, self.lib, level)
     }
 
+    /// Every detected room of one floor, with or without a tag.
+    pub(super) fn all_rooms(&self, level: &CStr) -> Vec<Thing<'a>> {
+        let rooms = self.rooms(level);
+        (0..rooms.len()).map(|i| self.detected(&rooms, i)).collect()
+    }
+
+    fn detected(&self, rooms: &Rc<Vec<RoomFact>>, index: usize) -> Thing<'a> {
+        let tag = &rooms[index].tag;
+        let row = if tag.is_empty() {
+            PlanRef::empty()
+        } else {
+            self.plan.field(c"roomTags").find_id(tag)
+        };
+        Thing {
+            kind: Kind::Room,
+            row,
+            room: Some((rooms.clone(), index)),
+        }
+    }
+
     /// The object this macro describes.
     pub(super) fn subject(&self) -> Result<Thing<'a>, Fault> {
         if !self.bound.is_null() {
             return self.linked(self.bound);
+        }
+        if let Some(thing) = &self.fixed {
+            return Ok(thing.clone());
         }
         let target = self.note.field(c"target");
         if !target.id().is_empty() {
@@ -691,20 +834,10 @@ impl<'a> World<'a> {
         self.room_at(level, tip)
     }
 
-    fn room_at(&self, level: &CStr, p: V) -> Option<Thing<'a>> {
+    pub(super) fn room_at(&self, level: &CStr, p: V) -> Option<Thing<'a>> {
         let rooms = self.rooms(level);
         let index = rooms.iter().position(|r| r.contains(p))?;
-        let tag = &rooms[index].tag;
-        let row = if tag.is_empty() {
-            PlanRef::empty()
-        } else {
-            self.plan.field(c"roomTags").find_id(tag)
-        };
-        Some(Thing {
-            kind: Kind::Room,
-            row,
-            room: Some((rooms, index)),
-        })
+        Some(self.detected(&rooms, index))
     }
 
     fn records(&self, key: &'static CStr) -> Result<Rc<json::Owned>, Fault> {
@@ -848,6 +981,11 @@ impl<'a> World<'a> {
                 let item = self.plan.field(c"roomTags").find_id(row.text(c"_id"));
                 (!item.is_null() && !item.id().is_empty()).then(|| self.thing(c"roomTags", item))
             }
+            b"assembly-schedule" => {
+                let item = self.plan.field(c"assemblies").find_id(row.text(c"_id"));
+                (!item.is_null() && !row.text(c"mark").is_empty())
+                    .then(|| Thing::new(Kind::Assembly, item))
+            }
             _ => None,
         }
     }
@@ -939,6 +1077,9 @@ impl<'a> World<'a> {
         self.session.spend(4)?;
         let unavailable = || Fault::Unavailable(name.to_owned());
         let name = canonical(name).ok_or_else(unavailable)?;
+        if let Some(value) = self.note_property(thing, name) {
+            return value;
+        }
         let row = thing.row;
         let stored = |key: &CStr| {
             if row.field(key).kind() == NUMBER {
@@ -972,11 +1113,23 @@ impl<'a> World<'a> {
                     self.framing_text(stock.name(), spacing)
                 });
             }
+            "assembly" if matches!(thing.kind, Kind::Wall | Kind::Roof | Kind::Room | Kind::Level) => {
+                let wall = (thing.kind == Kind::Wall).then_some(row);
+                let level = self.level_of(thing);
+                let found =
+                    construction::assembly_of(self.plan, wall, level, thing.kind == Kind::Roof);
+                return if found.is_null() {
+                    Err(unavailable())
+                } else {
+                    Ok(Value::Thing(Thing::new(Kind::Assembly, found)))
+                };
+            }
             "kind" => {
                 return Ok(match thing.kind {
                     Kind::Opening if row.is(c"kind", c"window") => owned("Window"),
                     Kind::Opening if row.is(c"kind", c"door") => owned("Door"),
                     Kind::Opening => owned("Opening"),
+                    Kind::Layer => owned(construction::layer_label(self.plan, row)),
                     kind => owned(kind.label()),
                 })
             }
@@ -1095,8 +1248,16 @@ impl<'a> World<'a> {
                 }
                 "thickness" => Ok(length_of(row.num(c"thickness"))),
                 "role" => Ok(text(row.text(c"role"))),
+                "notes" => Ok(text(row.text(c"note"))),
+                "framing" if row.is(c"role", c"framing") => {
+                    Ok(self.framing_text(row.text(c"stud"), row.number(c"spacing", 16.)))
+                }
+                "r_value" => insulation::nominal_r(row)
+                    .map(|r| Value::Number((r * 100.).round() / 100.))
+                    .ok_or_else(unavailable),
                 _ => Err(unavailable()),
             },
+            Kind::Assembly => self.assembly_property(row, name),
             Kind::Project => {
                 let key = CString::new(if name == "name" { "project" } else { name })
                     .map_err(|_| unavailable())?;
@@ -1198,6 +1359,33 @@ impl<'a> World<'a> {
             }
             _ => return None,
         }))
+    }
+
+    fn assembly_property(&self, row: PlanRef<'a>, name: &str) -> Result<Value<'a>, Fault> {
+        let types = self.plan.field(c"wallTypes");
+        let layers = construction::assembly_layers(types, row);
+        Ok(match name {
+            "mark" => text(row.text(c"mark")),
+            "name" if row.is(c"kind", c"wall") => {
+                text(types.find_id(row.text(c"typeId")).text(c"name"))
+            }
+            "name" => text(row.text(c"name")),
+            "type" => text(row.text(c"kind")),
+            "notes" => text(row.text(c"description")),
+            "thickness" => length_of(layers.children().map(|l| l.num(c"thickness")).sum()),
+            // Layers without a value are left out, as in the schedule.
+            "r_value" => {
+                Value::Number((construction::nominal_total(layers).0 * 100.).round() / 100.)
+            }
+            "layers" => Value::List(
+                layers
+                    .children()
+                    .take(64)
+                    .map(|layer| Value::Thing(Thing::new(Kind::Layer, layer)))
+                    .collect(),
+            ),
+            _ => return Err(Fault::Unavailable(name.to_owned())),
+        })
     }
 
     fn wall_property(&self, thing: &Thing<'a>, name: &str) -> Option<Result<Value<'a>, Fault>> {
@@ -1307,6 +1495,10 @@ impl<'a> World<'a> {
     /// An object by its own ID, wherever it is stored.
     pub(super) fn object(&self, id: &str) -> Result<Thing<'a>, Fault> {
         let id = CString::new(id).map_err(|_| Fault::MissingObject)?;
+        let assembly = self.plan.field(c"assemblies").find_id(&id);
+        if !assembly.is_null() && !id.is_empty() {
+            return Ok(Thing::new(Kind::Assembly, assembly));
+        }
         let mut target = json::Owned::empty_object();
         target.edit().set_text(c"id", &id);
         self.linked(target.view())

@@ -5094,6 +5094,7 @@ unsafe fn context_click() {
                 CopyAccess::capture().allows(COPY_ITEM),
             );
             menu.command(ROTATE_ITEM, wide_str!("Rotate 90°"), can_rotate_items());
+            menu.command(OBJECT_PROPERTIES, wide_str!("Property Inspector..."), true);
             if with_selected(|row| row.is(c"kind", c"text")) {
                 menu.command(NOTE_ADD_LEADER, wide_str!("Add Leader"), true);
             }

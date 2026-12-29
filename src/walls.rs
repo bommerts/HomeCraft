@@ -4435,20 +4435,22 @@ struct TypeEditor {
     interior: i32,
     usage: std::collections::HashMap<CString, usize>,
     pony: [CString; 2],
+    /// Types that a construction assembly describes.
+    described: Vec<CString>,
     index: i32,
     layer: i32,
     headline_dirty: bool,
     original_width: [u16; 80],
 }
 
-const TYPE_USES: [&CStr; 5] = [
+pub(crate) const TYPE_USES: [&CStr; 5] = [
     c"exterior",
     c"interior",
     c"foundation",
     c"railing",
     c"other",
 ];
-const USE_LABELS: [&[u16]; 5] = [
+pub(crate) const USE_LABELS: [&[u16]; 5] = [
     wide_str!("Exterior wall"),
     wide_str!("Interior wall"),
     wide_str!("Foundation wall"),
@@ -4456,7 +4458,7 @@ const USE_LABELS: [&[u16]; 5] = [
     wide_str!("Other"),
 ];
 
-const STUD_SIZES: [(&CStr, f64); 6] = [
+pub(crate) const STUD_SIZES: [(&CStr, f64); 6] = [
     (c"2x3", 2.5),
     (c"2x4", 3.5),
     (c"2x6", 5.5),
@@ -4465,7 +4467,7 @@ const STUD_SIZES: [(&CStr, f64); 6] = [
     (c"2x12", 11.25),
 ];
 
-fn type_title(types: PlanRef<'_>, edited: PlanRef<'_>, name: &CStr, duplicate: bool) -> CString {
+pub(crate) fn type_title(types: PlanRef<'_>, edited: PlanRef<'_>, name: &CStr, duplicate: bool) -> CString {
     let mut base = [0; 400];
     write_wide(&mut base, name);
     let mut root = wide_content(&base).to_vec();
@@ -4503,7 +4505,7 @@ fn type_title(types: PlanRef<'_>, edited: PlanRef<'_>, name: &CStr, duplicate: b
     CString::new(String::from_utf16_lossy(&candidate)).unwrap_or_default()
 }
 
-fn default_layers(mut t: PlanEdit<'_>) {
+pub(crate) fn default_layers(mut t: PlanEdit<'_>) {
     t.set_text(c"use", c"interior");
     t.set_number(c"main", 1.0);
     t.default_array(c"layers");
@@ -4547,6 +4549,11 @@ impl TypeEditor {
                 *usage.entry(lower.to_owned()).or_default() += 1;
             }
         }
+        let described = types
+            .children()
+            .filter(|t| construction::has_type(plan, t.id()))
+            .map(|t| t.id().to_owned())
+            .collect();
         let pony = settings.field(c"ponyDefaults");
         Some(Self {
             types: types.duplicate()?,
@@ -4554,6 +4561,7 @@ impl TypeEditor {
             interior,
             usage,
             pony: [c"lowerTypeId", c"upperTypeId"].map(|name| pony.text(name).to_owned()),
+            described,
             index: exterior,
             layer: 0,
             headline_dirty: false,
@@ -4583,6 +4591,7 @@ impl TypeEditor {
             || index == self.exterior
             || index == self.interior
             || self.uses(t) > 0
+            || self.described.iter().any(|id| id.as_c_str() == t.id())
             || self.pony.iter().any(|id| id.as_c_str() == t.id())
     }
 
@@ -4686,23 +4695,37 @@ impl TypeEditor {
         let mut settings = plan.field(c"settings");
         settings.set_text(c"exteriorWallType", exterior.id());
         settings.set_text(c"interiorWallType", interior.id());
-        settings.set_number(c"exteriorWallThickness", wall_width(exterior));
-        settings.set_number(c"interiorWallThickness", wall_width(interior));
-        let mut walls = plan.field(c"walls");
-        for i in 0..walls.view().count() {
-            let mut w = walls.at(i);
-            let name = w.view().text(c"typeId");
-            if name.is_empty() {
-                continue;
-            }
-            let width = wall_width(types.find_id(name));
-            if width > 0.0 && (width - w.view().num(c"thickness")).abs() > 1e-6 {
-                w.set_number(c"thickness", width);
-            }
-        }
-        plan.replace(c"wallTypes", self.types);
+        fit_walls(plan, self.types);
         true
     }
+}
+
+/// Replace the wall types, and give every wall and default its new width.
+pub(crate) fn fit_walls(mut plan: PlanEdit<'_>, types: json::Owned) {
+    let list = types.view();
+    let mut settings = plan.ensure_object(c"settings");
+    for (key, thickness) in [
+        (c"exteriorWallType", c"exteriorWallThickness"),
+        (c"interiorWallType", c"interiorWallThickness"),
+    ] {
+        let width = wall_width(list.find_id(settings.view().text(key)));
+        if width > 0.0 {
+            settings.set_number(thickness, width);
+        }
+    }
+    let mut walls = plan.field(c"walls");
+    for i in 0..walls.view().count() {
+        let mut w = walls.at(i);
+        let name = w.view().text(c"typeId");
+        if name.is_empty() {
+            continue;
+        }
+        let width = wall_width(list.find_id(name));
+        if width > 0.0 && (width - w.view().num(c"thickness")).abs() > 1e-6 {
+            w.set_number(c"thickness", width);
+        }
+    }
+    plan.replace(c"wallTypes", types);
 }
 
 fn field_text(display: &[u16]) -> Option<CString> {
@@ -5208,7 +5231,7 @@ fn new_layer() -> json::Owned {
     layer
 }
 
-fn finish_layer(mut row: PlanEdit<'_>, other_width: f64) -> bool {
+pub(crate) fn finish_layer(mut row: PlanEdit<'_>, other_width: f64) -> bool {
     let thickness = row.view().num(c"thickness");
     let total = other_width + thickness;
     if !(0.0625..=1200.0).contains(&total)

@@ -623,6 +623,15 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"tools.assistantReview", ASSISTANT_REVIEW),
     (c"estimating.importPriced", ESTIMATE_IMPORT),
     (c"annotate.smartMacros", SMART_MACROS),
+    (c"annotate.objectProperties", OBJECT_PROPERTIES),
+    (c"annotate.viewLabels", VIEW_LABELS),
+    (c"build.assemblies", ASSEMBLIES),
+    (c"tools.drawingInspector", DRAWING_INSPECTOR),
+    (c"tools.officeStandards", OFFICE_STANDARDS),
+    (c"tools.compareRevisions", COMPARE_REVISIONS),
+    (c"tools.renovation", RENOVATION),
+    (c"layout.generateSet", GENERATE_SET),
+    (c"estimating.complete", COMPLETE_ESTIMATE),
     (c"help.checkUpdates", CHECK_UPDATES),
     (c"help.about", ABOUT),
     (c"openings.flipHinge", HINGE),
@@ -3024,6 +3033,42 @@ pub unsafe extern "C" fn extra_command(cmd: i32) -> bool {
         }
         SMART_MACROS => {
             unsafe { crate::smart_macros::show() };
+            return true;
+        }
+        OBJECT_PROPERTIES => {
+            unsafe { crate::property_browser::show() };
+            return true;
+        }
+        VIEW_LABELS => {
+            unsafe { crate::view_labels::show() };
+            return true;
+        }
+        ASSEMBLIES => {
+            unsafe { crate::construction::show() };
+            return true;
+        }
+        DRAWING_INSPECTOR => {
+            unsafe { crate::drawing_check::show() };
+            return true;
+        }
+        OFFICE_STANDARDS => {
+            unsafe { crate::office_standards::show() };
+            return true;
+        }
+        COMPARE_REVISIONS => {
+            unsafe { crate::revisions::show() };
+            return true;
+        }
+        RENOVATION => {
+            unsafe { crate::renovation::show() };
+            return true;
+        }
+        GENERATE_SET => {
+            unsafe { crate::sheet_sets::show() };
+            return true;
+        }
+        COMPLETE_ESTIMATE => {
+            unsafe { crate::estimate_review::show() };
             return true;
         }
         TRACE_PLAN => {

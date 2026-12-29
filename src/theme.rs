@@ -587,6 +587,26 @@ mod windowing {
             title
         }
 
+        /// The heading that a list view keeps for one of its groups.
+        pub(super) fn group_label(self, id: i32) -> [u16; 256] {
+            let mut title = [0u16; 256];
+            if self.class() != Class::Report {
+                return title;
+            }
+            let mut group = tagLVGROUP {
+                cbSize: size_of::<tagLVGROUP>() as u32,
+                mask: 1,
+                pszHeader: title.as_mut_ptr(),
+                cchHeader: title.len() as i32,
+                ..Default::default()
+            };
+            // SAFETY: the class was just checked. LVM_GETGROUPINFO copies at
+            // most the given number of units into the local buffer.
+            unsafe { self.send(4096 + 149, id as u64, record_address(&mut group)) };
+            title[255] = 0;
+            title
+        }
+
         /// Create the edit or the choice list of one report cell.
         pub(super) fn create_cell(self, combo: bool, at: tagRECT) -> Option<Self> {
             let (more, class, style) = if combo {
@@ -681,6 +701,31 @@ mod windowing {
         }
     }
 
+    /// Write a label over the same words in another color. The caller has
+    /// saved the context, so its font comes back later.
+    pub(super) fn relabel(
+        dc: *mut c_void,
+        area: tagRECT,
+        margin: i32,
+        text: WideText<'_>,
+        font: i64,
+        colors: InterfacePalette,
+    ) {
+        let mut words = tagRECT { left: area.left + margin, ..area };
+        // SAFETY: GDI looks the handles up, reads terminated text and may
+        // rewrite one local rectangle.
+        unsafe {
+            SelectObject(dc, handle(font));
+            DrawTextW(dc, text.input(), -1, &mut words, 32 | 1024 | 2048);
+            words = tagRECT { right: (words.right + 2).min(area.right), ..area };
+            fill(dc, words, colors.field);
+            words.left += margin;
+            SetBkMode(dc, 1);
+            SetTextColor(dc, colors.text);
+            DrawTextW(dc, text.input(), -1, &mut words, 4 | 32 | 256 | 2048);
+        }
+    }
+
     /// The size and shape of the font that a window has just named.
     pub(super) fn font_shape(font: i64) -> Option<tagLOGFONTW> {
         let mut shape = tagLOGFONTW::default();
@@ -770,6 +815,30 @@ mod lent {
                 (&raw const (*list).iItem).read_unaligned(),
                 (&raw const (*list).iSubItem).read_unaligned(),
             ))
+        }
+    }
+
+    /// One stage of drawing a group heading in a list view.
+    #[derive(Clone, Copy)]
+    pub(super) struct Heading {
+        pub(super) stage: u32,
+        pub(super) dc: *mut c_void,
+        pub(super) group: i32,
+        pub(super) text: tagRECT,
+    }
+
+    /// # Safety
+    /// `lp` is zero or lent by a list view with NM_CUSTOMDRAW.
+    pub(super) unsafe fn heading(lp: i64) -> Option<Heading> {
+        let draw = record::<tagNMLVCUSTOMDRAW>(lp)?;
+        // SAFETY: the list view fills in its record for every stage.
+        unsafe {
+            ((&raw const (*draw).dwItemType).read_unaligned() == 1).then(|| Heading {
+                stage: (&raw const (*draw).nmcd.dwDrawStage).read_unaligned(),
+                dc: (&raw const (*draw).nmcd.hdc).read_unaligned(),
+                group: (&raw const (*draw).nmcd.dwItemSpec).read_unaligned() as i32,
+                text: (&raw const (*draw).rcText).read_unaligned(),
+            })
         }
     }
 
@@ -1691,6 +1760,29 @@ unsafe fn bar_reply(lp: i64, colors: &InterfacePalette) -> Option<i64> {
     }
 }
 
+/// Windows always writes the headings of list groups in dark blue. Ask to
+/// be told when one is done, and write it again in the text color.
+fn heading_reply(list: *mut c_void, heading: lent::Heading) -> Option<i64> {
+    match heading.stage {
+        1 => Some(16),
+        2 => {
+            let list = Window::new(list)?;
+            let title = list.group_label(heading.group);
+            let font = list.ask(Ask::Font);
+            let colors = ui_colors();
+            // The line and the arrow after the words stay as they are.
+            let margin = MulDiv(12, list.dpi(), 96);
+            // SAFETY: the context is lent until this message returns, and
+            // nothing else saves it here.
+            let _saved = unsafe { SavedDc::save(heading.dc) }?;
+            let text = WideText::new(&title)?;
+            windowing::relabel(heading.dc, heading.text, margin, text, font, colors);
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 /// The answer of the dark palette to one message, if it has one.
 ///
 /// # Safety
@@ -1705,11 +1797,13 @@ unsafe fn dark_reply(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> Option<i64> 
         78 => {
             // SAFETY: WM_NOTIFY lends a record that begins with a header.
             let notice = unsafe { lent::notice(lp) }.filter(|notice| notice.code == -12)?;
-            if Window::new(notice.from)?.class() != Class::Toolbar {
-                return None;
+            match Window::new(notice.from)?.class() {
+                // SAFETY: a toolbar sent this record for custom drawing.
+                Class::Toolbar => unsafe { bar_reply(lp, &ui_colors()) },
+                // SAFETY: a list view sent this record for custom drawing.
+                Class::Report => heading_reply(notice.from, unsafe { lent::heading(lp) }?),
+                _ => None,
             }
-            // SAFETY: a toolbar sent this record for custom drawing.
-            unsafe { bar_reply(lp, &ui_colors()) }
         }
         43 => {
             // SAFETY: WM_DRAWITEM lends one drawing record.

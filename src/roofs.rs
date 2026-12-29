@@ -2128,7 +2128,8 @@ pub(crate) fn rebuild_planes(
             return status;
         }
     }
-    apply_planes(library, drawing, drafts);
+    apply_planes(library, drawing.reborrow(), drafts);
+    construction::fit_roofs(drawing);
     status.built = true;
     status
 }

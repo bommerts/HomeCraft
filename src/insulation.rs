@@ -8,7 +8,7 @@ use crate::*;
 use std::ffi::{CStr, CString};
 
 /// 1 m2.K/W in h.ft2.F/Btu.
-const R_PER_RSI: f64 = 5.678263;
+pub(crate) const R_PER_RSI: f64 = 5.678263;
 const METRE: f64 = 0.0254;
 const LAYER_LIMIT: usize = 24;
 const FRAMED_LIMIT: usize = 6;
@@ -641,7 +641,7 @@ fn save_assembly(mut plan: PlanEdit<'_>, a: &Assembly) -> Result<(), &'static st
 }
 
 /// Changes when any layer that affects the result changes.
-fn type_signature(kind: PlanRef<'_>) -> CString {
+pub(crate) fn type_signature(kind: PlanRef<'_>) -> CString {
     let mut text = kind.text(c"use").to_string_lossy().into_owned();
     for l in kind.field(c"layers").children() {
         text += &format!(
@@ -654,6 +654,9 @@ fn type_signature(kind: PlanRef<'_>) -> CString {
             l.num(c"spacing"),
             l.flag(c"insulation")
         );
+        if l.has(c"r") {
+            text += &format!("/{}", l.num(c"r"));
+        }
     }
     let hash = text.bytes().fold(14695981039346656037u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(1099511628211)
@@ -760,6 +763,27 @@ fn still_air(inches: f64) -> Value {
     }
 }
 
+/// The R-value a plan layer states, in its own field or else in its name.
+fn stated_r(layer: PlanRef<'_>, name: &str) -> Option<Value> {
+    Some(layer.num(c"r"))
+        .filter(|r| *r > 0. && *r <= 200.)
+        .or_else(|| labelled_r(name))
+        .map(|r| Value::Rsi(r / R_PER_RSI))
+}
+
+/// Nominal R of one plan layer, without framing or air films. None if the
+/// plan does not say enough.
+pub(crate) fn nominal_r(layer: PlanRef<'_>) -> Option<f64> {
+    let name = layer.text(c"name").to_string_lossy();
+    let inches = layer.num(c"thickness");
+    let value = stated_r(layer, &name).or_else(|| match layer.text(c"role").to_bytes() {
+        b"framing" if layer.flag(c"insulation") => None,
+        b"framing" | b"air" => Some(still_air(inches)),
+        _ => known_material(&name, &layer.text(c"material").to_string_lossy()).map(|m| m.value),
+    })?;
+    value.rsi(inches).map(|rsi| rsi * R_PER_RSI)
+}
+
 /// Wall types list their layers from the outside in.
 fn from_wall_type(kind: PlanRef<'_>) -> Result<Assembly, &'static str> {
     let rows = kind.field(c"layers");
@@ -784,7 +808,7 @@ fn from_wall_type(kind: PlanRef<'_>) -> Result<Assembly, &'static str> {
         let name = clean_name(&row.text(c"name").to_string_lossy());
         let id = row.text(c"material").to_string_lossy();
         let inches = row.num(c"thickness");
-        let rated = labelled_r(&name).map(|r| Value::Rsi(r / R_PER_RSI));
+        let rated = stated_r(row, &name);
         let mut layer = Layer {
             name: if name.is_empty() { "Layer".into() } else { name },
             inches,

@@ -2157,6 +2157,33 @@ static void design_catalog_commands(void) {
     command(NEW_PLAN);
     check_ui_idle();
 }
+/* Thousands of row messages at each refill or close can stall a busy PC. */
+static LRESULT CALLBACK count_row_deletions(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (msg == WM_NOTIFY && ((NMHDR *)lp)->code == LVN_DELETEITEM)
+        ++*(int *)data;
+    if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(h, count_row_deletions, id);
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void library_clear_commands(void) {
+    command(NEW_PLAN);
+    panel_reveal(P_BROWSER, "");
+    HWND h = browser_control(P_BROWSER, 0), list = GetDlgItem(h, 60);
+    int total = catalog_search(h, L""), deleted = 0;
+    CHECK(total > 4096 && SetWindowSubclass(h, count_row_deletions, 613, (DWORD_PTR)&deleted));
+    CHECK(catalog_search(h, L"zzzz no such item") == 0 && !deleted);
+    CHECK(catalog_search(h, L"") == total && !deleted);
+    /* Closing the program retires the panel before its window is destroyed. */
+    dock_dispose();
+    CHECK(!IsWindow(list) && !IsWindow(h));
+    if (deleted)
+        fprintf(stderr, "%d of %d library rows sent a message at close\n", deleted, total);
+    CHECK(!deleted);
+    dock_init();
+    command(DOCK_RESTORE);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 #include "inventory_tests.h"
 static int x18_target;
 /* Rows stay in file order, and their data is the zero-based row number. */
@@ -10797,7 +10824,7 @@ static void redline_commands(const wchar_t *dir) {
     CHECK(count(get(redline_file(), "marks")) == 2);
 
     expect_step((DialogStep){247, NULL, NULL, track_redlines});
-    expect_inspector(L"Update Markup", redline_details);
+    expect_inspector(L"Update Task", redline_details);
     command(redlines);
     Json *mark = at(get(redline_file(), "marks"), 1);
     CHECK(is(mark, "status", "progress") && is(mark, "assignee", "Drafting"));
@@ -19883,6 +19910,17 @@ static void assistant_commands(const wchar_t *dir) {
     check_ui_idle();
 }
 
+#include "test_property_browser.h"
+#include "test_view_labels.h"
+#include "test_construction.h"
+#include "test_drawing_check.h"
+#include "test_office_standards.h"
+#include "test_revisions.h"
+#include "test_renovation.h"
+#include "test_sheet_sets.h"
+#include "test_estimate_review.h"
+#include "test_redline_tasks.h"
+
 int main(int argc, char **argv) {
     CHECK(argc <= 2);
     int runs = 0;
@@ -19939,6 +19977,7 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_commands());
     RUN_TEST(catalog_commands());
     RUN_TEST(design_catalog_commands());
+    RUN_TEST(library_clear_commands());
     RUN_TEST(x18_library_commands());
     RUN_TEST(x18_detail_commands());
     RUN_TEST(texture_commands(dir));
@@ -20084,6 +20123,16 @@ int main(int argc, char **argv) {
     RUN_TEST(survey_commands(dir));
     RUN_TEST(assistant_commands(dir));
     RUN_TEST(smart_macro_commands(dir));
+    RUN_TEST(property_browser_commands(dir));
+    RUN_TEST(view_labels_commands(dir));
+    RUN_TEST(construction_commands(dir));
+    RUN_TEST(drawing_check_commands(dir));
+    RUN_TEST(office_standards_commands(dir));
+    RUN_TEST(revisions_commands(dir));
+    RUN_TEST(renovation_commands(dir));
+    RUN_TEST(sheet_sets_commands(dir));
+    RUN_TEST(estimate_review_commands(dir));
+    RUN_TEST(redline_tasks_commands(dir));
 #undef RUN_TEST
     CHECK(runs > 0);
     SendMessageW(host, WM_CLOSE, 0, 0);

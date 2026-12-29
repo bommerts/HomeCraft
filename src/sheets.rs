@@ -51,7 +51,7 @@ unsafe fn line(dc: *mut c_void, x: i32, y: i32, u: i32, z: i32) {
     LineTo(dc, u, z);
 }
 
-fn printed_scale(item: PlanRef<'_>) -> std::ffi::CString {
+pub(crate) fn printed_scale(item: PlanRef<'_>) -> std::ffi::CString {
     let index = scale_of(item);
     let mut text = scales[index].name.text().to_bytes().to_vec();
     if imperial_scale(index) {
@@ -84,7 +84,7 @@ pub(crate) fn local_calendar_date() -> String {
 
 /// Unknown names stay literal. Scan at most the longest supported key
 /// between percent signs, even if a drawing contains an enormous note.
-fn expand_sheet_text(
+pub(crate) fn expand_sheet_text(
     mut input: &[u8],
     layout: PlanRef<'_>,
     sheet: PlanRef<'_>,
@@ -1656,7 +1656,13 @@ unsafe fn draw_item(
     }
     let kind = item.text(c"kind").to_bytes();
     match kind {
-        b"plan" => return unsafe { viewport(dc, layout, item, r) },
+        b"plan" => {
+            let draw = || unsafe { viewport(dc, layout, item, r) };
+            if layout.flag(c"_quick") {
+                return draw();
+            }
+            return crate::renovation::on_sheet(output, draw);
+        }
         b"image" => return unsafe { draw_picture(dc, layout, item, r) },
         b"view3d" | b"elevation" => {
             let legacy = kind == b"view3d"
@@ -2387,29 +2393,41 @@ fn place_table(
     layout: PlanRef<'_>,
     sheet: PlanRef<'_>,
     space: &PageSpace,
-    mut item: PlanEdit<'_>,
+    item: PlanEdit<'_>,
     table: &ScheduleMetrics<'_>,
     from: i32,
 ) -> Option<i32> {
     if page_items(layout, sheet).count() >= 2048 {
         return None;
     }
-    let frame = frame_of(layout, sheet);
-    let inset = frame.m + frame.pad;
-    let width = frame.w - 2. * inset - frame.right;
-    let height = frame.h - 2. * inset - frame.bottom;
-    let area = area_of(layout, sheet);
+    let size = table_font(frame_of(layout, sheet));
+    place_table_in(area_of(layout, sheet), size, space, item, table, from)
+}
+
+/// The text size for schedules on this paper, in points.
+pub(crate) fn table_font(frame: PaperFrame) -> f64 {
     let long = fmax(frame.w, frame.h);
-    item.set_number(
-        c"fontSize",
-        if long >= 30. {
-            10.
-        } else if long >= 22. {
-            9.
-        } else {
-            7.
-        },
-    );
+    if long >= 30. {
+        10.
+    } else if long >= 22. {
+        9.
+    } else {
+        7.
+    }
+}
+
+/// Place rows from this one on, and return the first row that is left.
+pub(crate) fn place_table_in(
+    area: Bounds,
+    font: f64,
+    space: &PageSpace,
+    mut item: PlanEdit<'_>,
+    table: &ScheduleMetrics<'_>,
+    from: i32,
+) -> Option<i32> {
+    let width = area.hi.x - area.lo.x;
+    let height = area.hi.y - area.lo.y;
+    item.set_number(c"fontSize", font);
     if from != 0 {
         item.set_number(c"rowFrom", from as f64)
     }
@@ -2423,7 +2441,7 @@ fn place_table(
         (space.position(area, size, 0.45)?, table.rows())
     } else {
         let pos = space.position(area, v(size.x, height), 0.45)?;
-        let right = space.right_edge(pos.x, inset, width, height, 0.45);
+        let right = space.right_edge(pos.x, area, 0.45);
         let to = table.split(&mut item, v(right - pos.x, height))?;
         if to <= from {
             return None;

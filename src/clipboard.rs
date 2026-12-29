@@ -707,6 +707,28 @@ fn paste_assets(
     true
 }
 
+/// Add the finishes, pictures, layers and styles that these detached rows
+/// use, so that they can be kept outside the drawing.
+pub(crate) fn pack_definitions(
+    rows: PlanEdit<'_>,
+    source: PlanRef<'_>,
+    library: PlanRef<'_>,
+    catalog: PlanRef<'_>,
+) -> bool {
+    pack_assets(rows, source, library, catalog)
+}
+
+/// Bring the definitions packed with some rows into a drawing, and link the
+/// rows to them. The rows themselves are not added.
+pub(crate) fn adopt_definitions(
+    dest: PlanEdit<'_>,
+    rows: PlanEdit<'_>,
+    library: PlanRef<'_>,
+) -> bool {
+    // No drawing uses this number, so every definition is treated as foreign.
+    paste_assets(dest, rows, library, u32::MAX)
+}
+
 #[cfg(test)]
 mod asset_tests {
     use super::*;

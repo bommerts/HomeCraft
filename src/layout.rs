@@ -15,12 +15,14 @@ use std::{
     ops::RangeInclusive,
 };
 
-const MAX_SHEETS: i32 = 128;
+pub(crate) const MAX_SHEETS: i32 = 128;
 const MAX_ITEMS: i32 = 2048;
 const MAX_PICTURES: i32 = 256;
 const MAX_PICTURE_BYTES: usize = 12 * 1024 * 1024;
 const EPSILON: f64 = 1e-6;
 const MASTER: &CStr = c"__master__";
+/// Where the title block goes. A page can override the project default.
+const STRIPS: [&CStr; 4] = [c"none", c"right", c"bottom", c"auto"];
 
 /// Paper names and sizes in inches.
 const PAPERS: [(&CStr, f64, f64); 10] = [
@@ -280,7 +282,7 @@ fn chosen_scale(o: PlanRef<'_>) -> Option<usize> {
 }
 
 /// The last scale which fits, or the first when none of them do.
-fn last_fit(range: RangeInclusive<usize>, fits: impl Fn(f64) -> bool) -> usize {
+pub(crate) fn last_fit(range: RangeInclusive<usize>, fits: impl Fn(f64) -> bool) -> usize {
     let first = *range.start();
     range.rev().find(|&i| fits(SCALES[i].1)).unwrap_or(first)
 }
@@ -324,9 +326,14 @@ pub(crate) fn frame_of(layout: PlanRef<'_>, sheet: PlanRef<'_>) -> PaperFrame {
         bottom: 0.0,
         pad: if fmax(w, h) >= 20.0 { 0.3 } else { 0.2 },
     };
-    if !defaults.is(c"strip", c"none") {
-        if defaults.is(c"strip", c"right")
-            || (!defaults.is(c"strip", c"bottom") && w >= h && w >= 16.5)
+    let strips = if one_of(sheet, c"strip", &STRIPS) {
+        sheet
+    } else {
+        defaults
+    };
+    if !strips.is(c"strip", c"none") {
+        if strips.is(c"strip", c"right")
+            || (!strips.is(c"strip", c"bottom") && w >= h && w >= 16.5)
         {
             frame.right = clamp(w * 0.09, 2.25, 3.5);
         } else {
@@ -486,7 +493,7 @@ fn floor_box(b: Bounds, divisor: f64) -> V {
 }
 
 /// The paper needed for a drawing and the space around it.
-fn plan_paper(b: Bounds, divisor: f64) -> V {
+pub(crate) fn plan_paper(b: Bounds, divisor: f64) -> V {
     let ext = floor_box(b, divisor);
     v(ext.x / divisor + 0.6, ext.y / divisor + 0.6)
 }
@@ -589,7 +596,7 @@ fn enlarged_fit(metric: bool, fits: impl Fn(f64) -> bool) -> Option<usize> {
 
 /// Enlarge a new detail only while it takes up to a third of the sheet each
 /// way, which leaves room to stack others beside it.
-fn detail_fit(drawn: Bounds, room: V, metric: bool) -> usize {
+pub(crate) fn detail_fit(drawn: Bounds, room: V, metric: bool) -> usize {
     let share = mul(room, 1.0 / 3.0);
     enlarged_fit(metric, |divisor| {
         fits_within(plan_paper(drawn, divisor), share)
@@ -900,6 +907,21 @@ fn clean_items(items: &mut PlanEdit<'_>, seen: &mut Seen, facts: Option<&PlanFac
     }
 }
 
+/// Give new items the IDs and default fields that loading a plan would add,
+/// so a saved page reads back exactly as it was made.
+pub(crate) fn settle_items(items: &mut PlanEdit<'_>, level: &CStr, set: &CStr) {
+    let facts = PlanFacts {
+        first_level: level.to_owned(),
+        layer_set: set.to_owned(),
+        overview: Bounds::default(),
+    };
+    let mut seen = Seen {
+        ids: HashSet::new(),
+        pictures: HashSet::new(),
+    };
+    clean_items(items, &mut seen, Some(&facts));
+}
+
 /// Supply the fields missing from a drawing in an older or imported plan.
 fn fill_item(o: &mut PlanEdit<'_>, kind: &CStr, facts: &PlanFacts) {
     let any = |kinds: &[&CStr]| kinds.iter().any(|&k| k == kind);
@@ -971,8 +993,7 @@ fn clean_layout(layout: &mut PlanEdit<'_>, facts: Option<&PlanFacts>) -> HashSet
 
     let mut defaults = layout.field(c"defaults");
     PaperDefaults::STANDARD.apply(&mut defaults);
-    let strips = [c"none", c"right", c"bottom", c"auto"];
-    if !one_of(defaults.view(), c"strip", &strips) {
+    if !one_of(defaults.view(), c"strip", &STRIPS) {
         defaults.set_text(c"strip", c"auto");
     }
     let margin = clamp(defaults.view().number(c"margin", 0.5), 0.1, 2.0);
@@ -1007,11 +1028,16 @@ fn clean_layout(layout: &mut PlanEdit<'_>, facts: Option<&PlanFacts>) -> HashSet
             s.set_flag(c"customNumber", true);
         }
         defaults.apply(&mut s);
+        if !one_of(s.view(), c"strip", &STRIPS) {
+            s.unset(c"strip");
+        }
         require_kind(&mut s, c"items", ARRAY);
+        crate::sheet_sets::clean_marks(&mut s);
         clean_items(&mut s.field(c"items"), &mut seen, facts);
         i += 1;
     }
     renumber_sheets(&mut sheets);
+    crate::sheet_sets::clean_record(layout);
 
     let (mut revisions, sheets) = layout.field_with(c"revisions", c"sheets");
     for i in (0..revisions.view().count()).rev() {
@@ -2331,7 +2357,10 @@ pub(crate) unsafe fn quick_layout(
         select,
     )?;
     // SAFETY: all inputs were copied before measuring the live views.
-    Some(draft.finish(|item| unsafe { measured_sheet_extent(item) }))
+    let mut layout = draft.finish(|item| unsafe { measured_sheet_extent(item) });
+    // Never saved. The pages show the plan itself and are not layout sheets.
+    layout.edit().set_flag(c"_quick", true);
+    Some(layout)
 }
 
 /// # Safety
@@ -3196,6 +3225,10 @@ impl PageSpace {
         Self { occupied }
     }
 
+    pub(crate) fn occupy(&mut self, bounds: Bounds) {
+        self.occupied.push((bounds, 0.));
+    }
+
     pub(crate) fn position(&self, area: Bounds, size: V, gap: f64) -> Option<V> {
         let most = extent(area);
         if size.x > most.x + EPSILON || size.y > most.y + EPSILON {
@@ -3212,10 +3245,10 @@ impl PageSpace {
         vacant_position(area, &mut taken, size, gap)
     }
 
-    pub(crate) fn right_edge(&self, x: f64, inset: f64, width: f64, height: f64, gap: f64) -> f64 {
-        let mut right = inset + width;
+    pub(crate) fn right_edge(&self, x: f64, area: Bounds, gap: f64) -> f64 {
+        let mut right = area.hi.x;
         for &(rect, _) in &self.occupied {
-            if rect.lo.x > x && rect.hi.y > inset && rect.lo.y < inset + height {
+            if rect.lo.x > x && rect.hi.y > area.lo.y && rect.lo.y < area.hi.y {
                 right = fmin(right, rect.lo.x - gap);
             }
         }
@@ -3804,7 +3837,7 @@ pub unsafe extern "C" fn send_sheet_view(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LevelPlan {
+pub(crate) enum LevelPlan {
     Empty,
     Floor,
     Foundation,
@@ -3812,7 +3845,7 @@ enum LevelPlan {
 
 /// Choose the plan to draw for a level. One with only foundation walls gets
 /// a foundation plan.
-fn level_plan(p: PlanRef<'_>, level: &CStr) -> LevelPlan {
+pub(crate) fn level_plan(p: PlanRef<'_>, level: &CStr) -> LevelPlan {
     let on_level = |o: &PlanRef<'_>| o.is(c"levelId", level);
     let mut walls = p.field(c"walls").children().filter(on_level).peekable();
     if walls.peek().is_some() {
@@ -3975,7 +4008,7 @@ pub unsafe extern "C" fn sheet_elevations(
     unsafe { place_elevations(layout, page, usize::try_from(scale_index0).ok()) }
 }
 
-fn perspective_title(rear: bool) -> &'static CStr {
+pub(crate) fn perspective_title(rear: bool) -> &'static CStr {
     if rear {
         c"Rear Perspective"
     } else {
@@ -3984,7 +4017,7 @@ fn perspective_title(rear: bool) -> &'static CStr {
 }
 
 /// A camera that shows the whole plan from the front or rear.
-fn overview_pose(b: Bounds, rear: bool) -> json::Owned {
+pub(crate) fn overview_pose(b: Bounds, rear: bool) -> json::Owned {
     let center = middle(b);
     let d = fmax(300.0, dist(b.lo, b.hi) * 1.1);
     let offset = mul(v(-0.5, 0.86), if rear { -d } else { d });
@@ -4004,7 +4037,7 @@ fn overview_pose(b: Bounds, rear: bool) -> json::Owned {
 }
 
 /// Equal picture cells in one or two columns, centered on the page.
-fn picture_cells(area: Bounds, n: usize) -> (Vec<V>, V) {
+pub(crate) fn picture_cells(area: Bounds, n: usize) -> (Vec<V>, V) {
     let cols = if n == 1 { 1 } else { 2 };
     let rows = n.div_ceil(cols);
     let (columns, lines) = (cols as f64, rows as f64);
@@ -4068,15 +4101,22 @@ unsafe fn default_3d(mut layout: PlanEdit<'_>, drawing: PlanRef<'_>, library: Pl
     true
 }
 
-fn has_electrical(drawing: PlanRef<'_>, library: PlanRef<'_>, level: &CStr) -> bool {
+/// Whether a floor has catalog items in any of these category groups.
+pub(crate) fn has_category(
+    drawing: PlanRef<'_>,
+    library: PlanRef<'_>,
+    level: &CStr,
+    groups: &[&[u8]],
+) -> bool {
     drawing
         .field(c"objects")
         .children()
         .filter(|o| o.is(c"levelId", level))
         .any(|o| {
             let category = catalog_definition(library, o).text(c"category").to_bytes();
-            starts_with_ignoring_case(category, b"Electrical")
-                || starts_with_ignoring_case(category, b"Lighting")
+            groups
+                .iter()
+                .any(|group| starts_with_ignoring_case(category, group))
         })
 }
 
@@ -4132,7 +4172,7 @@ unsafe fn build_pages(mut layout: PlanEdit<'_>) -> bool {
         }
     }
     for &level in &levels {
-        if has_electrical(drawing, library, level.id()) {
+        if has_category(drawing, library, level.id(), &[b"Electrical", b"Lighting"]) {
             let title = join_text(&[cut(level.text(c"name"), 460), b" Electrical Plan"]);
             if !unsafe {
                 default_plan_page(layout.reborrow(), level, Some(&title), c"electrical-plan")
@@ -4161,7 +4201,8 @@ unsafe fn default_schedules(
         if matches!(
             id.to_bytes(),
             b"framing" | b"wall-schedule" | b"room-schedule"
-        ) {
+        ) || crate::construction::part_schedule(id)
+        {
             continue;
         }
         let finishes = id == c"room-finish-schedule";
@@ -4236,26 +4277,30 @@ fn hide_service_roofs(sets: &mut PlanEdit<'_>) {
     }
 }
 
-/// Add the layer sets used by printed plans.
-fn print_layers(drawing: &mut PlanEdit<'_>, library: PlanRef<'_>) {
+/// Add the stock layer sets with these IDs that a drawing does not have yet.
+pub(crate) fn add_stock_sets(drawing: &mut PlanEdit<'_>, library: PlanRef<'_>, ids: &[&CStr]) {
     let mut sets = drawing.ensure_array(c"layerSets");
     let stock = library
         .field(c"templates")
         .find_id(c"blank")
         .property(c"plan.layerSets");
     for row in stock.children() {
-        if one_of(
-            row,
-            c"id",
-            &[c"floor-plan", c"foundation-plan", c"roof-plan"],
-        ) && sets.view().find_id(row.id()).is_null()
-        {
+        if ids.contains(&row.id()) && sets.view().find_id(row.id()).is_null() {
             if let Some(set) = row.duplicate() {
                 sets.append_owned(set);
             }
         }
     }
-    hide_service_roofs(&mut sets);
+}
+
+/// Add the layer sets used by printed plans.
+fn print_layers(drawing: &mut PlanEdit<'_>, library: PlanRef<'_>) {
+    add_stock_sets(
+        drawing,
+        library,
+        &[c"floor-plan", c"foundation-plan", c"roof-plan"],
+    );
+    hide_service_roofs(&mut drawing.field(c"layerSets"));
 }
 
 #[cfg(test)]

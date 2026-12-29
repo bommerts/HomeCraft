@@ -1389,7 +1389,10 @@ fn annotation_stamp(drawing: PlanRef<'_>) -> u64 {
     for def in drawing.field(c"cadBlockDefs").children() {
         hash = def.field(c"texts").stamp(hash);
     }
-    hash
+    for camera in drawing.field(c"cameras").children() {
+        hash = camera.field(c"notes").stamp(hash);
+    }
+    drawing.settings().field(c"viewLabels").stamp(hash)
 }
 
 fn annotation_draft(drawing: PlanRef<'_>) -> (u64, json::Owned) {
@@ -1400,7 +1403,14 @@ fn annotation_draft(drawing: PlanRef<'_>) -> (u64, json::Owned) {
             .children()
             .map(|d| d.field(c"texts")),
     );
-    for source in groups.flat_map(|g| g.children()) {
+    let groups = groups.chain(
+        drawing
+            .field(c"cameras")
+            .children()
+            .map(|camera| camera.field(c"notes")),
+    );
+    let templates = view_labels::label_templates(drawing);
+    for source in groups.flat_map(|g| g.children()).chain(templates) {
         let mut list = rows.edit();
         let mut row = list.append_object();
         for key in MACRO_FIELDS {
@@ -1431,6 +1441,26 @@ fn commit_annotation_draft(mut drawing: PlanEdit<'_>, updated: PlanRef<'_>) {
     for i in 0..defs.view().count() {
         apply(defs.at(i).into_field(c"texts"));
     }
+    let mut cameras = drawing.field(c"cameras");
+    for i in 0..cameras.view().count() {
+        apply(cameras.at(i).into_field(c"notes"));
+    }
+    let templates = updated.children().skip(index as usize);
+    view_labels::set_label_templates(drawing, templates.map(|row| row.text(c"text")));
+}
+
+/// Whether every label template would still fit after a macro is renamed. A
+/// template past its limit is not kept when the plan is opened again.
+fn templates_fit(drawing: PlanRef<'_>, draft: PlanRef<'_>, old: &CStr, new: &CStr) -> bool {
+    let templates = view_labels::label_templates(drawing).count();
+    let from = macro_reference(old.to_bytes());
+    let first = (draft.count().max(0) as usize).saturating_sub(templates);
+    draft.children().skip(first).all(|row| {
+        let text = row.text(c"text").to_bytes();
+        let uses = text.windows(from.len()).filter(|part| *part == from).count();
+        let more = new.count_bytes().saturating_sub(old.count_bytes());
+        uses == 0 || text.len() + uses * more <= view_labels::MAX_TEMPLATE
+    })
 }
 
 pub(crate) struct MacroBook {
@@ -1529,7 +1559,9 @@ impl MacroBook {
                 let (_, notes) = self
                     .annotations
                     .get_or_insert_with(|| annotation_draft(drawing));
-                if !rename_references(notes.edit(), self.macros.edit(), old, name) {
+                if !templates_fit(drawing, notes.view(), old, name)
+                    || !rename_references(notes.edit(), self.macros.edit(), old, name)
+                {
                     // No fields have been applied. Restore the original row
                     // and keep the edit dialog open for a shorter name.
                     self.macros.edit().exchange(index, previous);
@@ -1970,7 +2002,7 @@ unsafe fn manage_macros() {
     }
 }
 
-const MAX_NOTE_STYLES: i32 = 1024;
+pub(crate) const MAX_NOTE_STYLES: i32 = 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NoteList {
@@ -4075,6 +4107,40 @@ mod inline_tests {
             p.view().field(c"annotations").at(0).text(c"text"),
             c"%trim%"
         );
+    }
+
+    #[test]
+    fn renaming_a_macro_updates_section_notes_and_label_templates() {
+        let mut p = json::Owned::from_bytes(
+            br#"{"settings":{"textMacros":[{"name":"sill","value":"Oak"}],
+              "viewLabels":{"section":{"doors":{"on":true,"text":"%sill% + size"}}}},
+            "cameras":[{"id":"a"},{"id":"b","notes":[{"kind":"line"},{"kind":"text","text":"Use %sill%"}]}],
+            "annotations":[{"text":"%sill%"}]}"#,
+        )
+        .unwrap();
+        let mut book = MacroBook::read(p.view()).unwrap();
+        let draft = book.draft(16, Some(0)).unwrap();
+        // A template may not outgrow its limit, or it would be lost.
+        let long = CString::new("n".repeat(250)).unwrap();
+        let mut full = p.view().duplicate().unwrap();
+        let near = CString::new(format!("%sill%{}", " ".repeat(2000) + "1")).unwrap();
+        full.edit()
+            .field(c"settings")
+            .field(c"viewLabels")
+            .field(c"section")
+            .field(c"doors")
+            .set_text(c"text", &near);
+        let mut tight = MacroBook::read(full.view()).unwrap();
+        assert!(tight.save(full.view(), &draft, &long, c"Oak").is_none());
+        assert_eq!(tight.macros.view().at(0).text(c"name"), c"sill");
+        assert_eq!(book.save(p.view(), &draft, c"trim", c"Oak"), Some(0));
+        assert!(book.commit(p.edit()));
+        let note = p.view().field(c"cameras").at(1).field(c"notes").at(1);
+        assert_eq!(note.text(c"text"), c"Use %trim%");
+        let labels = p.view().settings().field(c"viewLabels");
+        let door = labels.field(c"section").field(c"doors");
+        assert_eq!(door.text(c"text"), c"%trim% + size");
+        assert_eq!(p.view().field(c"annotations").at(0).text(c"text"), c"%trim%");
     }
 
     #[test]

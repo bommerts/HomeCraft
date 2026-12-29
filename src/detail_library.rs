@@ -9,13 +9,13 @@ const LIBRARY_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_SAVED: i32 = 512;
 const FILE_KIND: &CStr = c"HomeCraft detail";
 const LIBRARY_KIND: &CStr = c"HomeCraft detail library";
-type DetailResult<T> = Result<T, &'static str>;
+pub(crate) type DetailResult<T> = Result<T, &'static str>;
 
-fn definition(pack: PlanRef<'_>) -> PlanRef<'_> {
+pub(crate) fn definition(pack: PlanRef<'_>) -> PlanRef<'_> {
     pack.field(c"cadBlockDefs").at(0)
 }
 
-fn checked_pack(pack: PlanRef<'_>) -> bool {
+pub(crate) fn checked_pack(pack: PlanRef<'_>) -> bool {
     let def = definition(pack);
     pack.is(c"format", FILE_KIND)
         && pack.num(c"version") == 1.
@@ -35,7 +35,7 @@ fn checked_pack(pack: PlanRef<'_>) -> bool {
 
 /// Use the same dependency expansion as cross-plan transfer. Do not save
 /// unrelated sheets, plans, text styles, layers, macros or temporary blocks.
-fn package(library: PlanRef<'_>, source: PlanRef<'_>, index: i32) -> DetailResult<json::Owned> {
+pub(crate) fn package(library: PlanRef<'_>, source: PlanRef<'_>, index: i32) -> DetailResult<json::Owned> {
     let mut target = json::Owned::empty_object();
     target.edit().replace_object(c"settings");
     let transfer = Transfer::prepare(library, source, target.view(), &[index], &[])?;

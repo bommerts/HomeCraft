@@ -598,7 +598,7 @@ fn inflate_blocks(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
 
 /// Keep what could be decoded from a truncated stream. The caller checks
 /// each value that it reads from the result.
-fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     let wrapped = data.len() >= 2
         && data[0] & 15 == 8
         && (u32::from(data[0]) * 256 + u32::from(data[1])) % 31 == 0;

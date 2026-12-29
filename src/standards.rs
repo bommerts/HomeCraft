@@ -12,17 +12,17 @@ use std::{
     ffi::{CStr, CString},
 };
 
-const MACRO_LIMIT: i32 = 1024;
+pub(crate) const MACRO_LIMIT: i32 = 1024;
 const DETAIL_LIMIT: i32 = 4096;
 const TRANSFER_LIMIT: usize = 512;
 const MEMBER_LIMIT: usize = 20_000;
 const COORDINATE_LIMIT: f64 = 1e7;
 
-fn owned_text(text: impl Into<Vec<u8>>) -> CString {
+pub(crate) fn owned_text(text: impl Into<Vec<u8>>) -> CString {
     CString::new(text).unwrap_or_default()
 }
 
-fn wide_text(text: &str) -> Vec<u16> {
+pub(crate) fn wide_text(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
@@ -32,17 +32,17 @@ fn label(text: &CStr) -> [u16; 512] {
     out
 }
 
-fn plural(count: usize, one: &str) -> String {
+pub(crate) fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-unsafe fn tell(text: &str) {
+pub(crate) unsafe fn tell(text: &str) {
     let mut text = wide_text(text);
     unsafe { notice(text.as_mut_ptr()) };
 }
 
 /// Commit one named undo step. False means the document was left as it was.
-unsafe fn publish(name: &CStr, ok: bool) -> bool {
+pub(crate) unsafe fn publish(name: &CStr, ok: bool) -> bool {
     let before = app().doc.get();
     app().action.set(fixed_text(name));
     unsafe { changed(ok) };
@@ -706,7 +706,7 @@ unsafe fn analyze_areas(by: Grouping) {
 
 // Shared project text
 
-const DESIGNATIONS: [(&CStr, &str); 6] = [
+pub(crate) const DESIGNATIONS: [(&CStr, &str); 6] = [
     (c"project_name", "Project name"),
     (c"project_number", "Project number"),
     (c"client_name", "Client"),
@@ -748,11 +748,11 @@ const GENERAL_NOTES: [(&CStr, &str, &CStr); 6] = [
     ),
 ];
 
-fn macro_list(drawing: PlanRef<'_>) -> PlanRef<'_> {
+pub(crate) fn macro_list(drawing: PlanRef<'_>) -> PlanRef<'_> {
     drawing.settings().field(c"textMacros")
 }
 
-fn find_macro<'a>(list: PlanRef<'a>, name: &CStr) -> Option<PlanRef<'a>> {
+pub(crate) fn find_macro<'a>(list: PlanRef<'a>, name: &CStr) -> Option<PlanRef<'a>> {
     list.children().find(|row| row.is(c"name", name))
 }
 
@@ -1334,16 +1334,23 @@ fn merge_macros(
 
 /// Compare details by meaning. Layer, picture, style and designation names
 /// can receive new IDs in another plan without changing the drawing.
-struct Fingerprint<'a> {
+pub(crate) struct Fingerprint<'a> {
     library: PlanRef<'a>,
     plan: PlanRef<'a>,
     pictures: RefCell<HashMap<CString, u64>>,
+    /// Compare notes as written, with the names of their designations.
+    literal: bool,
 }
 
-const HASH_START: u64 = 14695981039346656037;
+pub(crate) const HASH_START: u64 = 14695981039346656037;
 
-fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
-    fnv64(fnv64(seed, [bytes.len() as u64]), bytes.iter().copied())
+/// Add every byte, so that a small difference reaches the whole hash.
+fn hash_number(seed: u64, value: u64) -> u64 {
+    fnv64(seed, value.to_le_bytes())
+}
+
+pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
+    fnv64(hash_number(seed, bytes.len() as u64), bytes.iter().copied())
 }
 
 impl<'a> Fingerprint<'a> {
@@ -1352,18 +1359,26 @@ impl<'a> Fingerprint<'a> {
             library,
             plan,
             pictures: RefCell::default(),
+            literal: false,
         }
     }
 
-    fn object(mut fields: Vec<(&[u8], u64)>) -> u64 {
+    pub(crate) fn literal(library: PlanRef<'a>, plan: PlanRef<'a>) -> Self {
+        Self {
+            literal: true,
+            ..Self::new(library, plan)
+        }
+    }
+
+    pub(crate) fn object(mut fields: Vec<(&[u8], u64)>) -> u64 {
         fields.sort_unstable();
         fields.iter().fold(HASH_START, |hash, (key, value)| {
-            fnv64(hash_bytes(hash, key), [*value])
+            hash_number(hash_bytes(hash, key), *value)
         })
     }
 
-    fn value(node: PlanRef<'_>, skip: &[&CStr]) -> u64 {
-        let kind = fnv64(HASH_START, [node.kind() as u64]);
+    pub(crate) fn value(node: PlanRef<'_>, skip: &[&CStr]) -> u64 {
+        let kind = hash_number(HASH_START, node.kind() as u64);
         match node.kind() {
             OBJECT => Self::object(
                 node.children()
@@ -1374,9 +1389,10 @@ impl<'a> Fingerprint<'a> {
             ),
             ARRAY => node
                 .children()
-                .fold(kind, |hash, child| fnv64(hash, [Self::value(child, &[])])),
+                .fold(kind, |hash, child| hash_number(hash, Self::value(child, &[]))),
             STRING => hash_bytes(kind, node.as_text().to_bytes()),
-            _ => fnv64(kind, [node.scalar_number().to_bits()]),
+            // Adding zero turns -0 into 0, as saving does.
+            _ => hash_number(kind, (node.scalar_number() + 0.).to_bits()),
         }
     }
 
@@ -1410,7 +1426,7 @@ impl<'a> Fingerprint<'a> {
                     }
                     self.picture(id)
                 }
-                _ if MACRO_FIELDS.contains(&key) && field.kind() == STRING => {
+                _ if MACRO_FIELDS.contains(&key) && field.kind() == STRING && !self.literal => {
                     text(&expanded_text(self.plan, c"", field.as_text()))
                 }
                 _ => Self::value(field, &[]),
@@ -1424,14 +1440,14 @@ impl<'a> Fingerprint<'a> {
         Self::object(fields)
     }
 
-    fn detail(&self, def: PlanRef<'_>) -> u64 {
+    pub(crate) fn detail(&self, def: PlanRef<'_>) -> u64 {
         [c"shapes", c"texts"]
             .iter()
             .fold(HASH_START, |hash, group| {
                 let rows = def.field(group);
                 rows.children()
-                    .fold(fnv64(hash, [rows.count() as u64]), |hash, row| {
-                        fnv64(hash, [self.member(row)])
+                    .fold(hash_number(hash, rows.count() as u64), |hash, row| {
+                        hash_number(hash, self.member(row))
                     })
             })
     }
@@ -1457,7 +1473,7 @@ fn sound_point(point: PlanRef<'_>) -> bool {
 }
 
 /// Check a definition from a file before any geometry code reads it.
-fn usable_detail(def: PlanRef<'_>) -> bool {
+pub(crate) fn usable_detail(def: PlanRef<'_>) -> bool {
     let groups = [def.field(c"shapes"), def.field(c"texts")];
     let members: usize = groups.iter().map(|rows| rows.count() as usize).sum();
     if def.kind() != OBJECT
@@ -1498,7 +1514,7 @@ fn detail_texts(def: PlanRef<'_>) -> impl Iterator<Item = &CStr> {
         .flat_map(|row| MACRO_FIELDS.into_iter().map(move |key| row.text(key)))
 }
 
-fn detail_name(def: PlanRef<'_>) -> CString {
+pub(crate) fn detail_name(def: PlanRef<'_>) -> CString {
     let name = trimmed_name(def.text(c"name"));
     if name.is_empty() {
         return c"CAD detail".to_owned();
@@ -1510,7 +1526,7 @@ fn detail_name(def: PlanRef<'_>) -> CString {
     owned_text(&name.to_bytes()[..end])
 }
 
-fn free_name(used: &HashSet<CString>, base: CString) -> CString {
+pub(crate) fn free_name(used: &HashSet<CString>, base: CString) -> CString {
     if !used.contains(&base) {
         return base;
     }
@@ -1566,9 +1582,9 @@ fn copy_resources(source: PlanRef<'_>, clip: &mut json::Owned) {
 }
 
 /// A complete, detached change. Preparing one never edits either plan.
-struct Transfer {
+pub(crate) struct Transfer {
     /// The clipboard form that the normal external paste accepts.
-    clip: json::Owned,
+    pub(crate) clip: json::Owned,
     macros: json::Owned,
     renamed: usize,
     details: usize,
@@ -1582,6 +1598,18 @@ impl Transfer {
         dest: PlanRef<'_>,
         details: &[i32],
         names: &[CString],
+    ) -> Result<Self, &'static str> {
+        Self::prepare_with(library, source, dest, details, names, false)
+    }
+
+    /// A repeat adds a detail even if this plan already has a matching one.
+    pub(crate) fn prepare_with(
+        library: PlanRef<'_>,
+        source: PlanRef<'_>,
+        dest: PlanRef<'_>,
+        details: &[i32],
+        names: &[CString],
+        repeat: bool,
     ) -> Result<Self, &'static str> {
         let stored = dest.field(c"cadBlockDefs");
         if ![stored, dest.field(c"cadBlocks")]
@@ -1605,7 +1633,7 @@ impl Transfer {
             if !usable_detail(def) {
                 return Err("A selected CAD detail is empty or damaged. Nothing was changed.");
             }
-            if !known.insert(there.detail(def)) {
+            if !known.insert(there.detail(def)) && !repeat {
                 present += 1;
                 continue;
             }
@@ -1728,7 +1756,7 @@ impl Transfer {
     /// # Safety
     /// The active drawing is exclusively editable. On false, the caller must
     /// restore the current history step.
-    unsafe fn apply(mut self) -> bool {
+    pub(crate) unsafe fn apply(mut self) -> bool {
         if self.macros.view().count() > 0 {
             let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
             let mut settings = drawing.field(c"settings");

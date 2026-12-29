@@ -233,7 +233,7 @@ impl<'a> StepFile<'a> {
         self.out.print(format_args!(
             "ISO-10303-21;\nHEADER;\n\
              FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
-             FILE_NAME({},'{seconds}',({}),({}),'HomeCraft 0.2.2','HomeCraft','');\n\
+             FILE_NAME({},'{seconds}',({}),({}),'HomeCraft 0.2.3','HomeCraft','');\n\
              FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n",
             Quoted(text_or(filename, c"House.ifc")),
             credit(author),
@@ -250,7 +250,7 @@ impl<'a> StepFile<'a> {
         );
         let tool = self.record(
             c"IFCAPPLICATION",
-            format_args!("{publisher},'0.2.2','HomeCraft','HomeCraft'"),
+            format_args!("{publisher},'0.2.3','HomeCraft','HomeCraft'"),
         );
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -758,7 +758,7 @@ fn parse_uuid(text: &[u8]) -> Option<u128> {
 }
 
 /// The registry's lowercase form of a GUID.
-fn uuid_text(value: u128) -> String {
+pub(crate) fn uuid_text(value: u128) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
         value >> 96,
@@ -769,7 +769,7 @@ fn uuid_text(value: u128) -> String {
     )
 }
 
-fn new_guid() -> Option<u128> {
+pub(crate) fn new_guid() -> Option<u128> {
     let mut id = _GUID::default();
     // SAFETY: CoCreateGuid fills this one record and keeps no pointer to it.
     if unsafe { CoCreateGuid(&mut id) } < 0 {

@@ -90,16 +90,22 @@ The script sets up the Visual Studio developer shell, builds the release
 executable with Cargo and puts **HomeCraft.exe** in the repository
 root. Run that file. The Rust 2021 project uses no third-party crates.
 
-To package the installer, run `ISCC.exe HomeCraft.iss` with Inno Setup 6
-after building. The installer goes in `release` and uses the version from
-**HomeCraft.exe**.
+To package a release, install Inno Setup 6 and run `.\package.ps1` after
+building. It puts four downloads in `release`, using the version from
+**HomeCraft.exe**: the installer, the portable app, the same app under the
+older `-win-x64.exe` name and a ZIP with the license.
 
-Use `.\build.ps1 -Test` to build and run the Rust unit tests (2,100+ tests)
+Every release includes the portable app. After pushing the release commit to
+`main`, run `.\package.ps1 -Publish`. It checks the version, commit and
+release notes, uploads the files as a draft, compares their checksums and
+then publishes.
+
+Use `.\build.ps1 -Test` to build and run the Rust unit tests (2,300+ tests)
 and the **house** (3,180,000+ checks) and **shell** (300,000+ checks)
 regression suites. These suites exercise the plan model, geometry,
 importers, exporters, thread safety and desktop UI.
 They use temporary files and offscreen drawing surfaces.
-The GitHub Release workflow runs only when started manually in Actions.
+Releases are built and published from your PC with the scripts above.
 Pushing a commit or version tag does not start a release build.
 
 In VS Code, press **F5** with the **HomeCraft (Rust)** launch
@@ -271,6 +277,9 @@ The PDFs stay unchanged.
 2. Choose **Go To** to open the sheet or floor centered on the markup.
 3. Set a status, note, assignee and completion date. Print the correction
    list or export it as CSV.
+4. Review the suggested tasks, which group markups that belong together.
+   Merge, split or rename a task, or give the whole task a status, note and
+   assignee.
 
 Adding a newer version of the same PDF keeps the status of each markup.
 Markups print with your sheets only if you ask.
@@ -295,6 +304,16 @@ A deleted object shows `[missing object]`, and macros that refer to each
 other in a loop show `[circular macro]`. Schedule values use the printed mark,
 so check them after renumbering. Text on a layout sheet needs a chosen object,
 schedule or project value.
+
+To build a macro without typing names, select an object and choose **CAD >
+Text > Property Inspector**. Browse its live values, insert the ones you
+want, set the units and rounding, then choose **Create Macro**.
+
+### Label objects differently in each view
+
+Choose **CAD > Text > Object Labels by View**. For each kind of object, set
+what its label says in plans, elevations and sections. The sample shows the
+result before you choose **OK**. Labels follow the object when it changes.
 
 ### Create a floor plan from a PDF or image
 
@@ -395,6 +414,52 @@ from PDF or Image > Review latest local proposal** to inspect it.
 
 My Details is local to your Windows profile. It holds up to 512 details
 or 32 MB in total. Export a copy before removing a detail you want to keep.
+
+### Share office standards between projects
+
+1. Choose **Tools > Office Standards**, then **New Library** or **Open
+   Library**. Pick a folder other projects can reach.
+2. Choose **Publish** to share templates, details, macros, wall types,
+   assemblies and drawing standards from the open project.
+3. In another project, open the same library to see what is new or changed.
+   Review both versions, then keep the office item, the project item or both.
+4. Use **History** to restore an earlier version. The library keeps up to
+   five earlier versions of each item.
+
+Undo reverses changes to the project. It does not remove a template that was
+added to My Templates.
+
+### Construction assemblies
+
+Choose **Build > Construction Assemblies** to define a wall, floor or roof
+once. Its details, text, schedules and material quantities follow that
+definition. Assemblies can be renumbered or reordered without breaking links.
+
+### Check, compare and finish a drawing set
+
+- **Drawing Inspector**: **Tools > Checks > Drawing Inspector** lists broken
+  references, unresolved text, empty title block fields, items off the paper,
+  missing pictures, conflicting notes, open redlines and missing prices.
+  Choose **Go To** to fix one, or **Ignore** to leave it alone. The check can
+  also run before you print sheets or export a PDF.
+- **Sheet sets**: **Tools > Layout > Generate Sheet Set** adds a full set of
+  pages from a template you can save and reuse. Review the pages, scales and
+  numbers first. Pages you made or changed are kept. One Undo reverses it.
+- **Revisions**: **Tools > Compare Drawing Revisions** compares the drawing
+  with its last saved copy, a backup or another `.house` file. Review the
+  changes on the drawing or as a list, then add revision clouds if you want
+  them.
+- **Renovation**: **Tools > Renovation Overlay** keeps an existing condition
+  from the current drawing or an as-built file. View existing, demolition,
+  proposed or combined work and list the material differences.
+- **Estimates**: **Tools > Materials List > Complete Estimate** finds missing
+  prices, quantities, units and accounting codes. It suggests matches only
+  from the Master List, this project, saved lists or a price file you pick.
+  Only lines you tick are changed.
+
+Review the results before you issue drawings or place orders. The inspector
+cannot find every mistake, and renovation quantities are estimates.
+Demolition is not priced.
 
 ### Automatic sheet titles
 
@@ -655,7 +720,10 @@ A classic preset is also available in Preferences.
   each) and 4,000 markups. Encrypted PDFs cannot be read. Page pictures are
   gray and need the original PDF. A priced list can be up to 4 MB, with up to
   3,000 imported and manual lines per plan. A plan keeps up to 64 saved
-  insulation assemblies.
+  insulation assemblies and 256 construction assemblies.
+- **Office Standards and checks**: A library holds up to 2,000 items or
+  32 MB. The Drawing Inspector lists up to 2,000 problems. Compare Drawing
+  Revisions lists up to 5,000 changes and adds up to 200 clouds at a time.
 - **Rendering, PDF and exports**:
   - Still renders accept up to 1,000,000 triangles and 16 million pixels;
     videos support even dimensions up to 1920 x 1080, 60 fps, 5 minutes and
@@ -677,6 +745,7 @@ cover startup, editing, 3D navigation, memory use and build times.
 | Path | What it does |
 |---|---|
 | `build.ps1`, `Cargo.toml`, `build.rs`, `tools/resources.rs` | Windows release build, resource packing and test setup |
+| `package.ps1`, `HomeCraft.iss` | Installer, portable app and ZIP, and publishing a release |
 | `src/main.rs`, `windows.rs` | Application entry point, Win32 window shell and dialogs |
 | `src/lib.rs`, `types.rs`, `sys.rs` | Shared editor modules, data structures and system interfaces |
 | `src/json.rs`, `files.rs`, `units.rs`, `geometry.rs`, `model.rs`, `plan.rs` | JSON, files, unit conversion, geometry, plan drawing and undo/redo |
@@ -687,6 +756,8 @@ cover startup, editing, 3D navigation, memory use and build times.
 | `src/scene.rs`, `view3d.rs`, `render.rs`, `shadows.rs`, `solar.rs`, `effects.rs`, `textures.rs`, `walkthrough.rs`, `movie.rs`, `vr.rs` | 3D scene builder, OpenGL viewport, CPU path tracer, video and OpenXR VR |
 | `src/layout.rs`, `layout_editor.rs`, `sheets.rs`, `pdf.rs`, `schedules.rs`, `materials_list.rs`, `estimate.rs`, `price_import.rs`, `insulation.rs` | Layout sheets, PDF/print output, schedules and cost estimating |
 | `src/dxf*.rs`, `dwg.rs`, `ifc.rs`, `binary_plan.rs`, `mesh.rs`, `svg.rs`, `images.rs`, `project_import.rs`, `pdf_read.rs`, `redlines.rs`, `legacy.rs` | CAD, BIM, binary plan, 3D mesh, image and legacy Electron data exchange |
+| `src/drawing_check.rs`, `revisions.rs`, `renovation.rs`, `redline_tasks.rs`, `sheet_sets.rs` | Drawing checks, revision comparison, renovation overlay, redline tasks and sheet sets |
+| `src/smart_macros.rs`, `property_browser.rs`, `view_labels.rs`, `construction.rs`, `office_standards.rs`, `estimate_review.rs` | Live text, labels by view, assemblies, shared standards and estimate completion |
 | `native/resources.rc`, `library.json`, `models.bin`, `icons.svg` | Embedded Windows resources, catalog/pricing metadata, indexed 3D geometry and toolbar icons |
 | `native/stock.json`, `stock.bin` | Additional object definitions, source credits, floor-plan outlines and indexed meshes |
 | `native/tests.c`, `shell_tests.c`, `*.h` | Regression tests for the editor and Windows interface |

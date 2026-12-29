@@ -517,6 +517,8 @@ fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: 
             }
         } else if let Some(value) = measurement(macros, level, name) {
             append_text(&mut out.text, value.as_bytes());
+        } else if let Some(text) = construction::token_text(plan, name) {
+            append_text(&mut out.text, text.as_bytes());
         } else if !builtin_macro(&mut out.text, plan, level, name) {
             append_text(&mut out.text, &token[..n + 2]);
         }
@@ -567,6 +569,22 @@ pub(crate) fn expanded_inside(
     }
     let text = String::from_utf8_lossy(&out.text).into_owned();
     Some((text, out.tokens.max(0) as usize))
+}
+
+/// The words of a note, for a live macro that shows them, and how many macros
+/// they use. The work counts toward the limits of the text being shown.
+pub(crate) fn expanded_note(
+    plan: PlanRef<'_>,
+    note: PlanRef<'_>,
+    macros: PlanRef<'_>,
+    live: Rc<smart_macros::Session>,
+) -> (String, usize) {
+    let mut out = Expansion::new(macros, note);
+    out.live = Some(live);
+    let text = note.text(c"text").to_bytes();
+    expand_part(&mut out, plan, note.text(c"levelId"), text, 0);
+    let text = String::from_utf8_lossy(&out.text).into_owned();
+    (text, out.tokens.max(0) as usize)
 }
 
 pub(crate) fn expanded_text(plan: PlanRef<'_>, level: &CStr, source: &CStr) -> CString {
@@ -669,6 +687,11 @@ pub(crate) fn target_row<'a>(
         if !item.is_null() {
             return Some((group, item));
         }
+    }
+    // A macro can describe a note. Labels never point to one.
+    if !target.id().is_empty() && (kind.is_empty() || kind == c"annotation") {
+        let item = plan.field(c"annotations").find_id(target.id());
+        return (!item.is_null()).then_some((c"annotations", item));
     }
     None
 }

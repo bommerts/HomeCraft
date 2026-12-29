@@ -223,6 +223,18 @@ impl Deflater {
     }
 }
 
+/// Pack bytes as one raw deflate stream, followed by its checksum.
+pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut deflater = Deflater::new();
+    let mut out = vec![];
+    let mut blocks = data.chunks(BLOCK_BYTES).peekable();
+    while let Some(block) = blocks.next() {
+        let last = blocks.peek().is_none();
+        out.extend_from_slice(deflater.block(block, last));
+    }
+    out
+}
+
 struct PdfStream<'a> {
     out: &'a NativeOutput,
     length_id: i32,

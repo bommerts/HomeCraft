@@ -3,7 +3,7 @@
 //!
 //! Every total follows one rule, shared with the materials list:
 //! (count + extra) x (price x (1 + markup) + labor + equipment).
-use crate::estimate::{cents, cost_amounts, cost_categories};
+use crate::estimate::{cents, cost_amounts, cost_categories, planning_price, BY_OTHERS};
 use crate::materials_list::{
     all_floors, cost_category_order, draft_prices, master_key, price_code, price_unit, save_prices,
     shown_text, MAX_COST_ROWS, PRICE_BOOK, PRICE_FILE_LIMIT,
@@ -19,27 +19,27 @@ const MAX_CELL: usize = 32 * 1024;
 /// Imported and manual lines kept in one plan. The materials list itself
 /// stops at 4,096 rows, including the lines calculated from the drawing.
 const MAX_LINES: usize = 3000;
-const MAX_AMOUNT: f64 = 10_000_000.;
+pub(crate) const MAX_AMOUNT: f64 = 10_000_000.;
 const MAX_SECTIONS: i32 = 64;
 const ROWS: &CStr = c"materialsListRows";
 const SECTIONS: &CStr = c"estimateImports";
 const TITLE: &[u16] = wide_str!("Import Priced Materials List");
 
-type Outcome<T> = Result<T, &'static str>;
+pub(crate) type Outcome<T> = Result<T, &'static str>;
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
-fn plain(text: &CStr) -> String {
+pub(crate) fn plain(text: &CStr) -> String {
     text.to_string_lossy().into_owned()
 }
-fn native(text: &str) -> CString {
+pub(crate) fn native(text: &str) -> CString {
     CString::new(text.replace('\0', "")).unwrap_or_default()
 }
-fn plural(count: usize, one: &str) -> String {
+pub(crate) fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
-fn money(amount: f64) -> String {
+pub(crate) fn money(amount: f64) -> String {
     let digits = format!("{:.2}", amount.abs());
     let (whole, part) = digits.split_once('.').unwrap_or((&digits, "00"));
     let mut text = String::new();
@@ -303,7 +303,7 @@ fn blank_word(text: &str) -> bool {
 }
 
 /// The canonical name of a pricing unit, or the file's own short name.
-fn unit_name(text: &str) -> String {
+pub(crate) fn unit_name(text: &str) -> String {
     let name = text.trim().trim_end_matches('.').trim().to_lowercase();
     if name.is_empty() {
         return name;
@@ -590,6 +590,81 @@ pub(crate) fn full_list(data: &[u8]) -> bool {
         .is_some_and(|rows| Columns::detect(&rows).clear)
 }
 
+/// One priced item of a file, whether or not it has a count.
+pub(crate) struct FilePrice {
+    pub(crate) code: String,
+    pub(crate) description: String,
+    pub(crate) size: String,
+    pub(crate) unit: String,
+    pub(crate) price: f64,
+    pub(crate) category: String,
+    pub(crate) supplier: String,
+    pub(crate) manufacturer: String,
+    pub(crate) accounting: String,
+}
+
+/// The priced items of a price list or a full estimate. The unit written
+/// with a price wins, since the price is per that unit.
+pub(crate) fn file_prices(data: Vec<u8>) -> Outcome<Vec<FilePrice>> {
+    const COLUMNS: &str =
+        "No price column was found. The first row needs a Price and a Code or Description heading.";
+    let rows = read_rows(&decode(data)?)?;
+    let columns = rows
+        .iter()
+        .take(40)
+        .enumerate()
+        .map(|(i, row)| Columns::read_header(row, i))
+        .filter(|(c, _)| {
+            c.at[PRICE].is_some() && (c.at[DESCRIPTION].is_some() || c.at[CODE].is_some())
+        })
+        .reduce(|best, next| if next.1 > best.1 { next } else { best })
+        .ok_or(COLUMNS)?
+        .0;
+    if !columns.clear {
+        return Err("This file has more than one price or description column. Remove the extra one.");
+    }
+    // A HomeCraft export says which prices are only planning numbers.
+    let status = columns
+        .first
+        .checked_sub(1)
+        .and_then(|i| rows[i].iter().position(|cell| header_name(&cell.text) == "status"));
+    let mut prices = Vec::new();
+    for source in rows.iter().skip(columns.first) {
+        if status.and_then(|i| source.get(i)).is_some_and(|cell| cell.text.trim() == PLANNING) {
+            continue;
+        }
+        let mut row = source.clone();
+        columns.mend(&mut row);
+        let text = |field: usize| {
+            let text = columns.text(&row, field).trim();
+            shorten(text, FIELD[field].limit).0.to_owned()
+        };
+        let Some((price, unit)) = price(columns.text(&row, PRICE))
+            .filter(|(n, _)| *n > 0. && *n <= MAX_AMOUNT)
+        else {
+            continue;
+        };
+        if text(CODE).is_empty() && text(DESCRIPTION).is_empty() {
+            continue;
+        }
+        prices.push(FilePrice {
+            code: text(CODE),
+            description: text(DESCRIPTION),
+            size: text(SIZE),
+            unit: if unit.is_empty() { unit_name(&text(UNIT)) } else { unit },
+            price,
+            category: text(CATEGORY),
+            supplier: text(SUPPLIER),
+            manufacturer: text(MANUFACTURER),
+            accounting: text(ACCOUNTING),
+        });
+    }
+    if prices.is_empty() {
+        return Err("This file has no items with a price.");
+    }
+    Ok(prices)
+}
+
 // ------------------------------------------------------------------- lines
 
 /// How an imported line relates to the quantities in the drawing.
@@ -629,7 +704,7 @@ struct Line {
     old: Option<usize>,
 }
 
-fn shorten(text: &str, limit: usize) -> (&str, bool) {
+pub(crate) fn shorten(text: &str, limit: usize) -> (&str, bool) {
     if text.len() <= limit {
         return (text, false);
     }
@@ -2388,14 +2463,14 @@ unsafe fn match_columns(
 }
 
 /// The plan, the workspace and the shared prices behind one dialog.
-struct Mark {
+pub(crate) struct Mark {
     drawing: PropertyMark,
     prices: u64,
 }
 impl Mark {
     /// # Safety
     /// Run on the editor thread with a live plan and preferences.
-    unsafe fn capture() -> Option<Self> {
+    pub(crate) unsafe fn capture() -> Option<Self> {
         Some(Self {
             drawing: unsafe { PropertyMark::capture() }?,
             prices: unsafe { Self::price_stamp() },
@@ -2408,12 +2483,12 @@ impl Mark {
     }
     /// # Safety
     /// As for capture, after any dialog or message.
-    unsafe fn current(&self) -> bool {
+    pub(crate) unsafe fn current(&self) -> bool {
         unsafe { self.drawing.current() && Self::price_stamp() == self.prices }
     }
 }
 
-fn file_name(path: &DrawingPath) -> String {
+pub(crate) fn file_name(path: &DrawingPath) -> String {
     let name = String::from_utf16_lossy(path_leaf(path.units()));
     let name = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
     let name = shorten(name.trim(), 96).0;
@@ -2689,6 +2764,9 @@ pub(crate) unsafe fn show() {
 
 const FULL_HEADER: &str = "\u{feff}\"ID\",\"Category\",\"Sub Category\",\"Floor\",\"Supplier\",\"Manufacturer\",\"Code\",\"Size\",\"Description\",\"Count\",\"Extra\",\"Unit\",\"Price\",\"% Markup\",\"Labor\",\"Equipment\",\"Material Total\",\"Markup Total\",\"Labor Total\",\"Equipment Total\",\"Total Cost\",\"Comment\",\"Label\",\"Accounting Code\",\"Status\",\"HomeCraft Line\"\r\n";
 
+/// The status of a line with a built-in price, which is not a quote.
+const PLANNING: &str = "Planning allowance";
+
 /// Every line with every column, in pricing units. The last column names
 /// the line, so importing the file updates lines instead of adding them.
 pub(crate) fn write_full(out: &mut impl Write, report: PlanRef<'_>) -> std::io::Result<()> {
@@ -2721,7 +2799,8 @@ pub(crate) fn write_full(out: &mut impl Write, report: PlanRef<'_>) -> std::io::
         csv_text(out, row.text(c"unit"))?;
         out.write_all(b",")?;
         let missing = row.flag(c"missing");
-        if !missing {
+        let others = row.is(c"source", BY_OTHERS);
+        if !missing && !others {
             number(out, row.num(c"unitCost"))?;
         }
         for key in [c"markup", c"labor", c"equipment"] {
@@ -2744,7 +2823,13 @@ pub(crate) fn write_full(out: &mut impl Write, report: PlanRef<'_>) -> std::io::
             out.write_all(b",")?;
             csv_text(out, row.text(key))?;
         }
-        out.write_all(if missing { b",\"Needs price\"," } else { b",\"\"," })?;
+        let status = match (missing, others) {
+            (true, _) => "Needs price",
+            (_, true) => "By others",
+            _ if planning_price(row) => PLANNING,
+            _ => "",
+        };
+        write!(out, ",\"{status}\",")?;
         let line = if row.has(c"manualIndex") {
             bounded_label(&[c"row:", row.id()], 200)
         } else if row.has(c"reportIndex") {
@@ -3036,6 +3121,16 @@ pub(crate) unsafe fn show_subtotals(owner: *mut c_void, report: PlanRef<'_>) {
         return;
     };
     unsafe { run_form(owner, 250, Subtotals { report, by: 0 }, Subtotals::dispatch) };
+}
+
+/// The saved rows that an import of this file would add to an empty plan.
+#[cfg(test)]
+pub(crate) fn sample_rows(data: Vec<u8>) -> Vec<json::Owned> {
+    let rows = read_rows(&decode(data).unwrap()).unwrap();
+    let parsed = sort_rows(&rows, &Columns::detect(&rows)).unwrap();
+    let plan = json::Owned::empty_object();
+    let import = Import::new("sample".into(), parsed, plan.view(), Vec::new(), Destination::Plan);
+    import.plan_changes(plan.view()).unwrap_or_else(|e| panic!("{e}")).add
 }
 
 #[cfg(test)]
@@ -3379,6 +3474,17 @@ mod tests {
         write_full(&mut second, report(&plan).view()).unwrap();
         assert_eq!(String::from_utf8(second).unwrap(), text);
     }
+    #[test]
+    fn lines_by_others_leave_the_export_without_a_price() {
+        let report = tree(r#"{"rows":[{"manualIndex":0,"id":"m","source":"By others","description":"Lamp","unit":"ea","qty":2,"unitCost":0}]}"#);
+        let mut out = Vec::new();
+        write_full(&mut out, report.view()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"By others\""));
+        let parsed = parse(&text);
+        assert_eq!((parsed.lines.len(), parsed.lines[0].price), (1, None));
+    }
+
     fn read_rows_raw(text: &str) -> Vec<String> {
         text.split(',').map(|s| s.trim_matches(['"', '\r', '\n']).to_owned()).collect()
     }
