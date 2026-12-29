@@ -4,8 +4,8 @@ Draw a floor plan in 2D, compare it with the 3D model side by side, and
 walk through the house.
 
 [Download HomeCraft for Windows x64](https://github.com/bommerts/HomeCraft/releases/latest).
-Choose the **Setup.exe** installer for a Start menu shortcut, or extract the
-portable ZIP and run **HomeCraft.exe**.
+Choose the **Setup.exe** installer for a Start menu shortcut, or run
+**Portable.exe** with nothing to install. The portable ZIP is a smaller download.
 
 [![HomeCraft showing the Two-Story Starter in 3D beside its labeled first-floor plan](docs/screenshots/overview.png)](docs/screenshots/overview.png)
 

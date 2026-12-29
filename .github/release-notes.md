@@ -21,8 +21,10 @@ Fix: Materials list amounts are rounded to the cent on every line, so subtotals 
 | Windows 10/11 x64 | File to choose |
 |---|---|
 | **Installer (recommended)** | Choose the file ending in `-Setup.exe` to install for your Windows account and add a Start menu shortcut. |
-| Portable ZIP | Extract the ZIP and run `HomeCraft.exe`. The archive includes the license. |
-| Standalone app | Run the file ending in `-win-x64.exe` directly. |
+| Portable app | Choose the file ending in `-Portable.exe` and run it. Nothing to install or extract. Settings are saved in your Windows account. |
+| Portable ZIP | The same app in a smaller download, with the license. Extract the ZIP and run `HomeCraft.exe`. |
+
+The file ending in `-win-x64.exe` is identical to the portable app.
 
 Windows N editions require the Media Feature Pack for video export.
 
