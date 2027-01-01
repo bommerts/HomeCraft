@@ -561,6 +561,55 @@ their shared line in one undo step. If the baselines are slightly out of
 parallel, the ridge can slope even when both planes have the same peak height.
 The status bar reports the slope. A message explains any unmatched ends or gaps.
 
+### Entry gables, gutters and porches
+
+Select an exterior door or window and choose **Build > Roof > Gable Over
+Door or Window**. Check the proposed slopes, width and host wall. **Roof
+changes** lists the planes that will change. The preview tells you whether
+the gable can join an existing eave or needs a roof rebuild. If the roof is
+hidden, check **3D Display Options** and use a full camera.
+
+When you draw a manual roof plane, review each exposed eave before accepting
+it. To change it later, select the plane and choose **Build > Roof > Gutters
+and Downspouts**. Trim the gutter from A or B, attach it to the fascia or
+omit it. Position each pipe from its trimmed end and choose an automatic
+or specific wall attachment within 48 inches. Red marks an unsupported or
+blocked pipe. Automatic placement skips it. For a manual attachment, move the
+pipe, choose another wall or omit the pipe. **Reset eave** restores automatic
+placement. Use it first if adding a gable or fitting a porch roof would move
+custom drainage to a different edge.
+
+The **Porch** tool previews stairs, posts and the beam before placing them.
+To adjust an existing porch, select it or a railing and choose **Build >
+Railing and Deck > Porch Edges and Stairs**. Each edge includes the entire
+straight run across the stair opening.
+
+- On **Edge**, turn the stairs and landing or the beam on or off separately.
+  Choose end A or B and enter the distance to the near edge of the opening.
+  The opening includes 2 1/4 inches of clearance on each side of the stair.
+- On **Posts**, choose equal spacing between the two ends or include both
+  ends in the count. You can also add, move or remove a single post. To keep
+  only the beam, set the post count to zero.
+- In plan or 3D, select a tread or the landing. Drag the square handle on
+  the landing along the edge. Check the new position and opening in the
+  preview, then choose **OK**. **Cancel** keeps the original placement.
+
+For a porch ceiling, use **Room Specification > Ceiling > Vaulted (shed)**.
+Changing the shed opens **Porch Ceiling and Roof Fit** on OK. You can also
+open it from **Shed preview**. Pick the low edge in plan and enter a low
+height with either pitch or high height. **Move walls with ceiling** controls
+wall changes separately. **Follow roof above** fits the ceiling under roof
+planes and uses the chosen slope in uncovered areas.
+
+Review the section and 3D view. Red marks overlap with the requested slope
+and gold marks missing cover. **Roof planes** identifies each affected plane.
+**Leave roof unchanged** preserves the roof and its automatic rebuild setting.
+Confirm any remaining conflicts to keep them. **Update roof to fit** creates
+or refits a manual shed, trims the listed planes and turns off automatic roof
+rebuilding. The preview lists any automatic porch planes it will replace.
+A protected detail, a split plane or removal of an entire manual plane blocks
+the update. The dialog explains which change needs attention.
+
 ### Objects and finishes
 
 Press **Ctrl+L** to search 6,201 objects, 5,684 materials and 179 opening
@@ -647,6 +696,11 @@ A classic preset is also available in Preferences.
 | `F1` | Help |
 
 ## Cameras, sunlight, rendering and video
+
+In a 3D overview, choose **Reset to House** to frame the building and center
+rotation on it. Drag to orbit. Release to stop or use **Spin** to keep turning.
+**3D > Keep Camera Above Ground** limits the camera to the surface of the site
+or higher. It starts on. Turn it off for a view from below.
 
 - **Sunlight**: Use **3D > Sun by Location and Time** for date, local time,
   UTC offset and north angle, or **3D > Set Sun Angle** for a fixed direction.

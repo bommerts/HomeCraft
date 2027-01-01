@@ -1,25 +1,16 @@
-HomeCraft 0.2.3 checks drawing sets for problems, compares revisions, builds complete sheet sets and shares office standards between projects.
+HomeCraft 0.2.4 adds previews for entry gables, roof drainage, porch edges and shed ceilings.
 
-Fix: Clearing the note or assignee of a redline no longer fails with a message about the size of the plan.
+Fix: **Reset to House** brings the entire house back into view. Orbit stays centered and stops when you release the mouse. **Keep Camera Above Ground** starts on.
 
-Fix: Macros in section notes now show their values, and renaming a macro updates the notes that use it. Older notes that show a macro's name will now print its value.
+Fix: **Gable Over Door or Window** previews the slopes over the opening and lists affected walls and roof planes. It explains hidden gables, rebuilds and placement problems before making changes.
 
-Fix: Undo and redo no longer leave old Smart Macro text on the drawing.
+Fix: Manual roof planes skip unsupported automatic downspouts. **Gutters and Downspouts** lets you trim or omit a gutter, position each pipe and choose a supporting wall.
 
-Fix: A sheet material with no price now shows as missing in the wall takeoff instead of costing zero.
+Fix: Removing porch posts no longer removes the beam. **Porch Edges and Stairs** previews the full edge and lets you space posts evenly or position them one by one.
 
-Fix: The Detail Browser is less likely to treat two nearly identical details as the same.
+Fix: Select the steps or landing in plan or 3D to move them together with the railing opening. Drag the handle or enter a distance from either end, then review the placement.
 
-- **Drawing Inspector:** **Tools > Checks > Drawing Inspector** lists broken references, unresolved text, conflicting notes, items off the paper and missing information. Go to each one, or ignore it.
-- **Object labels by view:** **CAD > Text > Object Labels by View** gives an object different label text in plans, elevations and sections.
-- **Construction assemblies:** Define a wall, floor or roof once in **Build > Construction Assemblies**. Details, schedules and quantities follow it.
-- **Compare revisions:** **Tools > Compare Drawing Revisions** shows what changed on the drawing and in a list. Add revision clouds if you want them.
-- **Redline tasks:** **CAD > Redline Manager** suggests which PDF markups belong together. Merge, split and track them as tasks.
-- **Office standards:** **Tools > Office Standards** shares templates, details, macros, assemblies and drawing standards from one library. Review each difference before anything changes.
-- **Sheet sets:** **Tools > Layout > Generate Sheet Set** builds a full set from a reusable template and keeps pages you made or changed.
-- **Complete estimate:** **Tools > Materials List > Complete Estimate** finds missing prices, quantities and codes, then suggests matches from your own price lists. You approve each line.
-- **Renovation overlay:** **Tools > Renovation Overlay** compares existing and proposed work, shows demolition and lists material differences. Quantities are estimates and demolition is not priced.
-- **Property Inspector:** **CAD > Text > Property Inspector** shows an object's live values and turns them into Smart Macros without typing names.
+Fix: **Follow roof above** now works on shed porch ceilings. Preview the section and 3D fit, check overlaps and gaps, then choose whether to leave the roof alone or fit it to the ceiling.
 
 ## Downloads
 

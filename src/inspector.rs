@@ -3811,7 +3811,7 @@ fn room_toggle(key: &CStr, tag: PlanRef) -> Option<bool> {
             ceiling.text(c"type").to_bytes(),
             b"vaulted" | b"cathedral" | b"none"
         ),
-        b"ceiling.followRoof" => ceiling.option(c"followRoof", true),
+        b"ceiling.followRoof" => ceiling.option(c"followRoof", !tag.is(c"type", c"porch")),
         _ => return None,
     })
 }

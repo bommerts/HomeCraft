@@ -29,6 +29,14 @@ fn reconcile_edit(editor: &App, drawing: PlanRef<'_>, rooms: PlanRef<'_>, active
 /// drawing. Finish every drawing borrow before invoking another callback.
 #[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
 pub unsafe fn publish_edit(ok: bool) {
+    unsafe { publish_with_roof(ok, true) }
+}
+
+/// # Safety
+/// As for publish_edit. Pass false only after reviewing a ceiling edit that
+/// explicitly keeps the current roof and its openings unchanged.
+#[deny(unsafe_op_in_unsafe_fn, unused_unsafe)]
+pub(crate) unsafe fn publish_with_roof(ok: bool, update_roof: bool) {
     if !on_editor_thread() || spec_result(ok) || ASKING_HEIGHT.get() {
         return;
     }
@@ -59,7 +67,7 @@ pub unsafe fn publish_edit(ok: bool) {
         .cast_mut();
     // SAFETY: the document belongs to this editor, no view of its drawing
     // is alive, and the label is a local copy.
-    if !ok || !unsafe { commit_labeled(app().doc.as_ptr(), fixed_cstr(&label)) } {
+    if !ok || !unsafe { commit_with_roof(app().doc.as_ptr(), fixed_cstr(&label), update_roof) } {
         if !ok {
             // SAFETY: the document belongs to this editor, and no view of its
             // drawing is alive while history restores it.
@@ -4547,6 +4555,7 @@ pub unsafe extern "C" fn cancel_drag() {
     }
     let editor = app();
     retire_press();
+    clear_porch_drag();
     // SAFETY: the paint preview belongs to this editor.
     unsafe { clear_paint_hover() };
     clear_face_drag();
@@ -6503,10 +6512,11 @@ impl PointerDispatch {
     }
 
     fn selection_drag(self) -> bool {
-        self.view == PLAN_VIEW
-            && self.tool == SELECT_TOOL
-            && self.mode == 0
-            && matches!(self.drag, 1 | DRAG_CONNECTION)
+        self.drag == DRAG_PORCH
+            || (self.view == PLAN_VIEW
+                && self.tool == SELECT_TOOL
+                && self.mode == 0
+                && matches!(self.drag, 1 | DRAG_CONNECTION))
     }
 
     /// # Safety
@@ -7125,6 +7135,8 @@ unsafe fn wheel_zoom(editor: &App, window: *mut c_void, mut cursor: tagPOINT, ke
         editor
             .distance
             .set(clamp(editor.distance.get() / factor, 6.0, 10000000.0));
+        // SAFETY: this is the active camera on the editor thread.
+        unsafe { constrain_overview() };
         editor.camera_moved.set(true);
     }
     // SAFETY: only invalidates the live views of this editor.
@@ -7264,6 +7276,14 @@ unsafe fn pointer_move(editor: &App, t: i32, pixel: V, keys: u64) {
     }
     let drag = editor.drag.get();
     // SAFETY: navigation and drag motion take their inputs by value.
+    if drag == DRAG_PORCH {
+        unsafe {
+            move_porch_drag(pixel);
+            redraw();
+        }
+        editor.last.set(pixel);
+        return;
+    }
     if drag == 2 {
         if editor.view.get() == PLAN_VIEW {
             editor
@@ -7361,6 +7381,10 @@ unsafe fn pointer_release(editor: &App, h: *mut c_void, input: PointerInput, t: 
     // SAFETY: each finished gesture hands over to one handler with
     // nothing borrowed. Counts and flags are read between those calls.
     unsafe {
+        if drag == DRAG_PORCH {
+            finish_porch_drag(pixel, dragged);
+            return;
+        }
         if drag == DRAG_NOTE {
             note_release(editor.mouse.get(), keys, dragged);
             return;
@@ -7640,6 +7664,19 @@ unsafe fn pointer_press(editor: &App, h: *mut c_void, input: PointerInput, t: i3
             }
             return;
         }
+        if t == SELECT_TOOL
+            && msg == WM_LBUTTONDOWN
+            && !ctrl()
+            && !shift()
+            && !walker_view()
+            && editor.copy_mode.get() == 0
+            && editor.variant.get() == 0
+            && begin_porch_drag(pixel, false)
+        {
+            PointerDispatch::acquire(h);
+            redraw();
+            return;
+        }
         if msg == WM_MBUTTONDOWN || !plan_view() {
             if msg == WM_LBUTTONDBLCLK
                 && !walker_view()
@@ -7916,6 +7953,26 @@ unsafe fn select_press(editor: &App, h: *mut c_void, keys: u64) -> bool {
     let mut hit = unsafe { pick(editor.mouse.get()) };
     editor.last_click.set(editor.mouse.get());
     editor.have_click.set(true);
+    if keys & (MK_SHIFT | MK_CONTROL) == 0 && editor.copy_mode.get() == 0 && !hit.is_null() {
+        // A generated step is represented by its opening wall. Dragging the
+        // landing must never translate the wall out of the porch perimeter.
+        let wall = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"walls")
+            .resolve_child(hit);
+        if wall.field(c"deckRail").is(c"edge", c"steps") {
+            unsafe {
+                select_one(hit);
+                if current_steps().is_some() {
+                    if begin_porch_drag(editor.last.get(), true) {
+                        PointerDispatch::acquire(h);
+                    }
+                    update_ui();
+                    redraw();
+                    return false;
+                }
+            }
+        }
+    }
     // Finish borrowing the selected object before capture can reenter.
     // SAFETY: the grip test reads the live selection and returns a number.
     let mut special = unsafe { handle_at(editor.mouse.get()) };

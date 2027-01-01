@@ -1030,6 +1030,7 @@ fn clean_room_options(tag: &mut PlanEdit<'_>) {
     }
     for (key, values) in [
         (c"direction", c"auto|x|y"),
+        (c"lowEdge", c"auto|top|bottom|left|right"),
         (c"traySides", c"vertical|sloped"),
     ] {
         if !choice_listed(values, c.view().text(key)) {
@@ -3862,6 +3863,12 @@ impl RoomTarget {
             c"materials",
             c"roomTypeEdits",
             c"settings",
+            c"roofPlanes",
+            c"skylights",
+            c"dormers",
+            c"gableLines",
+            c"objectLayers",
+            c"layerLocks",
         ]
         .into_iter()
         .fold(0, |seed, key| drawing.field(key).stamp(seed))
@@ -4386,7 +4393,7 @@ impl RoomInspector {
                 wide_str!("Follow roof above"),
                 CHECK_BOX,
             )
-            .initial(1.);
+            .initial(f64::from(!tag.is(c"type", c"porch")));
         fields
             .add(
                 wide_str!("Ceiling"),
@@ -4631,6 +4638,24 @@ impl RoomInspector {
             wide_str!("Center label automatically"),
             CHECK_BOX,
         );
+        if tag.is(c"type", c"porch") && !visiting_specs() {
+            let page = wide_str!("Shed preview");
+            fields.add(
+                page,
+                c"_reviewShed",
+                wide_str!("Set up shed ceiling on OK"),
+                CHECK_BOX,
+            );
+            fields.add(
+                page,
+                c"_shedInfo",
+                wide_str!("When changing a shed"),
+                READ_FIELD,
+            );
+            defaults
+                .edit()
+                .set_text(c"_shedInfo", c"Review section and 3D on OK");
+        }
         let platform = room_platform_kind(library, drawing, tag).map(|_| {
             let shape = deck_shape(library, drawing, tag, Some(faces), index, visiting_specs());
             PlatformForm::add(drawing, &shape, defaults.edit(), &mut fields)
@@ -4681,6 +4706,62 @@ impl RoomInspector {
             return;
         }
         let index = target.index;
+        let review = {
+            let draft = self.draft.view();
+            let drawing = unsafe { PlanRef::from_raw(plan()) };
+            let original = drawing.field(c"roomTags").resolve_child(target.tag);
+            let ceiling = draft.field(c"ceiling");
+            draft.is(c"type", c"porch")
+                && !visiting_specs()
+                && !app().main.get().is_null()
+                && (draft.flag(c"_reviewShed")
+                    || ceiling.is(c"type", c"vaulted")
+                        && (!ceiling.same_value(original.field(c"ceiling"))
+                            || [
+                                c"_finished",
+                                c"_rough",
+                                c"_ceilingElevation",
+                                c"_resetCeilingFinish",
+                                c"followHeight",
+                            ]
+                            .iter()
+                            .any(|&key| draft.has(key))))
+        };
+        self.draft.edit().unset(c"_reviewShed");
+        self.draft.edit().unset(c"_shedInfo");
+        let decision = if review {
+            let Some(mut proposed) = self.draft.view().duplicate() else {
+                return;
+            };
+            {
+                let drawing = unsafe { PlanRef::from_raw(plan()) };
+                let original = drawing.field(c"roomTags").resolve_child(target.tag);
+                if !room_dimensions_edit(
+                    proposed.edit(),
+                    original,
+                    target.center,
+                    self.height,
+                    self.elevation,
+                ) {
+                    unsafe {
+                        notice(wide_ptr!("Check the porch ceiling dimensions. The height must be between 24 and 600 inches."))
+                    };
+                    return;
+                }
+            }
+            let Some(decision) =
+                (unsafe { review_shed(index, proposed.view().field(c"ceiling"), self.height) })
+            else {
+                return;
+            };
+            if !unsafe { target.current() } {
+                return;
+            }
+            decision.set_ceiling(self.draft.edit());
+            Some(decision)
+        } else {
+            None
+        };
         let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
         if let Some(model) = self.state.model.take() {
             adopt_room_types(&mut drawing, model.view());
@@ -4747,9 +4828,17 @@ impl RoomInspector {
         if live.field(c"roomTags").child_index(identity).is_none() {
             return;
         }
+        let update_roof = decision.as_ref().is_none_or(ShedDecision::updates_roof);
+        if ok {
+            if let Some(review) = decision {
+                let library = unsafe { PlanRef::from_raw(scene_library().data) };
+                let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+                review.apply(library, &mut drawing);
+            }
+        }
         unsafe {
             select_one(identity);
-            changed(ok);
+            publish_with_roof(ok, update_roof);
         }
     }
 }

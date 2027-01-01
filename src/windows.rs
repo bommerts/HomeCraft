@@ -814,10 +814,12 @@ static RENDER_BUTTONS: [BarEntry; 17] = [
     bar_command(R_EXPORT, wide_str!("Picture")),
 ];
 
-static CAMERA_BUTTONS: [BarEntry; 17] = [
+static CAMERA_BUTTONS: [BarEntry; 19] = [
     bar_command(CAM_EDIT, wide_str!("Edit")),
     bar_command(CAM_SAVE, wide_str!("Save")),
-    bar_command(CAM_RESET, wide_str!("Reset")),
+    bar_command(CAM_RESET, wide_str!("Reset Saved")),
+    bar_command(RESET_HOUSE, wide_str!("Reset to House")),
+    bar_command(ORBIT_ABOVE_GROUND, wide_str!("Above Ground")),
     bar_command(FIT, wide_str!("Fit")),
     bar_command(CAM_ISO_PREV, wide_str!("Previous Corner")),
     bar_command(CAM_ISO_NEXT, wide_str!("Next Corner")),
@@ -1250,6 +1252,9 @@ fn layout_desktop() {
         return;
     }
     let isometric = ed.lens_is(c"view", c"isometric");
+    let overview = matches!(ed.view(), ORBIT_VIEW | ISO_VIEW | FLOOR_VIEW | FRAME_VIEW);
+    hide_bar_button(ed.camera_bar(), RESET_HOUSE, !overview);
+    hide_bar_button(ed.camera_bar(), ORBIT_ABOVE_GROUND, !overview);
     hide_bar_button(ed.camera_bar(), CAM_ISO_PREV, !isometric);
     hide_bar_button(ed.camera_bar(), CAM_ISO_NEXT, !isometric);
     hide_bar_button(
@@ -1950,7 +1955,7 @@ fn named_command(ed: Editor, command: i32, live: impl Fn() -> bool) -> bool {
             }
         }
         ABOUT => show_notice(wide_str!(
-            "HomeCraft 0.2.3\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
+            "HomeCraft 0.2.4\nWindows Rust edition\nCopyright (C) 2026 the HomeCraft authors\nGNU General Public License v3 or later"
         )),
         _ => {
             // SAFETY: an edit command on the editor thread. It reads the

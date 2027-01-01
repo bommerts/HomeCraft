@@ -945,7 +945,7 @@ fn frame_box_view(
     if (floor0 as i32) != 0 && !ortho {
         let diff: V3 = plus(box_.hi, times(box_.lo, -1i32 as f64));
         let r: f64 = fmax(120.0f64, sqrt(dot3(diff, diff)) * 0.5f64);
-        pose.distance = (0.98f64 * r) / sin(fmin(half, atan(tan(half) * aspect)));
+        pose.distance = (1.04f64 * r) / sin(fmin(half, atan(tan(half) * aspect)));
         return pose;
     }
     let points: [V3; 8] = std::array::from_fn(|i| V3 {
@@ -954,43 +954,19 @@ fn frame_box_view(
         z: if i & 4 != 0 { box_.hi.z } else { box_.lo.z },
     });
     let span = tan(half) * 0.92;
-    for pass in 0..4 {
-        let points = points.map(|point| {
-            let d = plus(point, times(pose.target, -1.));
-            V3 {
-                x: dot3(d, right),
-                y: dot3(d, up),
-                z: dot3(d, back),
-            }
-        });
-        pose.distance = 1.;
-        for p in points {
-            let extent = fmax(fabs(p.x) / aspect, fabs(p.y));
-            let range = if ortho {
-                (extent * 1.08) / 0.52
-            } else {
-                fmax(extent / span + p.z, fmax(1. + p.z, p.z / 0.92))
-            };
-            pose.distance = fmax(pose.distance, range);
-        }
-        if ortho || pass == 3 {
-            break;
-        }
-        let mut projected = Bounds::default();
-        for p in points {
-            let depth = pose.distance - p.z;
-            if depth > 1e-6 {
-                geometry::grow(&mut projected, v(p.x / depth, p.y / depth));
-            }
-        }
-        if !projected.valid {
-            break;
-        }
-        let shift = mul(add(projected.lo, projected.hi), 0.5 * pose.distance);
-        if fabs(shift.x) + fabs(shift.y) < 0.5 {
-            break;
-        }
-        pose.target = plus(pose.target, plus(times(right, shift.x), times(up, shift.y)));
+    // Fit each corner against the frustum while keeping the hinge at the
+    // physical center. Shifting it to center the projection makes the house
+    // swing away when the camera turns to the opposite side.
+    for point in points {
+        let d = plus(point, times(pose.target, -1.));
+        let z = dot3(d, back);
+        let extent = fmax(fabs(dot3(d, right)) / aspect, fabs(dot3(d, up)));
+        let range = if ortho {
+            (extent * 1.08) / 0.52
+        } else {
+            fmax(extent / span + z, fmax(1. + z, z / 0.92))
+        };
+        pose.distance = fmax(pose.distance, range);
     }
     pose
 }
@@ -1083,6 +1059,7 @@ unsafe fn set_overview() {
     app().distance.set(pose.distance);
     app().yaw.set(pose.yaw);
     app().pitch.set(pose.pitch);
+    constrain_overview();
     app().camera_moved.set(false);
 }
 
@@ -2441,6 +2418,9 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
         && app().view.get() != FRAME_VIEW
     {
         draw_light_positions();
+        if !walker_view() {
+            unsafe { draw_porch_handle() };
+        }
     }
     if selection != 0 {
         frame.play(gl::DisplayList::Outline);
@@ -2858,6 +2838,7 @@ pub(crate) unsafe fn use_lens(lens: json::Owned) -> bool {
     app().distance.set(pose.distance);
     app().focus_length.set(pose.range);
     if !app().printing.get() {
+        unsafe { constrain_overview() };
         unsafe { nav_reset() };
     }
     app().rebuild.set(true);

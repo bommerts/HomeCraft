@@ -754,6 +754,10 @@ pub const COMPARE_REVISIONS: i32 = 5574;
 pub const RENOVATION: i32 = 5575;
 pub const GENERATE_SET: i32 = 5576;
 pub const COMPLETE_ESTIMATE: i32 = 5577;
+pub const RESET_HOUSE: i32 = 5578;
+pub const ORBIT_ABOVE_GROUND: i32 = 5579;
+pub const ROOF_DRAINAGE: i32 = 5580;
+pub const PORCH_EDGE: i32 = 5581;
 // Keep all 16,384 possible catalog rows clear of the layout commands
 // (8001+), main toolbar (8700+) and edit toolbar (10000+).
 pub const LIBRARY_ITEM: i32 = 12000;
@@ -1510,6 +1514,7 @@ pub const DRAG_RUN: i32 = 7;
 pub const DRAG_SITE: i32 = 8;
 pub const DRAG_CAD: i32 = 9;
 pub const DRAG_NOTE: i32 = 10;
+pub const DRAG_PORCH: i32 = 11;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LightPanel {

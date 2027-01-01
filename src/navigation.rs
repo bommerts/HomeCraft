@@ -28,7 +28,72 @@ unsafe fn step_size() -> f64 {
     };
 }
 
+fn orbit_overview() -> bool {
+    matches!(
+        app().view.get(),
+        ORBIT_VIEW | ISO_VIEW | FRAME_VIEW | FLOOR_VIEW
+    ) && !unsafe { PlanRef::from_raw(app().lens.get()) }.has(c"section")
+}
+
+pub(crate) fn above_ground_enabled() -> bool {
+    unsafe { PlanRef::from_raw(app().prefs.get()) }.option(c"orbitAboveGround", true)
+}
+
+const MAX_PITCH: f64 = std::f64::consts::FRAC_PI_2 - 0.015;
+
+// The vertical coordinate stored for an overview is the target, not the
+// camera. Raise the pitch about that fixed point, even on sloping sites.
+fn clear_ground(
+    y: f64,
+    mut radius: f64,
+    mut pitch: f64,
+    height: impl Fn(f64) -> f64,
+    high: f64,
+) -> (f64, f64) {
+    for step in 0..6 {
+        let ground = if step == 5 {
+            high
+        } else {
+            height(radius * pitch.cos())
+        };
+        let rise = ground + 2. - y;
+        if radius * pitch.sin() >= rise - 1e-7 {
+            break;
+        }
+        radius = radius.max(rise / MAX_PITCH.sin());
+        pitch = (rise / radius).clamp(-1., 1.).asin().min(MAX_PITCH);
+    }
+    (radius, pitch)
+}
+
+/// # Safety
+/// The current view, drawing and terrain cache belong to the editor thread.
+pub(crate) unsafe fn constrain_overview() {
+    if !orbit_overview() || !above_ground_enabled() || app().printing.get() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let grade = finished_grade(drawing);
+    let terrain = drawing
+        .has(c"terrain")
+        .then(|| unsafe { acquire_terrain(drawing) })
+        .flatten();
+    let ground = terrain.as_ref().map(TerrainOwner::view);
+    let target = app().target.get();
+    let back = mul(horizontal(), -1.);
+    let (radius, pitch) = clear_ground(
+        app().eye.get(),
+        app().distance.get(),
+        app().pitch.get(),
+        |r| ground.map_or(grade, |t| t.landscape(add(target, mul(back, r)))),
+        ground.map_or(grade, |t| t.high + t.grade - t.datum),
+    );
+    app().pitch.set(pitch);
+    app().distance.set(radius);
+}
+
 unsafe fn moved() {
+    constrain_overview();
     app().camera_moved.set(true);
     redraw();
 }
@@ -621,7 +686,9 @@ other end of the sight line when changing the rotation center. */
 
 #[no_mangle]
 pub unsafe extern "C" fn nav_orbit(yaw: f64, pitch: f64, tilt: bool) {
-    if !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
+    if !yaw.is_finite()
+        || !pitch.is_finite()
+        || !get(app().lens.get(), c"section".as_ptr().cast_mut()).is_null()
         || ((tilt as i32) != 0 && (orthographic_view() as i32) != 0)
     {
         return;
@@ -639,11 +706,9 @@ pub unsafe extern "C" fn nav_orbit(yaw: f64, pitch: f64, tilt: bool) {
         app().yaw.get() + yaw,
         3.141592653589793f64 * 2.0f64,
     ));
-    app().pitch.set(clamp(
-        app().pitch.get() + pitch,
-        (-3.141592653589793f64) / 2.0f64 + 0.015f64,
-        3.141592653589793f64 / 2.0f64 - 0.015f64,
-    ));
+    app()
+        .pitch
+        .set(clamp(app().pitch.get() + pitch, -MAX_PITCH, MAX_PITCH));
     if (tilt as i32) != (walking as i32) {
         let k: f64 = (if (walking as i32) != 0 { 1 } else { (-1i32) }) as f64;
         app().target.set(add(
@@ -1338,8 +1403,17 @@ pub unsafe extern "C" fn nav_drag(drag: i32, diff: V) {
             true,
         );
     } else {
-        let angle: f64 = ((-diff.x) * 1.5f64 * 3.141592653589793f64) / h;
-        nav_orbit(angle, (diff.y * 1.5f64 * 3.141592653589793f64) / h, false);
+        let (angle, elevation) = if orbit_overview() {
+            let width = f64::from(app().width.get()).max(320.);
+            (
+                -diff.x * std::f64::consts::TAU / width,
+                diff.y * std::f64::consts::PI / h.max(240.),
+            )
+        } else {
+            let step = 1.5 * std::f64::consts::PI / h;
+            (-diff.x * step, diff.y * step)
+        };
+        nav_orbit(angle, elevation, false);
         let dt: f64 = fmax(8.0f64, (now - app().drag_time.get()) as f64) * 0.001f64;
         app()
             .drag_speed
@@ -1351,7 +1425,9 @@ pub unsafe extern "C" fn nav_drag(drag: i32, diff: V) {
 #[no_mangle]
 pub unsafe extern "C" fn nav_release() {
     sun_interact(app().drag_nav.get(), v(0.0f64, 0.0f64), true);
+    // An overview stops at release. Continuous rotation is the Spin command.
     if app().drag_nav.get() == NAV_ORBIT
+        && !orbit_overview()
         && GetTickCount64() - app().drag_time.get() < 60u64
         && fabs(app().drag_speed.get()) > 0.6f64
     {
@@ -1552,6 +1628,23 @@ unsafe fn capture_clipboard() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn nav_command(cmd: i32) -> bool {
+    if matches!(cmd, RESET_HOUSE | ORBIT_ABOVE_GROUND) {
+        if orbit_overview() && !walk_playing() && !vr_active() {
+            if cmd == RESET_HOUSE {
+                nav_reset();
+                fit_overview();
+                app().rebuild.set(true);
+            } else {
+                let keep = !above_ground_enabled();
+                PlanEdit::from_raw(app().prefs.get()).set_flag(c"orbitAboveGround", keep);
+                constrain_overview();
+                preferences_save();
+            }
+            update_ui();
+            redraw();
+        }
+        return true;
+    }
     if cmd < NAV_ORBIT || cmd > AXES_ORIGIN {
         return false;
     }
@@ -1649,6 +1742,21 @@ pub unsafe extern "C" fn nav_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    #[test]
+    fn ground_limit_rechecks_the_eye_on_a_hillside_without_moving_the_target() {
+        let terrain = |r: f64| 90. - 0.3 * r;
+        for pitch in [-1.54, -0.89, -0.1, 0., 0.21, 1.5] {
+            for radius in [6., 50., 160., 1000.] {
+                let (r, p) = clear_ground(20., radius, pitch, terrain, 90.);
+                assert!(20. + r * p.sin() >= terrain(r * p.cos()) + 1.999);
+                assert!(p <= MAX_PITCH && r >= radius);
+            }
+        }
+        let (r, p) = clear_ground(65., 200., -1.4, |_| -12., -12.);
+        assert_eq!(r, 200.);
+        assert!((65. + r * p.sin() + 10.).abs() < 1e-8);
+    }
+
     #[test]
     fn unaligned_mouse_packets_must_fit_both_sizes() {
         const CAP: usize = size_of::<tagRAWINPUT>();

@@ -1600,7 +1600,7 @@ impl RoofTotals {
         let feet = edge.span / 12.;
         self.edges[edge.kind as usize] += feet;
         if edge.gutter {
-            self.gutter += feet;
+            self.gutter += (feet - edge.run.map_or(0., |r| (r.start + r.end) / 12.)).max(0.);
             self.spouts += i32::from(edge.down_a) + i32::from(edge.down_b);
         }
         let feature = |key| roof_feature(drawing.settings(), edge.plane, key);

@@ -194,6 +194,8 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cameras.addKeyFrame", WALK_KEY_ADD),
     (c"view3d.tilt", NAV_TILT),
     (c"cad.export3dImage", IMAGE_3D),
+    (c"view3d.resetHouse", RESET_HOUSE),
+    (c"view3d.aboveGround", ORBIT_ABOVE_GROUND),
     (c"view3d.orbit", NAV_ORBIT),
     (c"view3d.pan", NAV_PAN),
     (c"view3d.dolly", NAV_DOLLY),
@@ -468,6 +470,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"framing.buildParent", FRAME_PARENT),
     (c"deck-railing", DECK_RAIL),
     (c"porch", DRAW_PORCH),
+    (c"decks.edges", PORCH_EDGE),
     (c"site-patio", SITE_POLYGON),
     (c"railing", DRAW_RAILING),
     (c"stairs.autoStairwell", MAKE_WELL),
@@ -478,6 +481,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"roofs.rebuild", REBUILD_ROOF),
     (c"roofs.autoRebuild", AUTO_ROOF),
     (c"roofs.editAll", EDIT_ROOFS),
+    (c"roofs.drainage", ROOF_DRAINAGE),
     (c"roofs.deleteAuto", DELETE_ROOF),
     (c"roof-plane", ROOF_PLANE),
     (c"roof.gableLine", GABLE_LINE),
@@ -3452,6 +3456,16 @@ impl<'a> CommandContext<'a> {
             (FOUNDATION_AUTO, built),
             (FOUNDATION_SELECT, built),
             (FOUNDATION_REMOVE, built),
+            (
+                ROOF_DRAINAGE,
+                editing
+                    && self.slots.len() == 1
+                    && self.slots[0].as_ref().is_some_and(|s| {
+                        s.group == c"roofPlanes"
+                            && !s.row.has(c"dormerId")
+                            && !group_locked(library, drawing, s.group, s.row)
+                    }),
+            ),
             (
                 EDIT_ROOFS,
                 first_editable_roof(library, drawing, false).is_some(),

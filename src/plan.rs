@@ -10479,11 +10479,41 @@ fn output_settings_own_the_selected_layer_and_restore_nested_overrides() {
         .is_none());
 }
 
+// The landing is painted as part of its room. A dimension through the
+// landing can score the same hit and would otherwise hide its move grip.
+// Keep the annotation and room in the list for Select Next Object.
+unsafe fn rank_stair_assembly(d: &mut Draw<'_>) {
+    if app().tool.get() != SELECT_TOOL || d.ranked().is_empty() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let tags = drawing.field(c"roomTags");
+    let first = d.ranked()[0];
+    if tags.child_index(first).is_none()
+        && drawing.field(c"dimensions").child_index(first).is_none()
+    {
+        return;
+    }
+    let matched = d.ranked().iter().copied().find_map(|item| {
+        let owner = unsafe { pick_porch_steps(item, d.test) };
+        (owner != item).then_some(owner)
+    });
+    if let Some(stairs) = matched {
+        let old = d.owner;
+        d.owner = stairs;
+        hit_score(d, -1.);
+        d.owner = old;
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pick_plan(pos: V, walls_only: bool, foreground: bool) -> *mut Json {
     let mut d: Draw = Draw::default();
     d.test = pos;
     draw_all(&mut d);
+    if !walls_only {
+        rank_stair_assembly(&mut d);
+    }
     for (&o, &score) in d.ranked().iter().zip(&d.scores) {
         // Scores of 100000 and up are background hits.
         if foreground && score >= 100000.0 {
@@ -10569,6 +10599,7 @@ pub unsafe extern "C" fn pick_next(pos: V, previous: *mut Json) -> *mut Json {
         ..Default::default()
     };
     draw_all(&mut d);
+    rank_stair_assembly(&mut d);
     next_candidate(d.ranked(), previous).unwrap_or(d.hit)
 }
 
@@ -12426,7 +12457,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             .field(c"dimensions")
             .child_index(app().sel.get())
             .is_some();
-    let grips = grip_ends(selected_item).filter(|_| !selected_dim && selection_count() == 1);
+    let porch_steps = unsafe { current_steps() };
+    let grips = grip_ends(selected_item)
+        .filter(|_| !selected_dim && porch_steps.is_none() && selection_count() == 1);
     let (grip_a, grip_b) =
         grips.unwrap_or_else(|| (selected_item.point(c"a"), selected_item.point(c"b")));
     if selected_dim {
@@ -12498,6 +12531,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         );
     }
     let mut canvas = PlanCanvas::bind(&mut d);
+    if let Some(steps) = porch_steps {
+        steps.lines(|a, b| canvas.line(v(a.x, a.z), v(b.x, b.z), PALETTE.get().selected_edge, 2));
+    }
     let group_center = with_grips(|view, _| {
         let center = view.grips.box_.valid.then_some(view.grips.center);
         draw_grips(&mut canvas, view, grip, tool_zoom());

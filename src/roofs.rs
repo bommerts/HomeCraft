@@ -2,6 +2,12 @@ use crate::*;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::{cell::RefCell, rc::Rc};
+mod drainage;
+pub(crate) use drainage::legacy_pipe;
+mod entry;
+mod porch;
+pub(crate) use entry::remove_entry_slopes;
+pub(crate) use porch::{review_shed, ShedDecision};
 #[derive(Copy, Clone, Default)]
 struct Border {
     pub a: V,
@@ -238,7 +244,7 @@ fn gable_bumps(drawing: PlanRef<'_>, level: PlanRef<'_>, all: &mut Boundary) {
     // Added gables can share the original bearing wall, but never each other.
     let original = all.edge.len();
     for (index, line) in drawing.field(c"gableLines").children().enumerate() {
-        if !line.is(c"levelId", level.id()) {
+        if !line.is(c"levelId", level.id()) || line.has(c"entryHost") {
             continue;
         }
         let a = line.point(c"a");
@@ -6382,7 +6388,9 @@ pub unsafe extern "C" fn roof_click(p: V) -> bool {
             options.unset(c"a");
             options.unset(c"b");
             unsafe {
-                place_roof_row(c"roofPlanes", plane);
+                if let Some(plane) = drainage::review_new(plane) {
+                    place_roof_row(c"roofPlanes", plane);
+                }
             }
         }
         return true;
@@ -6438,6 +6446,20 @@ struct GableLineDraft {
 struct GableChanges {
     remove: Vec<i32>,
     create: Vec<GableLineDraft>,
+}
+
+pub(crate) fn entry_planes_locked(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    line: PlanRef<'_>,
+) -> bool {
+    if !line.has(c"entryHost") || drawing.field(c"layerLocks").count() == 0 {
+        return false;
+    }
+    drawing.field(c"roofPlanes").children().any(|plane| {
+        (plane.id() == line.text(c"entryHost") || plane.is(c"entryGable", line.id()))
+            && group_locked(library, drawing, c"roofPlanes", plane)
+    })
 }
 
 impl GableChanges {
@@ -6504,7 +6526,9 @@ impl GableChanges {
             {
                 continue;
             }
-            if group_locked(library, drawing, c"gableLines", line) {
+            if group_locked(library, drawing, c"gableLines", line)
+                || entry_planes_locked(library, drawing, line)
+            {
                 spans.retain(|span| !covers_opening(line, span.opening));
             } else {
                 result.remove.push(index);
@@ -6875,6 +6899,7 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
                 unsafe { changed(true) };
             }
         }
+        ROOF_DRAINAGE => unsafe { drainage::edit_selected() },
         EDIT_ROOFS => {
             let lookup = unsafe { SurfaceLookup::active(plan()) };
             if let Some(index) = first_editable_roof(lookup.library, lookup.plan, false) {
@@ -6913,12 +6938,9 @@ pub unsafe extern "C" fn roof_command(cmd: i32) -> bool {
         SKY_LIGHT | ROOF_HOLE | DORMER | FLOAT_DORMER => {
             unsafe { begin_variant(RECT_TOOL, cmd, None) };
         }
-        GABLE_WINDOW | REMOVE_GABLE => {
-            if unsafe {
-                edit_gables(GableAction::Openings {
-                    remove: cmd == REMOVE_GABLE,
-                })
-            } {
+        GABLE_WINDOW => unsafe { entry::review() },
+        REMOVE_GABLE => {
+            if unsafe { edit_gables(GableAction::Openings { remove: true }) } {
                 unsafe { changed(true) };
             } else {
                 unsafe { notice(wide_ptr!("Select a door or window on an exterior wall.")) };
@@ -7020,6 +7042,11 @@ pub(crate) struct RoofSegment<'a> {
     pub gutter: bool,
     pub down_a: bool,
     pub down_b: bool,
+    pub source_edge: i32,
+    pub force_gutter: bool,
+    pub cap_a: bool,
+    pub cap_b: bool,
+    pub run: Option<drainage::Run>,
 }
 impl RoofSegment<'_> {
     fn native(self) -> RoofLine {
@@ -7084,13 +7111,26 @@ fn on_another(line: RoofSegment<'_>, planes: PlanRef<'_>) -> bool {
     let mid = center_of(line.a, line.b);
     let height = (line.ha + line.hb) * 0.5;
     planes.children().any(|plane| {
-        if plane.same_node(line.plane)
-            || !plane.is(c"levelId", line.plane.text(c"levelId"))
-            || (roof_elevation(plane, mid) - height).abs() >= 0.75
-        {
+        if plane.same_node(line.plane) || !plane.is(c"levelId", line.plane.text(c"levelId")) {
             return false;
         }
         let ring = plane.field(c"outline");
+        // A step between the porch and house roofs is an internal seam.
+        // Do not hang eaves or pipes between them.
+        if (line.plane.has(c"porchRoom") || plane.has(c"porchRoom"))
+            && inside_ring(ring, line.a)
+            && inside_ring(ring, line.b)
+            && inside_ring(ring, add(mid, mul(line.out, 0.01)))
+            && (!inside_ring(ring, sub(mid, mul(line.out, 0.01)))
+                || plane_openings(plane)
+                    .children()
+                    .any(|cut| inside_ring(cut, mid)))
+        {
+            return true;
+        }
+        if (roof_elevation(plane, mid) - height).abs() >= 0.75 {
+            return false;
+        }
         (roof_elevation(plane, line.a) - line.ha).abs() < 0.75
             && (roof_elevation(plane, line.b) - line.hb).abs() < 0.75
             && inside_ring(ring, mid)
@@ -7177,7 +7217,7 @@ fn connect_gutters(edges: &mut [RoofSegment<'_>], low: f64) {
     for e in edges.iter_mut() {
         e.ma = e.out;
         e.mb = e.out;
-        if fmin(e.ha, e.hb) > low {
+        if !e.force_gutter && fmin(e.ha, e.hb) > low {
             e.gutter = false;
         }
     }
@@ -7225,9 +7265,14 @@ fn connect_gutters(edges: &mut [RoofSegment<'_>], low: f64) {
                 break;
             }
             let (a, b) = (chain[j], after(j));
-            let value: V = miter_dir(edges[a].out, edges[b].out);
-            edges[b].ma = value;
-            edges[a].mb = value;
+            if edges[a].cap_b || edges[b].cap_a {
+                edges[a].cap_b = true;
+                edges[b].cap_a = true;
+            } else {
+                let value = miter_dir(edges[a].out, edges[b].out);
+                edges[b].ma = value;
+                edges[a].mb = value;
+            }
             if cross(edges[a].out, edges[b].out) > 0.5f64 {
                 corners += 1;
             }
@@ -7296,6 +7341,7 @@ fn plane_segments<'a>(edges: &mut Vec<RoofSegment<'a>>, plane: PlanRef<'a>) {
             ha,
             hb,
             span: hypot(dist(a, b), ha - hb),
+            source_edge: i,
             plane,
             ..RoofSegment::default()
         });
@@ -7377,6 +7423,7 @@ pub(crate) fn roof_segments<'a>(plan: PlanRef<'a>, level: PlanRef<'_>) -> Vec<Ro
             }
         }
         classify_edge(plan, level, &mut edge);
+        drainage::before_join(&mut edge);
         if edge.gutter {
             lowest = fmin(lowest, fmin(edge.ha, edge.hb));
         }
@@ -7388,6 +7435,9 @@ pub(crate) fn roof_segments<'a>(plan: PlanRef<'a>, level: PlanRef<'_>) -> Vec<Ro
         let high =
             level.num(c"elevation") + level.num(c"height") + rise_allowance(plan.settings()) + 24.;
         connect_gutters(&mut edges, fmax(lowest + 12., high));
+        for edge in &mut edges {
+            drainage::after_join(plan, edge);
+        }
     }
     edges
 }

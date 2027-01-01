@@ -2193,19 +2193,25 @@ unsafe fn save_step(d: *mut Document, label: [i8; 128]) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool {
     let label = step_label(unsafe { c_bytes(label) });
-    unsafe { commit_step(d, label) }
+    unsafe { commit_step(d, label, true) }
 }
 
 /// # Safety
 /// The caller owns an initialized document and its drawing for this edit.
 /// The label must belong to independent storage.
 pub(crate) unsafe fn commit_labeled(d: *mut Document, label: &CStr) -> bool {
-    unsafe { commit_step(d, step_label(label.to_bytes())) }
+    unsafe { commit_with_roof(d, label, true) }
+}
+
+/// Keep an explicitly reviewed roof unchanged for this edit only. The
+/// automatic setting and normal rebuilding on future edits are preserved.
+pub(crate) unsafe fn commit_with_roof(d: *mut Document, label: &CStr, update: bool) -> bool {
+    unsafe { commit_step(d, step_label(label.to_bytes()), update) }
 }
 
 /// # Safety
 /// The document and its drawing must be exclusively editable or null.
-unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
+unsafe fn commit_step(d: *mut Document, label: [i8; 128], update: bool) -> bool {
     if d.as_ref().and_then(Document::current_step).is_none() {
         return false;
     }
@@ -2249,7 +2255,9 @@ unsafe fn commit_step(d: *mut Document, label: [i8; 128]) -> bool {
     normalize_mep((*d).plan, false);
     if !sync_foundation((*d).plan, false) {
         (*d).edit_error = wide_ptr!("The foundation could not be rebuilt. Check the first-floor walls. The previous plan was restored.");
-    } else if roof_stamp(PlanRef::from_raw((*d).plan)) != (*d).roof_stamp && !roof_update((*d).plan)
+    } else if update
+        && roof_stamp(PlanRef::from_raw((*d).plan)) != (*d).roof_stamp
+        && !roof_update((*d).plan)
     {
         (*d).edit_error = wide_ptr!("The roof could not be rebuilt. Check the roof outlines and openings. The previous plan was restored.");
     }
@@ -2393,9 +2401,35 @@ pub unsafe extern "C" fn copy_finishes(p: *mut Json, o: *mut Json, to: *mut Json
     );
 }
 
+// Only reconcile the reviewed groups. Keep the identities of surviving
+// rows, including those held by other views, and use normal deletion cleanup.
+pub(crate) fn apply_reviewed_rows(
+    lib: PlanRef<'_>,
+    drawing: &mut PlanEdit<'_>,
+    group: &CStr,
+    mut rows: json::Owned,
+) {
+    for i in (0..drawing.view().field(group).count()).rev() {
+        let old = drawing.view().field(group).at(i);
+        if rows.view().find_id(old.id()).is_null() {
+            erase_row(lib, drawing, group, i);
+        }
+    }
+    let mut target = drawing.ensure_array(group);
+    for row in rows.edit().take_rows() {
+        if let Some(index) = target.view().id_index(row.view().id()) {
+            if !target.view().at(index).same_value(row.view()) {
+                target.at(index).replace_contents(row);
+            }
+        } else {
+            target.append_owned(row);
+        }
+    }
+}
+
 /// Copy the row into a new entity. Keep the original order of its
 /// properties, but assign a new identity and a separate layer binding.
-fn copy_entity(plan: &mut PlanEdit<'_>, group: &CStr, index: i32) -> Option<i32> {
+pub(crate) fn copy_entity(plan: &mut PlanEdit<'_>, group: &CStr, index: i32) -> Option<i32> {
     let rows = plan.view().field(group);
     let source = rows.at(index);
     if source.kind() != OBJECT {
@@ -2753,7 +2787,9 @@ pub(crate) fn erase_row(
     if target.is_null() {
         return false;
     }
-    if group == c"walls" && items.find_id(target.id()).same_node(target) {
+    if group == c"gableLines" {
+        remove_entry_slopes(lib, plan, index);
+    } else if group == c"walls" && items.find_id(target.id()).same_node(target) {
         let wall = target.id().to_owned();
         for children in [c"wallRegions", c"openings"] {
             for i in (0..plan.view().field(children).count()).rev() {
@@ -4815,19 +4851,35 @@ pub(crate) fn remove_floor(lib: PlanRef<'_>, mut plan: PlanEdit<'_>, index: i32)
 
 #[test]
 fn removing_a_floor_cleans_its_designations_and_rehomes_detail_views() {
-    let mut drawing = json::Owned::from_bytes(br#"{
+    let mut drawing = json::Owned::from_bytes(
+        br#"{
         "levels":[{"id":"a","kind":"floor"},{"id":"b","kind":"floor"}],
         "settings":{"textMacros":[{"name":"trim","floorText":{"a":"Oak","b":"Pine"}}]},
         "layout":{"master":[{"kind":"plan","detailId":"d","levelId":"b"}],
                   "sheets":[{"items":[{"kind":"plan","detailId":"d","levelId":"b"}]}]}
-    }"#).unwrap();
+    }"#,
+    )
+    .unwrap();
     assert!(remove_floor(PlanRef::empty(), drawing.edit(), 1));
-    let text = drawing.view().settings().field(c"textMacros").at(0).field(c"floorText");
+    let text = drawing
+        .view()
+        .settings()
+        .field(c"textMacros")
+        .at(0)
+        .field(c"floorText");
     assert_eq!(text.count(), 1);
     assert_eq!(text.text(c"a"), c"Oak");
     let layout = drawing.view().field(c"layout");
     assert_eq!(layout.field(c"master").at(0).text(c"levelId"), c"a");
-    assert_eq!(layout.field(c"sheets").at(0).field(c"items").at(0).text(c"levelId"), c"a");
+    assert_eq!(
+        layout
+            .field(c"sheets")
+            .at(0)
+            .field(c"items")
+            .at(0)
+            .text(c"levelId"),
+        c"a"
+    );
 }
 
 /// # Safety

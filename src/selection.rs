@@ -2850,6 +2850,7 @@ unsafe fn editor_action(
         REMOVE_GABLE => {
             return drawing.field(c"gableLines").children().any(|line| {
                 !item_locked(line.as_ptr().cast_mut())
+                    && !entry_planes_locked(library, drawing, line)
                     && subjects.iter().any(|s| covers_opening(line, s.object.id()))
             })
         }
@@ -3454,7 +3455,14 @@ pub(crate) unsafe fn with_grips<R>(read: impl FnOnce(GripView<'_>, PlanRef<'_>) 
             let handles = if row.is_null() {
                 GripView::default()
             } else if n == 1 {
-                item_handles(library, drawing, prefs, app().level.get(), scale, row)
+                if let Some(steps) = current_steps() {
+                    let mut handles = GripView::default();
+                    handles.grips.center = steps.grip();
+                    handles.grips.add_handle(scale, GRIP_MOVE, steps.grip());
+                    handles
+                } else {
+                    item_handles(library, drawing, prefs, app().level.get(), scale, row)
+                }
             } else {
                 let mut complete = true;
                 let mut can_rotate = false;

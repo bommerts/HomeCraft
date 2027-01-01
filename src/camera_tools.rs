@@ -1394,7 +1394,14 @@ impl CameraButton {
     fn control(command: i32, enabled: bool) -> Self {
         let bar = matches!(
             command,
-            CAM_EDIT | CAM_SAVE | CAM_RESET | NAV_HIDE | NAV_SPIN | NAV_ORBIT..=NAV_FOCUS
+            CAM_EDIT
+                | CAM_SAVE
+                | CAM_RESET
+                | RESET_HOUSE
+                | ORBIT_ABOVE_GROUND
+                | NAV_HIDE
+                | NAV_SPIN
+                | NAV_ORBIT..=NAV_FOCUS
         );
         Self {
             command,
@@ -1463,6 +1470,11 @@ fn camera_buttons(
     let key = path.field(c"points").at(frame).field(c"key");
     let can_delete = editable && (picked.is_null() || frame < 0 || key.count() > 0);
     let mut buttons = vec![
+        CameraButton::control(RESET_HOUSE, orbit),
+        CameraButton {
+            checked: Some(orbit && above_ground_enabled()),
+            ..CameraButton::control(ORBIT_ABOVE_GROUND, orbit)
+        },
         CameraButton::toolbar(CAM_ISO_PREV, iso, None),
         CameraButton::toolbar(CAM_ISO_NEXT, iso, None),
         CameraButton::toolbar(

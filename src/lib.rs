@@ -325,6 +325,7 @@ mod plants;
 pub use plants::*;
 mod plots;
 pub use plots::*;
+mod design_preview;
 mod preview;
 pub use preview::*;
 mod railings;

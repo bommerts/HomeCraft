@@ -1609,6 +1609,32 @@ fn camera_lens(camera: PlanRef<'_>) -> Lens {
     )
 }
 
+/// Project a move handle with the same lens used for selection. The two
+/// basis vectors span one screen pixel at the handle's depth.
+pub(crate) unsafe fn project_grip(center: V3) -> Option<(V, V3, V3)> {
+    let (w, h) = (app().width.get() as f64, app().height.get() as f64);
+    if w <= 0. || h <= 0. || app().view.get() == PLAN_VIEW {
+        return None;
+    }
+    let camera = unsafe { captured_camera() };
+    let lens = camera_lens(camera.view());
+    let p = diff(center, lens.eye);
+    let depth = if lens.ortho {
+        1.
+    } else {
+        dot3(p, lens.forward)
+    };
+    if depth <= 0.001 || lens.scale <= 0. {
+        return None;
+    }
+    let scale = 2. * depth * lens.scale / h;
+    let pixel = v(
+        w * 0.5 + dot3(p, lens.right) / scale,
+        h * 0.5 - dot3(p, lens.up) / scale,
+    );
+    Some((pixel, times(lens.right, scale), times(lens.up, scale)))
+}
+
 fn ray_for_pixel(camera: PlanRef<'_>, width: i32, height: i32, pixel: V) -> Option<(V3, V3)> {
     if width <= 0 || height <= 0 {
         return None;
@@ -1816,7 +1842,7 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
     if o.is_null() {
         if let Some(found) = model_pick(x, y, true) {
             hit = found;
-            o = hit.owner;
+            o = pick_porch_steps(hit.owner, hit.at);
         }
     }
     if !o.is_null()

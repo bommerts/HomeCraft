@@ -12519,6 +12519,8 @@ static void fit_commands(void) {
     check_ui_idle();
 }
 
+static bool menu_enabled(int cmd);
+static bool menu_checked(int cmd);
 static void check_fit_corners(void) {
     CHECK(app.fit_box.valid);
     V3 back = {sin(app.yaw) * cos(app.pitch), sin(app.pitch), cos(app.yaw) * cos(app.pitch)};
@@ -12550,6 +12552,41 @@ static void overview_commands(void) {
     command(FIT_MODEL);
     CHECK(view_count() == 2 && app.view == ORBIT_VIEW && !app.camera_moved);
     CHECK(app.fit_box.hi.x > 1099 && app.fit_box.hi.x < 1200);
+    check_fit_corners();
+    int home = command_id("view3d.resetHouse"), ground = command_id("view3d.aboveGround");
+    CHECK(home && ground && menu_enabled(home) && menu_enabled(ground));
+    CHECK(SendMessageW(app.camera_bar, TB_ISBUTTONENABLED, home, 0));
+    if (!menu_checked(ground))
+        command(ground);
+    command(NAV_PAN);
+    nav_press(WM_LBUTTONDOWN);
+    nav_drag(3, v(9000, 2000));
+    nav_release();
+    CHECK(fabs(app.target.x) > 1500);
+    command(NAV_SPIN);
+    command(home);
+    CHECK(!app.spin && !app.camera_moved && menu_checked(NAV_ORBIT));
+    V3 lo = app.fit_box.lo, hi = app.fit_box.hi;
+    V middle = v((lo.x + hi.x) * .5, (lo.z + hi.z) * .5);
+    double center_height = (lo.y + hi.y) * .5, radius = app.distance;
+    CHECK(dist(app.target, middle) < .001 && fabs(app.eye - center_height) < .001);
+    check_fit_corners();
+    nav_press(WM_LBUTTONDOWN);
+    for (int i = 0; i < 128; i++) {
+        nav_drag(3, v(16, -12));
+        CHECK(dist(app.target, middle) < .001 && fabs(app.eye - center_height) < .001);
+        CHECK(fabs(app.distance - radius) < .001);
+        CHECK(app.eye + app.distance * sin(app.pitch) >= grade_height(plan()));
+    }
+    nav_release();
+    CHECK(!app.spin);
+    command(ground);
+    CHECK(!menu_checked(ground));
+    nav_orbit(0, -2., false);
+    CHECK(app.eye + app.distance * sin(app.pitch) < grade_height(plan()));
+    command(ground);
+    CHECK(menu_checked(ground) && app.eye + app.distance * sin(app.pitch) >= grade_height(plan()));
+    command(home);
     check_fit_corners();
     view_arrange((RECT){0, 0, 1250, 490});
     check_fit_corners();
@@ -15514,6 +15551,525 @@ static void platform_commands(void) {
     check_ui_idle();
 }
 
+static Json *porch_stair_wall(void) {
+    Json *walls = get(plan(), "walls");
+    for (int i = 0; i < count(walls); i++) {
+        Json *wall = at(walls, i);
+        if (is(wall, "kind", "deck-railing") && is(get(wall, "deckRail"), "edge", "steps"))
+            return wall;
+    }
+    return NULL;
+}
+static int cancel_new_porch(HWND h) {
+    inspector_page(h, L"Edge 1");
+    CHECK(IsDlgButtonChecked(h, 300) && IsDlgButtonChecked(h, 304));
+    render_diagram(h);
+    inspector_check(h, 0, false);
+    render_diagram(h);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 301)));
+    return IDCANCEL;
+}
+static int porch_two_posts(HWND h) {
+    inspector_page(h, L"Edge 1");
+    CHECK(IsDlgButtonChecked(h, 300) && IsDlgButtonChecked(h, 304));
+    inspector_page(h, L"Posts 1");
+    inspector_change(h, 1, L"2");
+    inspector_choose(h, 0, L"Equal spaces between ends");
+    render_diagram(h);
+    inspector_page(h, L"Edge 1");
+    CHECK(IsDlgButtonChecked(h, 304));
+    inspector_change(h, 3, L"900 in");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_change(h, 3, L"8 in");
+    render_diagram(h);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int porch_single_post(HWND h) {
+    inspector_page(h, L"Posts 1");
+    check_control_text(h, 301, L"2");
+    SendDlgItemMessageW(h, 304, BM_CLICK, 0, 0);
+    check_control_text(h, 301, L"3");
+    check_control_text(h, 302, L"3");
+    inspector_change(h, 3, L"24 in");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_change(h, 3, L"268 in");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    SendDlgItemMessageW(h, 305, BM_CLICK, 0, 0);
+    check_control_text(h, 301, L"2");
+    inspector_page(h, L"Edge 1");
+    CHECK(IsDlgButtonChecked(h, 304));
+    return IDOK;
+}
+static int porch_beam_only(HWND h) {
+    inspector_page(h, L"Edge");
+    CHECK(IsDlgButtonChecked(h, 305) && IsDlgButtonChecked(h, 308));
+    inspector_check(h, 5, false);
+    CHECK(IsDlgButtonChecked(h, 308));
+    return IDOK;
+}
+static int porch_other_end(HWND h) {
+    inspector_page(h, L"Edge 1");
+    inspector_choose(h, 2, L"End B");
+    inspector_change(h, 3, L"12 in");
+    inspector_page(h, L"Posts 1");
+    inspector_change(h, 2, L"1");
+    inspector_change(h, 3, L"68 in");
+    check_combo_value(h, 0, L"Individual positions");
+    render_diagram(h);
+    return IDOK;
+}
+static int porch_remove_stairs(HWND h) {
+    inspector_page(h, L"Edge 1");
+    inspector_check(h, 0, false);
+    inspector_page(h, L"Posts 1");
+    inspector_change(h, 1, L"0");
+    render_diagram(h);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int porch_restore_stairs(HWND h) {
+    inspector_page(h, L"Edge 1");
+    inspector_check(h, 0, true);
+    inspector_change(h, 1, L"42 in");
+    inspector_change(h, 3, L"30 in");
+    inspector_page(h, L"Posts 1");
+    inspector_change(h, 1, L"2");
+    inspector_choose(h, 0, L"Equal, including both ends");
+    render_diagram(h);
+    return IDOK;
+}
+static void porch_components(Json *tag, double from, double width, int posts, double x0, double x1) {
+    Json *p = plan(), *walls = get(p, "walls"), *stair = porch_stair_wall();
+    int beams = 0, columns = 0;
+    bool first = false, last = false;
+    for (int j = 0; j < count(walls); j++) {
+        Json *wall = at(walls, j);
+        if (fabs(pt(wall, "a").y) > .01 || fabs(pt(wall, "b").y) > .01)
+            continue;
+        Deck bay = deck_railing(p, wall, &app.faces);
+        beams += bay.counts[DK_LINTEL];
+        columns += bay.counts[DK_COLUMN];
+        for (int k = 0; k < bay.used; k++) {
+            DeckPart *part = &bay.parts[k];
+            if (part->type == DK_COLUMN) {
+                double x = (part->q[0].x + part->q[2].x) * .5;
+                first |= fabs(x - x0) < .01;
+                last |= fabs(x - x1) < .01;
+            }
+        }
+        free_deck(&bay);
+    }
+    CHECK(beams == 3 && columns == posts && (!posts || (first && last)));
+    Deck deck = deck_layout(p, tag, &app.faces, 0);
+    CHECK(deck.counts[DK_PAD] == (width > 0) && (width > 0) == (stair != NULL));
+    if (width > 0) {
+        CHECK(fabs(length(vec(stair)) - width - 4.5) < .01 && fabs(pt(stair, "a").x - from) < .01);
+        CHECK(deck.counts[DK_STEP_BLOCK] + deck.counts[DK_STEP] > 0);
+        for (int i = 0; i < deck.used; i++) {
+            DeckPart *part = &deck.parts[i];
+            if (part->type == DK_PAD || part->type == DK_STEP || part->type == DK_STEP_BLOCK)
+                CHECK(fabs((part->q[0].x + part->q[2].x) * .5 - from - (width + 4.5) * .5) < .01);
+        }
+    }
+    free_deck(&deck);
+}
+static void porch_edge_commands(void) {
+    command(NEW_PLAN);
+    setnum(settings(plan()), "grade", -28);
+    changed(true);
+    int step = app.doc.current;
+    for (int accept = 0; accept <= 1; accept++) {
+        command(DRAW_PORCH);
+        sketch_point(v(0, 0));
+        sketch_point(v(300, 0));
+        sketch_point(v(300, 144));
+        sketch_point(v(0, 144));
+        expect_inspector(L"Porch Edges and Stairs", accept ? porch_two_posts : cancel_new_porch);
+        CHECK(sketch_key(VK_RETURN));
+        CHECK(!dialog_test && app.doc.current == step + accept);
+        if (!accept)
+            CHECK(!count(get(plan(), "walls")) && !count(get(plan(), "roomTags")));
+    }
+    command(SELECT_TOOL);
+    Json *tag = at(get(plan(), "roomTags"), 0);
+    CHECK(tag && is(tag, "type", "porch"));
+    porch_components(tag, 8, 60, 2, 100, 200);
+    select_one(porch_stair_wall());
+    int cmd = command_id("decks.edges");
+    CHECK(cmd && menu_enabled(cmd));
+    expect_inspector(L"Porch Edges and Stairs", porch_single_post);
+    command(cmd);
+    porch_components(tag, 8, 60, 2, 100, 200);
+    Json *rail = NULL;
+    for (int i = 0; i < count(get(plan(), "walls")); i++) {
+        Json *w = at(get(plan(), "walls"), i);
+        if (count(get(get(w, "deckRail"), "postOffsets")) == 2)
+            rail = w;
+    }
+    CHECK(rail);
+    select_one(rail);
+    expect_inspector(L"Deck Railing Specification", porch_beam_only);
+    command(SPEC);
+    CHECK(!dialog_test && !flag(get(rail, "deckRail"), "postToBeam"));
+    Deck bare = deck_railing(plan(), rail, &app.faces);
+    CHECK(bare.counts[DK_COLUMN] == 0 && bare.counts[DK_LINTEL] == 1);
+    free_deck(&bare);
+    command(UNDO);
+    tag = at(get(plan(), "roomTags"), 0);
+    select_one(porch_stair_wall());
+    expect_inspector(L"Porch Edges and Stairs", porch_other_end);
+    command(cmd);
+    porch_components(tag, 223.5, 60, 2, 68, 200);
+    expect_inspector(L"Porch Edges and Stairs", porch_remove_stairs);
+    command(cmd);
+    porch_components(tag, 0, 0, 0, 0, 0);
+    expect_inspector(L"Porch Edges and Stairs", porch_restore_stairs);
+    command(cmd);
+    porch_components(tag, 30, 42, 2, 0, 300);
+    CHECK(count(get(plan(), "walls")) == 6);
+    command(UNDO);
+    porch_components(at(get(plan(), "roomTags"), 0), 0, 0, 0, 0, 0);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+static int specify_porch_shed(HWND h) {
+    inspector_page(h, L"Ceiling");
+    inspector_choose(h, 0, L"Vaulted (shed)");
+    inspector_check(h, 4, false);
+    inspector_change(h, 5, L"2");
+    inspector_choose(h, 6, L"Horizontal");
+    inspector_check(h, 8, false);
+    return IDOK;
+}
+static int inspect_existing_shed(HWND h) {
+    inspector_page(h, L"Shed preview");
+    inspector_check(h, 0, true);
+    return IDOK;
+}
+static int cancel_shed(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    CHECK(!IsDlgButtonChecked(h, 306) && !IsDlgButtonChecked(h, 307));
+    check_combo_value(h, 0, L"Choose before applying");
+    render_diagram(h);
+    inspector_page(h, L"Preview");
+    inspector_choose(h, 0, L"Section only");
+    inspector_choose(h, 2, L"Center");
+    render_diagram(h);
+    inspector_choose(h, 0, L"3D only");
+    inspector_choose(h, 1, L"Left");
+    render_diagram(h);
+    inspector_page(h, L"Roof planes");
+    check_control_text(h, 300, L"Keep existing roof");
+    wchar_t value[128];
+    CHECK(GetDlgItemTextW(h, 301, value, COUNT(value)) && wcsstr(value, L"overlap"));
+    return IDCANCEL;
+}
+static int leave_porch_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Leave roof unchanged");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_check(h, 8, true);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_choose(h, 1, L"Top of plan");
+    CHECK(!IsDlgButtonChecked(h, 308) && !IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_change(h, 3, L"98 in");
+    inspector_change(h, 4, L"2");
+    inspector_check(h, 8, true);
+    render_diagram(h);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int follow_porch_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Leave roof unchanged");
+    inspector_check(h, 6, true);
+    inspector_check(h, 8, true);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int fit_porch_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Update roof to fit");
+    inspector_choose(h, 1, L"Right of plan");
+    inspector_choose(h, 2, L"High edge height");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 304)) && IsWindowEnabled(GetDlgItem(h, 305)));
+    inspector_change(h, 3, L"100 in");
+    inspector_change(h, 5, L"90 in");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    inspector_change(h, 5, L"124 in");
+    render_diagram(h);
+    inspector_page(h, L"Roof planes");
+    check_control_text(h, 300, L"Add one shed plane");
+    wchar_t value[128];
+    CHECK(GetDlgItemTextW(h, 301, value, COUNT(value)) && wcsstr(value, L"Trim"));
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int refit_porch_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    check_combo_value(h, 1, L"Right of plan");
+    inspector_choose(h, 0, L"Update roof to fit");
+    inspector_choose(h, 1, L"Bottom of plan");
+    inspector_change(h, 4, L"3");
+    inspector_page(h, L"Roof planes");
+    check_control_text(h, 300, L"Refit existing shed plane");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int locked_porch_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Update roof to fit");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    wchar_t reason[256];
+    CHECK(GetDlgItemTextW(h, 13, reason, COUNT(reason)) && wcsstr(reason, L"locked"));
+    return IDCANCEL;
+}
+static void porch_shed_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *p = plan(), *pts = node(ARRAY);
+    const V box[] = {{0, 0}, {300, 0}, {300, 144}, {0, 144}};
+    for (int i = 0; i < 4; i++)
+        push(pts, point(box[i]));
+    setnum(settings(p), "grade", -28);
+    setbool(settings(p), "autoRoof", false);
+    setbool(settings(p), "roofPitchDegrees", false);
+    Json *tag = add_deck_room(p, floor_data(), "porch", pts, NULL);
+    drop(pts);
+    CHECK(tag);
+    Json *old = slope_sample(-60, 90, 95);
+    changed(true);
+    select_one(tag);
+    uint64_t start = json_stamp(0, p), roof = json_stamp(0, get(p, "roofPlanes")),
+             walls = json_stamp(0, get(p, "walls"));
+    int before = app.doc.current;
+    expect_inspector(L"Room Specification", specify_porch_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", cancel_shed);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == before && json_stamp(0, p) == start);
+    set_layer_locked("roof", true);
+    expect_inspector(L"Room Specification", specify_porch_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", locked_porch_roof);
+    command(SPEC);
+    CHECK(!dialog_test && json_stamp(0, get(p, "roofPlanes")) == roof);
+    set_layer_locked("roof", false);
+    before = app.doc.current;
+    expect_inspector(L"Room Specification", specify_porch_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", leave_porch_roof);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == before + 1 && json_stamp(0, get(p, "roofPlanes")) == roof);
+    CHECK(json_stamp(0, get(p, "walls")) == walls);
+    Json *spec = get(tag, "ceiling");
+    CHECK(is(spec, "type", "vaulted") && is(spec, "lowEdge", "top") && num(spec, "height") == 98);
+    CHECK(!flag(spec, "adjustWalls") && !flag(spec, "followRoof") && num(spec, "pitch") == 2);
+    const V test = {100, 12}, open = {250, 114};
+    double fixed = ceiling_at(app.lib, p, floor_data(), &app.faces, test, NULL);
+    double elsewhere = ceiling_at(app.lib, p, floor_data(), &app.faces, open, NULL);
+    CHECK(fabs(elsewhere - fixed - 17) < .001 && fixed > 98);
+    expect_inspector(L"Room Specification", inspect_existing_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", follow_porch_roof);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == before + 2 && json_stamp(0, get(p, "roofPlanes")) == roof);
+    CHECK(flag(get(tag, "ceiling"), "followRoof"));
+    double followed = ceiling_at(app.lib, p, floor_data(), &app.faces, test, NULL);
+    CHECK(fabs(followed - (roof_z(old, test) - num(old, "thickness") - .625)) < .001 && followed < fixed);
+    CHECK(fabs(ceiling_at(app.lib, p, floor_data(), &app.faces, open, NULL) - elsewhere) < .001);
+    command(UNDO);
+    tag = at(get(plan(), "roomTags"), 0);
+    select_one(tag);
+    expect_inspector(L"Room Specification", inspect_existing_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", fit_porch_roof);
+    command(SPEC);
+    p = plan();
+    CHECK(!dialog_test && app.doc.current == before + 2 && count(get(p, "roofPlanes")) == 2);
+    CHECK(json_stamp(0, get(p, "walls")) == walls && !flag(settings(p), "autoRoof"));
+    spec = get(tag, "ceiling");
+    CHECK(is(spec, "lowEdge", "right") && num(spec, "height") == 100 && !flag(spec, "followRoof"));
+    Json *shed = at(get(p, "roofPlanes"), 1);
+    CHECK(is(shed, "porchRoom", id(tag)) && !flag(shed, "auto") && !get(tag, "_reviewShed"));
+    CHECK(fabs(num(spec, "pitch") * 296.5 / 12 - 24) < .01);
+    CHECK(pt(shed, "up").x == -1 && !in_outline(get(at(get(p, "roofPlanes"), 0), "outline"), test));
+    for (int i = 0; i < 2; i++) {
+        V q = i ? test : open;
+        double z = ceiling_at(app.lib, p, floor_data(), &app.faces, q, NULL);
+        CHECK(in_outline(get(shed, "outline"), q) && fabs(roof_z(shed, q) - num(shed, "thickness") - z - .625) < .001);
+    }
+    expect_inspector(L"Room Specification", inspect_existing_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", refit_porch_roof);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == before + 3 && count(get(p, "roofPlanes")) == 2);
+    CHECK(shed == at(get(p, "roofPlanes"), 1) && pt(shed, "up").y == -1 && num(shed, "pitch") == 3);
+    command(UNDO);
+    command(UNDO);
+    CHECK(json_stamp(0, get(plan(), "roofPlanes")) == roof);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+static int add_shed_roof(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Update roof to fit");
+    inspector_page(h, L"Preview");
+    check_control_text(h, 306, L"Turns off for manual roof");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    return IDOK;
+}
+static int protect_manual_porch_plane(HWND h) {
+    inspector_page(h, L"Shed ceiling");
+    inspector_choose(h, 0, L"Update roof to fit");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    wchar_t reason[256];
+    CHECK(GetDlgItemTextW(h, 13, reason, COUNT(reason)) && wcsstr(reason, L"manual plane"));
+    return IDCANCEL;
+}
+static void porch_separate_roof_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    room_box(500, 0, 850, 250);
+    Json *p = plan(), *pts = node(ARRAY);
+    V box[] = {{0, 0}, {300, 0}, {300, 144}, {0, 144}};
+    for (int i = 0; i < 4; i++)
+        push(pts, point(box[i]));
+    setnum(settings(p), "grade", -28);
+    setbool(settings(p), "autoRoof", true);
+    setbool(settings(p), "roofPitchDegrees", false);
+    Json *tag = add_deck_room(p, floor_data(), "porch", pts, NULL);
+    drop(pts);
+    CHECK(tag);
+    changed(true);
+    select_one(tag);
+    int step = app.doc.current, n = count(get(p, "roofPlanes"));
+    CHECK(n == 8);
+    uint64_t house[4];
+    for (int i = 0; i < 4; i++)
+        house[i] = json_stamp(0, at(get(p, "roofPlanes"), i));
+    uint64_t roofs = json_stamp(0, get(p, "roofPlanes"));
+    char *original = encode(get(p, "roofPlanes"));
+    expect_inspector(L"Room Specification", specify_porch_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", leave_porch_roof);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == step + 1 && flag(settings(p), "autoRoof"));
+    CHECK(json_stamp(0, get(p, "roofPlanes")) == roofs);
+    expect_inspector(L"Room Specification", inspect_existing_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", add_shed_roof);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == step + 2 && !flag(settings(p), "autoRoof"));
+    CHECK(count(get(p, "roofPlanes")) == n - 4 + 1);
+    for (int i = 0; i < 4; i++)
+        CHECK(house[i] == json_stamp(0, at(get(p, "roofPlanes"), i)));
+    command(UNDO);
+    p = plan();
+    char *restored = encode(get(p, "roofPlanes"));
+    CHECK(flag(settings(p), "autoRoof") && count(get(p, "roofPlanes")) == n);
+    CHECK(original && restored && !strcmp(original, restored));
+    free(original);
+    free(restored);
+    // An equally sized manual plane must not silently disappear.
+    setbool(settings(p), "autoRoof", false);
+    setbool(at(get(p, "roofPlanes"), 4), "auto", false);
+    changed(true);
+    select_one(at(get(p, "roomTags"), 0));
+    step = app.doc.current;
+    roofs = json_stamp(0, get(p, "roofPlanes"));
+    expect_inspector(L"Room Specification", inspect_existing_shed);
+    expect_inspector(L"Porch Ceiling and Roof Fit", protect_manual_porch_plane);
+    command(SPEC);
+    CHECK(!dialog_test && app.doc.current == step && json_stamp(0, get(p, "roofPlanes")) == roofs);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+static int accept_porch_move(HWND h) {
+    inspector_page(h, L"Edge 1");
+    CHECK(IsDlgButtonChecked(h, 300) && IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    return IDOK;
+}
+static int cancel_porch_move(HWND h) {
+    accept_porch_move(h);
+    return IDCANCEL;
+}
+static void porch_drag_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *p = plan(), *pts = node(ARRAY);
+    const V box[] = {{0, 0}, {300, 0}, {300, 144}, {0, 144}};
+    for (int i = 0; i < 4; i++)
+        setxy(push(pts, node(OBJECT)), box[i]);
+    setnum(settings(p), "grade", -28);
+    setbool(settings(p), "autoRoof", false);
+    Json *tag = add_deck_room(p, floor_data(), "porch", pts, NULL);
+    drop(pts);
+    CHECK(tag);
+    changed(true);
+    Json *stairs = porch_stair_wall();
+    CHECK(stairs);
+    app.zoom = 2;
+    app.center = v(150, -20);
+    V pad = v(150, -52.75), t = screen(v(150, -17)), grip = screen(pad);
+    CHECK(pick(pad) == stairs && pick(v(150, -17)) == stairs);
+    // The study has a long dimension crossing the landing. Keep both
+    // objects selectable when they have the same hit score.
+    Json *dim = create(p, "dimensions", level_id());
+    setpt(dim, "a", v(0, 0));
+    setpt(dim, "b", v(300, 0));
+    setstr(dim, "kind", "horizontal");
+    setnum(dim, "offset", -52.75);
+    changed(true);
+    CHECK(pick(pad) == stairs && pick_next(pad, stairs) == dim);
+    canvas_click((int)t.x, (int)t.y, 0);
+    CHECK(app.sel == stairs);
+    PlanGrips g = plan_grips();
+    CHECK(g.n == 1 && g.code[0] == GRIP_MOVE && dist(g.center, pad) < .01);
+    int before = app.doc.current;
+    int x = (int)grip.x, y = (int)grip.y;
+    expect_inspector(L"Porch Edges and Stairs", cancel_porch_move);
+    drag(app.canvas, x, y, x + 40, y + 25);
+    CHECK(app.doc.current == before && fabs(pt(stairs, "a").x - 117.75) < .01);
+    expect_inspector(L"Porch Edges and Stairs", accept_porch_move);
+    drag(app.canvas, x, y, x + 40, y + 25);
+    CHECK(app.doc.current == before + 1 && fabs(pt(stairs, "a").x - 137.75) < .01);
+    CHECK(pick(v(170, -52.75)) == stairs && pick(v(170, -17)) == stairs);
+    command(FIT_MODEL);
+    CHECK(app.view == ORBIT_VIEW);
+    command(SELECT_TOOL);
+    app.yaw = PI;
+    app.pitch = .72;
+    app.distance = 225;
+    app.camera_moved = true;
+    app.target = v(170, -17);
+    app.eye = -14.5;
+    x = app.width / 2;
+    y = app.height / 2;
+    CHECK(model_selection(x, y, false) && app.sel == stairs);
+    select_one(NULL);
+    app.target = v(170, -52.75);
+    app.eye = -27.5;
+    CHECK(model_selection(x, y, false) && app.sel == stairs);
+    RedrawWindow(app.gl, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+    expect_inspector(L"Porch Edges and Stairs", accept_porch_move);
+    drag(app.gl, x, y, x + 45, y + 10);
+    CHECK(!dialog_test && app.doc.current == before + 2 && fabs(app.yaw - PI) < .001);
+    double start = pt(stairs, "a").x;
+    CHECK(fabs(start - 137.75) > 1 && fabs(length(vec(stairs)) - 64.5) < .01);
+    Deck d = deck_layout(p, tag, &app.faces, 0);
+    CHECK(d.counts[DK_PAD] == 1);
+    for (int i = 0; i < d.used; i++) {
+        DeckPart *part = &d.parts[i];
+        if (part->type == DK_PAD || part->type == DK_STEP || part->type == DK_STEP_BLOCK)
+            CHECK(fabs((part->q[0].x + part->q[2].x) * .5 - start - 32.25) < .01);
+    }
+    free_deck(&d);
+    command(EXIT_CAMERA);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static int change_railing(HWND h) {
     inspector_page(h, L"General");
     inspector_change(h, 0, L"42 in");
@@ -16839,6 +17395,251 @@ static bool enabled_edit(int cmd) {
 static void lock_during_roof_prompt(void) {
     set_layer_locked("text", true);
 }
+static int roof_gutter_settings(HWND h) {
+    inspector_page(h, L"Eave 1");
+    render_diagram(h);
+    inspector_choose(h, 0, L"Attach to fascia");
+    inspector_change(h, 1, L"6 in");
+    inspector_change(h, 2, L"9 in");
+    inspector_choose(h, 3, L"Attach to nearest wall");
+    inspector_change(h, 4, L"12 in");
+    inspector_choose(h, 5, L"Omit");
+    render_diagram(h);
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDOK;
+}
+static int invalid_downspout(HWND h) {
+    inspector_page(h, L"Eave 1");
+    inspector_choose(h, 3, L"Attach to nearest wall");
+    inspector_change(h, 4, L"500 in");
+    render_diagram(h);
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    return IDCANCEL;
+}
+static int reset_drainage(HWND h) {
+    inspector_page(h, L"Eave 1");
+    SendDlgItemMessageW(h, 307, BM_CLICK, 0, 0);
+    check_combo_value(h, 0, L"Use roof settings");
+    check_combo_value(h, 3, L"Automatic if supported");
+    check_combo_value(h, 5, L"Automatic if supported");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    return IDOK;
+}
+static void manual_drainage_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    room_box(0, 0, 240, 180);
+    setbool(settings(plan()), "autoRoof", false);
+    changed(true);
+    command(ROOF_PLANE);
+    finish_line(v(0, -3), v(240, -3));
+    int step = app.doc.current;
+    expect_inspector(L"Gutters and Downspouts", invalid_downspout);
+    CHECK(roof_click(v(100, 90)));
+    CHECK(app.doc.current == step);
+    finish_line(v(0, -3), v(240, -3));
+    expect_inspector(L"Gutters and Downspouts", roof_gutter_settings);
+    CHECK(roof_click(v(100, 90)));
+    Json *plane = app.sel;
+    CHECK(plane && app.doc.current == step + 1);
+    Json *opts = at(get(plane, "drainage"), 0);
+    CHECK(num(opts, "start") == 6 && num(opts, "end") == 9 && is(opts, "b", "omit") && num(opts, "insetA") == 12);
+    RoofLine *lines = NULL;
+    int n = roof_lines(plan(), floor_data(), &lines), found = 0;
+    for (int i = 0; i < n; i++)
+        if (lines[i].plane == plane && lines[i].gutter) {
+            CHECK(lines[i].down_a && !lines[i].down_b);
+            found++;
+        }
+    free(lines);
+    CHECK(found == 1);
+    command(SELECT_TOOL);
+    select_one(plane);
+    update_ui();
+    int cmd = command_id("roofs.drainage");
+    CHECK(cmd && menu_enabled(cmd));
+    expect_inspector(L"Gutters and Downspouts", invalid_downspout);
+    command(cmd);
+    CHECK(app.doc.current == step + 1 && num(opts, "insetA") == 12);
+    command(UNDO);
+    CHECK(app.doc.current == step);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+}
+static int entry_eave_auto(HWND h) {
+    inspector_page(h, L"Eave 1");
+    inspector_choose(h, 0, L"Attach to fascia");
+    check_combo_value(h, 3, L"Automatic if supported");
+    check_combo_value(h, 5, L"Automatic if supported");
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    return IDOK;
+}
+static int entry_no_gutter(HWND h) {
+    inspector_page(h, L"Eave 1");
+    inspector_choose(h, 0, L"Omit");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, 303)) && !IsWindowEnabled(GetDlgItem(h, 305)));
+    render_diagram(h);
+    return IDOK;
+}
+static int entry_attach_wall(HWND h) {
+    inspector_page(h, L"Eave 1");
+    inspector_choose(h, 0, L"Attach to fascia");
+    wchar_t wall[192];
+    swprintf_s(wall, COUNT(wall), L"Wall 1 (%hs)", id(at(get(plan(), "walls"), 0)));
+    inspector_choose(h, 3, wall);
+    inspector_choose(h, 5, wall);
+    inspector_change(h, 4, L"10 in");
+    inspector_change(h, 6, L"10 in");
+    CHECK(!IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    inspector_choose(h, 5, L"Omit");
+    if (!IsWindowEnabled(GetDlgItem(h, IDOK))) {
+        inspector_choose(h, 3, L"Omit");
+        inspector_choose(h, 5, wall);
+    }
+    CHECK(IsWindowEnabled(GetDlgItem(h, IDOK)));
+    render_diagram(h);
+    return IDOK;
+}
+static void entry_drainage_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    room_box(0, 0, 300, 240);
+    Json *p = plan(), *door = add_opening(at(get(p, "walls"), 0), 150, DOOR, 0, NULL);
+    CHECK(door);
+    setnum(door, "width", 64);
+    setstr(door, "style", "door-double");
+    setbool(settings(p), "autoRoof", false);
+    setbool(settings(p), "gutters", true);
+    changed(true);
+    command(ROOF_PLANE);
+    for (int i = 0; i < 2; i++) {
+        double x = i ? 198 : 102;
+        finish_line(v(x, -90), v(x, -3));
+        expect_inspector(L"Gutters and Downspouts", entry_eave_auto);
+        CHECK(roof_click(v(150, -45)) && !dialog_test);
+    }
+    command(SELECT_TOOL);
+    Json *planes = get(p, "roofPlanes");
+    CHECK(count(planes) == 2);
+    int cmd = command_id("roofs.drainage");
+    for (int pass = 0; pass <= 2; pass++) {
+        if (pass) {
+            select_one(at(planes, 0));
+            expect_inspector(L"Gutters and Downspouts", pass == 1 ? entry_no_gutter : entry_attach_wall);
+            command(cmd);
+            CHECK(!dialog_test);
+        }
+        RoofLine *lines = NULL;
+        int n = roof_lines(p, floor_data(), &lines), gutters = 0, pipes = 0;
+        for (int i = 0; i < n; i++) {
+            gutters += lines[i].gutter;
+            pipes += lines[i].down_a + lines[i].down_b;
+        }
+        free(lines);
+        CHECK(gutters == (pass == 1 ? 1 : 2) && pipes == (pass == 2));
+    }
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+static int review_entry_gable(HWND h) {
+    inspector_page(h, L"Gable");
+    render_diagram(h);
+    check_control_text(h, 303, L"None");
+    inspector_choose(h, 1, L"Plan looking down");
+    render_diagram(h);
+    inspector_choose(h, 1, L"Angled view");
+    inspector_page(h, L"Roof changes");
+    render_diagram(h);
+    return IDOK;
+}
+static int hidden_entry_gable(HWND h) {
+    inspector_page(h, L"Gable");
+    render_diagram(h);
+    check_control_text(h, 305, L"Hidden. Turn on Roof in 3D Display Options");
+    return IDCANCEL;
+}
+static int local_entry_gable(HWND h) {
+    inspector_page(h, L"Gable");
+    check_control_text(h, 302, L"Join to existing eave");
+    check_control_text(h, 303, L"None");
+    check_control_text(h, 304, L"Stays off");
+    render_diagram(h);
+    inspector_page(h, L"Roof changes");
+    wchar_t text[128];
+    CHECK(GetDlgItemTextW(h, 300, text, COUNT(text)) && GetDlgItemTextW(h, 302, text, COUNT(text)));
+    return IDOK;
+}
+static void entry_gable_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    room_box(0, 0, 480, 360);
+    Json *p = plan(), *wall = at(get(p, "walls"), 0);
+    Json *entry = add_opening(wall, 120, DOOR, 0, NULL);
+    CHECK(entry);
+    setstr(entry, "style", "door-double");
+    setnum(entry, "width", 64);
+    setbool(settings(p), "autoRoof", false);
+    Json *host = slope_sample(0, 160, 110);
+    changed(true);
+    double area = roof_footprint_area(host);
+    uint64_t walls = json_stamp(0, get(p, "walls"));
+    select_one(entry);
+    set_layer_locked("roof", true);
+    int step = app.doc.current;
+    expect_prompt(L"HomeCraft", L"locked roof plane", IDOK);
+    command(GABLE_WINDOW);
+    CHECK(app.doc.current == step && count(get(p, "gableLines")) == 0 && count(get(p, "roofPlanes")) == 1);
+    CHECK(fabs(roof_footprint_area(host) - area) < .01);
+    set_layer_locked("roof", false);
+    select_one(host);
+    expect_inspector(L"Gutters and Downspouts", roof_gutter_settings);
+    command(command_id("roofs.drainage"));
+    CHECK(!dialog_test && get(host, "drainage"));
+    select_one(entry);
+    step = app.doc.current;
+    expect_prompt(L"HomeCraft", L"would move custom drainage", IDOK);
+    command(GABLE_WINDOW);
+    CHECK(app.doc.current == step && count(get(p, "gableLines")) == 0 && count(get(p, "roofPlanes")) == 1);
+    CHECK(get(host, "drainage") && fabs(roof_footprint_area(host) - area) < .01);
+    select_one(host);
+    expect_inspector(L"Gutters and Downspouts", reset_drainage);
+    command(command_id("roofs.drainage"));
+    CHECK(!dialog_test && !get(host, "drainage"));
+    select_one(entry);
+    step = app.doc.current;
+    for (int pass = 0; pass < 2; pass++) {
+        expect_inspector(L"Gable Over Door or Window", local_entry_gable);
+        command(GABLE_WINDOW);
+        CHECK(!dialog_test && app.doc.current == step + pass + 1);
+        CHECK(count(get(p, "gableLines")) == 1 && count(get(p, "roofPlanes")) == 3);
+        Json *line = at(get(p, "gableLines"), 0);
+        CHECK(is(line, "entryHost", id(host)) && is(line, "openingId", id(entry)));
+        CHECK(json_stamp(0, get(p, "walls")) == walls && roof_footprint_area(host) < area);
+        for (int i = 1; i <= 2; i++) {
+            Json *slope = at(get(p, "roofPlanes"), i);
+            CHECK(is(slope, "entryGable", id(line)) && roof_footprint_area(slope) > 10);
+            V tip = xy(at(get(line, "entryValley"), 1));
+            CHECK(fabs(roof_z(host, tip) - roof_z(slope, tip)) < .001);
+        }
+        CHECK(!flag(settings(p), "autoRoof") && enabled_edit(REMOVE_GABLE));
+    }
+    set_layer_locked("roof", true);
+    CHECK(!enabled_edit(REMOVE_GABLE) && !gable_openings(true));
+    CHECK(count(get(p, "roofPlanes")) == 3);
+    set_layer_locked("roof", false);
+    command(REMOVE_GABLE);
+    CHECK(count(get(p, "gableLines")) == 0 && count(get(p, "roofPlanes")) == 1);
+    CHECK(fabs(roof_footprint_area(host) - area) < .01);
+    command(UNDO);
+    CHECK(count(get(plan(), "roofPlanes")) == 3 && count(get(plan(), "gableLines")) == 1);
+    expect_prompt(L"HomeCraft", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
 static void gable_commands(void) {
     command(NEW_PLAN);
     command(SELECT_TOOL);
@@ -16858,6 +17659,13 @@ static void gable_commands(void) {
     select_one(b);
     CHECK(toggle_selection(c) && toggle_selection(a));
     CHECK(enabled_edit(GABLE_WINDOW) && !enabled_edit(REMOVE_GABLE));
+    int undo = app.doc.current;
+    setbool(visibility(p, true), "roof", false);
+    expect_inspector(L"Gable Over Door or Window", hidden_entry_gable);
+    command(GABLE_WINDOW);
+    CHECK(!count(lines) && app.doc.current == undo);
+    setbool(visibility(p, true), "roof", true);
+    expect_inspector(L"Gable Over Door or Window", review_entry_gable);
     command(GABLE_WINDOW);
     CHECK(count(lines) == 2);
     Json *line = at(lines, 0);
@@ -16878,6 +17686,7 @@ static void gable_commands(void) {
     command(REMOVE_GABLE);
     CHECK(count(lines) == 1 && gable_covers(at(lines, 0), id(c)) && !enabled_edit(REMOVE_GABLE));
     CHECK(toggle_selection(a));
+    expect_inspector(L"Gable Over Door or Window", review_entry_gable);
     command(GABLE_WINDOW);
     select_one(a);
     command(DELETE_ITEM);
@@ -20027,6 +20836,10 @@ int main(int argc, char **argv) {
     RUN_TEST(face_commands());
     RUN_TEST(room_commands());
     RUN_TEST(platform_commands());
+    RUN_TEST(porch_edge_commands());
+    RUN_TEST(porch_shed_commands());
+    RUN_TEST(porch_separate_roof_commands());
+    RUN_TEST(porch_drag_commands());
     RUN_TEST(rail_finish_commands());
     RUN_TEST(editing_options_commands());
     RUN_TEST(area_commands());
@@ -20046,6 +20859,9 @@ int main(int argc, char **argv) {
     RUN_TEST(wall_tool_commands());
     RUN_TEST(foundation_commands());
     RUN_TEST(gable_commands());
+    RUN_TEST(entry_gable_commands());
+    RUN_TEST(manual_drainage_commands());
+    RUN_TEST(entry_drainage_commands());
     RUN_TEST(stairwell_commands());
     RUN_TEST(landscape_commands());
     RUN_TEST(context_commands());

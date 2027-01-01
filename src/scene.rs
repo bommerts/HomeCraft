@@ -2942,6 +2942,9 @@ struct Envelope<'a> {
     measure: Option<&'a mut RoomMeasure>,
     /// At most [`MAX_PLANES`] height planes.
     planes: Vec<HeightPlane>,
+    // Where a porch roof ends, continue the user-defined shed slope.
+    shed: Option<HeightPlane>,
+    cutouts: Vec<(i32, i32)>,
 }
 
 impl Envelope<'_> {
@@ -3108,7 +3111,12 @@ fn envelope_strip(
         zone: 0,
     };
     let covers = |zone: i32| {
-        zone == 0 || usize::try_from(zone).ok().and_then(|z| state.get(z)) == Some(&true)
+        zone == 0
+            || usize::try_from(zone).ok().and_then(|z| state.get(z)) == Some(&true)
+                && !env
+                    .cutouts
+                    .iter()
+                    .any(|&(face, hole)| face == zone && state.get(hole as usize) == Some(&true))
     };
     let active: Vec<HeightPlane> = env
         .planes
@@ -3117,7 +3125,7 @@ fn envelope_strip(
         .filter(|p| covers(p.zone))
         .collect();
     if active.is_empty() {
-        ceiling_facet(s, env, &corners, base, depth, rgb);
+        ceiling_facet(s, env, &corners, env.shed.unwrap_or(base), depth, rgb);
         return;
     }
     for (k, &best) in active.iter().enumerate() {
@@ -4455,6 +4463,28 @@ fn deck_model<'a>(s: &mut SceneSink<'a>, d: &DeckLayout<'a>) {
     });
 }
 
+// Trim stops at the precise crossing of two slopes. A quad with
+// reversed top and bottom at one end would leave a bow-tie shaped gap.
+fn closure_panel(s: &mut SceneSink<'_>, [a, b]: [V; 2], low: [f64; 2], high: [f64; 2], color: u32) {
+    let d = [high[0] - low[0], high[1] - low[1]];
+    if d[0].max(d[1]) < 0.001 {
+        return;
+    }
+    let start = xyz(a, low[0]);
+    let end = xyz(b, low[1]);
+    if d[0].min(d[1]) >= 0. {
+        s.quad(start, end, xyz(b, high[1]), xyz(a, high[0]), color);
+    } else {
+        let t = d[0] / (d[0] - d[1]);
+        let meet = xyz(add(a, mul(sub(b, a), t)), low[0] + t * (low[1] - low[0]));
+        if d[0] > 0. {
+            s.triangle(start, meet, xyz(a, high[0]), color);
+        } else {
+            s.triangle(meet, end, xyz(b, high[1]), color);
+        }
+    }
+}
+
 /// Draws one roof plane with its openings cut out.
 fn roof_model<'a>(s: &mut SceneSink<'a>, roof: PlanRef<'a>, base: f64) {
     let ring = ring_vec(roof.field(c"outline"));
@@ -4463,6 +4493,57 @@ fn roof_model<'a>(s: &mut SceneSink<'a>, roof: PlanRef<'a>, base: f64) {
     let profile = SheetProfile::new(&ring).openings(ring_list(&cuts).children());
     let top = base + roof.num(c"height");
     s.sheet(&profile, top, roof.number(c"thickness", 4.), roof, rgb);
+    if !roof.has(c"porchRoom") || s.framing() {
+        return;
+    }
+    // A manual shed and a trimmed house roof need a vertical return
+    // wherever their common edge is at two different elevations.
+    let plan = s.plan();
+    let color = s.named_finish(
+        roof,
+        c"fascia",
+        plan.settings().text(c"roofFasciaMaterial"),
+        16118764,
+    );
+    let bounds = ring_bounds(&ring);
+    for other in plan.field(c"roofPlanes").children() {
+        if other.same_node(roof)
+            || !other.is(c"levelId", roof.text(c"levelId"))
+            || other.has(c"dormerId")
+            || !shown(plan, c"roofPlanes", other, c"roof")
+        {
+            continue;
+        }
+        let outline = other.field(c"outline");
+        let rect = ring_bounds(&ring_vec(outline));
+        if rect.hi.x < bounds.lo.x - 0.01
+            || rect.lo.x > bounds.hi.x + 0.01
+            || rect.hi.y < bounds.lo.y - 0.01
+            || rect.lo.y > bounds.hi.y + 0.01
+        {
+            continue;
+        }
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let axis = unit(sub(b, a));
+            for span in ring_intervals(outline, a, axis, 0., dist(a, b), 128) {
+                let ends = [span.lo, span.hi].map(|t| add(a, mul(axis, t)));
+                let mid = mul(add(ends[0], ends[1]), 0.5);
+                if !inside_ring(outline, sub(mid, mul(perp(axis), 0.01)))
+                    || inside_ring(outline, add(mid, mul(perp(axis), 0.01)))
+                        && !plane_openings(other)
+                            .children()
+                            .any(|r| inside_ring(r, mid))
+                {
+                    continue;
+                }
+                for (lower, upper) in [(roof, other), (other, roof)] {
+                    let base = ends.map(|p| roof_elevation(lower, p));
+                    let cap = ends.map(|p| roof_elevation(upper, p) - upper.num(c"thickness"));
+                    closure_panel(s, ends, base, cap, color);
+                }
+            }
+        }
+    }
 }
 
 /// Draws a structural beam, one board at a time when it is built up.
@@ -4596,6 +4677,16 @@ pub(crate) fn ceiling_axis(corners: &[V], spec: PlanRef<'_>) -> V {
     }
 }
 
+pub(crate) fn shed_axis(edge: &std::ffi::CStr, automatic: V) -> V {
+    match edge.to_bytes() {
+        b"top" => v(0., 1.),
+        b"bottom" => v(0., -1.),
+        b"left" => v(1., 0.),
+        b"right" => v(-1., 0.),
+        _ => automatic,
+    }
+}
+
 fn slope_axis<'a>(
     corners: &[V],
     spec: PlanRef<'_>,
@@ -4623,11 +4714,12 @@ fn slope_axis<'a>(
             high += dist(edge.a, edge.b);
         }
     }
-    if (high > low + 0.01) != spec.flag(c"flip") {
+    let automatic = if (high > low + 0.01) != spec.flag(c"flip") {
         mul(axis, -1.)
     } else {
         axis
-    }
+    };
+    shed_axis(spec.text(c"lowEdge"), automatic)
 }
 
 /// Share the plan's ceiling direction and edge thickness rules with 3D.
@@ -4780,6 +4872,9 @@ fn roof_limit(plan: PlanRef<'_>, level: PlanRef<'_>, pos: V, follow: bool) -> f6
             && !plane.has(c"dormerId")
             && !plane.has(c"returnOf")
             && inside_ring(plane.field(c"outline"), pos)
+            && !plane_openings(plane)
+                .children()
+                .any(|hole| inside_ring(hole, pos))
         {
             roof = fmin(
                 roof,
@@ -4825,9 +4920,17 @@ pub(crate) fn room_heights(
     let vault = spec.is(c"type", c"vaulted");
     let mut z = ceiling_for_room(plan, faces, i, level.num(c"height"));
     let cap = upper_limit(lookup, level, pos);
+    let porch = vault && room_use(lookup.loaded, plan, tag) == c"porch";
     if cathedral || vault {
-        let follow = cathedral && spec.option(c"followRoof", true);
-        let roof = roof_limit(plan, level, pos, follow);
+        let follow =
+            cathedral && spec.option(c"followRoof", true) || porch && spec.flag(c"followRoof");
+        let roof = if porch && !follow {
+            f64::INFINITY
+        } else if porch {
+            roof_limit(plan, level, pos, false) - spec.number(c"finish", 0.5).max(0.01) - 0.125
+        } else {
+            roof_limit(plan, level, pos, follow)
+        };
         if follow && roof.is_finite() {
             z = roof;
         } else {
@@ -4844,7 +4947,12 @@ pub(crate) fn room_heights(
         }
         z = fmin(z, roof);
     }
-    let ceiling = fmin(z, cap) - fmax(0., spec.number(c"finish", 0.5) - 0.5);
+    let ceiling = fmin(z, cap)
+        - if porch {
+            0.
+        } else {
+            fmax(0., spec.number(c"finish", 0.5) - 0.5)
+        };
     RoomHeights { floor, ceiling }
 }
 
@@ -5232,10 +5340,12 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
         zones: &mut CeilingCuts<'_>,
         room: &Room,
         ring: &[V],
+        shed: Option<f64>,
     ) {
         for roof in self.plan.field(c"roofPlanes").children() {
             let outline = roof.field(c"outline");
             if !roof.is(c"levelId", self.level.id())
+                || shed.is_some() && (roof.has(c"dormerId") || roof.has(c"returnOf"))
                 || !(3..=2048).contains(&outline.count())
                 || !roof.has(c"baseA")
                 || !roof.has(c"up")
@@ -5246,7 +5356,15 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
             if rings_overlap(room.label, ring, &q) {
                 let height = roof_elevation(roof, v(0., 0.)) - roof.num(c"thickness");
                 let slope = mul(roof.point(c"up"), roof.num(c"pitch") / 12.);
-                add_zone(e, zones, Some(q), height, slope);
+                add_zone(e, zones, Some(q), height - shed.unwrap_or(0.), slope);
+                if shed.is_some() {
+                    if let Some(plane) = e.planes.last() {
+                        for hole in plane_openings(roof).children().take(128) {
+                            let zone = zones.push(ring_vec(hole));
+                            e.cutouts.push((plane.zone, zone));
+                        }
+                    }
+                }
             }
             if e.full() {
                 break;
@@ -5319,6 +5437,74 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
         });
     }
 
+    // A fitted shed can be higher than the house or the porch beam.
+    // Close only that space, leaving wall heights and openings untouched.
+    fn shed_trim(&self, s: &mut SceneSink<'a>, index: i32, tag: PlanRef<'a>) {
+        if s.omits_roofs() || tag.id().is_empty() {
+            return;
+        }
+        let Some(roof) = self.plan.field(c"roofPlanes").children().find(|row| {
+            row.is(c"porchRoom", tag.id())
+                && row.is(c"levelId", self.level.id())
+                && shown(self.plan, c"roofPlanes", *row, c"roof")
+        }) else {
+            return;
+        };
+        let ring = self.graph.corners(index);
+        let walls = self.plan.field(c"walls");
+        let trim = s.named_finish(
+            roof,
+            c"soffit",
+            self.plan.settings().text(c"roofSoffitMaterial"),
+            15856105,
+        );
+        for (j, &side) in self
+            .graph
+            .boundary_edges(index)
+            .iter()
+            .enumerate()
+            .take(ring.len())
+        {
+            let Some(e) = side_stretch(self.graph.edges(), side) else {
+                continue;
+            };
+            let wall = walls.resolve_child(e.wall);
+            let beam = wall.is(c"kind", c"deck-railing");
+            if beam && !wall.field(c"deckRail").option(c"beam", true)
+                || matches!(
+                    wall.text(c"kind").to_bytes(),
+                    b"railing" | b"divider" | b"half"
+                )
+            {
+                continue;
+            }
+            let a = ring[j];
+            let b = ring[(j + 1) % ring.len()];
+            let run = dist(a, b);
+            if run < 0.001 {
+                continue;
+            }
+            let axis = unit(wall.direction());
+            let lower = |p| {
+                self.base()
+                    + if beam {
+                        self.level.num(c"height")
+                    } else {
+                        wall_height_at(wall, dot(sub(p, wall.point(c"a")), axis))
+                    }
+            };
+            let upper = |p| roof_elevation(roof, p) - roof.num(c"thickness");
+            // Restrict trim to the footprint even if the user has since
+            // shortened or moved the manual shed in the roof editor.
+            let along = unit(sub(b, a));
+            for t in ring_intervals(roof.field(c"outline"), a, along, 0., run, 128) {
+                let x = add(a, mul(along, t.lo));
+                let y = add(a, mul(along, t.hi));
+                closure_panel(s, [x, y], [lower(x), lower(y)], [upper(x), upper(y)], trim);
+            }
+        }
+    }
+
     /// Work out the ceiling of one room, with `holes` cut out of it.
     fn model(&self, index: i32, holes: PlanRef<'_>, out: CeilingOutput<'_, 'a>) {
         let CeilingOutput {
@@ -5338,6 +5524,7 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
             return;
         }
         let sloping = sloping_ceiling(spec);
+        let porch_shed = kind == c"porch" && spec.is(c"type", c"vaulted");
         let base = self.base();
         let z = base + ceiling_for_room(self.plan, self.graph, index, self.level.num(c"height"));
         let thickness = clamp(spec.number(c"finish", 0.5), 0.01, 120.);
@@ -5355,7 +5542,9 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
         let mut e = Envelope {
             holes: holes.count(),
             low: z,
-            rises: rises.filter(|_| sloping),
+            rises: rises.filter(|_| sloping && (!porch_shed || spec.option(c"adjustWalls", true))),
+            shed: None,
+            cutouts: Vec::new(),
             ring,
             sides: self.graph.boundary_edges(index),
             edges: self.graph.edges(),
@@ -5392,8 +5581,15 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
             }
             return;
         }
-        if sloping {
-            self.add_roofs(&mut e, &mut zones, room, ring);
+        if porch_shed {
+            self.add_slopes(&mut e, index, spec, z);
+            if spec.flag(c"followRoof") {
+                e.shed = e.planes.pop();
+                e.low = base;
+                self.add_roofs(&mut e, &mut zones, room, ring, Some(thickness + 0.125));
+            }
+        } else if sloping {
+            self.add_roofs(&mut e, &mut zones, room, ring, None);
             let follow = spec.is(c"type", c"cathedral") && spec.option(c"followRoof", true);
             if follow {
                 self.add_planes(&mut e, &mut zones, room, ring);
@@ -5404,19 +5600,22 @@ impl<'r, 'a> CeilingLevel<'r, 'a> {
         } else {
             add_zone(&mut e, &mut zones, None, z, v(0., 0.));
         }
-        let low = e.low;
+        let low = if e.shed.is_some() { z } else { e.low };
         if let Some(measure) = measure.as_deref_mut() {
             measure.board = 0.;
         }
         e.measure = measure.as_deref_mut();
         let profile = zones.profile(ring);
         if sweep_envelope(sink.as_deref_mut(), &profile, &mut e, thickness, rgb) < 0. {
-            if let Some(s) = sink {
+            if let Some(s) = sink.as_deref_mut() {
                 ceiling_sheet(s, ring, low + thickness, thickness, rgb, holes);
             }
             if let Some(measure) = measure {
                 measure.board = measure.ceiling;
             }
+        }
+        if let Some(s) = sink.filter(|_| porch_shed) {
+            self.shed_trim(s, index, tag);
         }
     }
 }
@@ -6230,21 +6429,14 @@ fn roof_windows(
 /// Draws a downspout at one end of a gutter, back to the wall and down to
 /// just above the ground.
 fn gutter_pipe(s: &mut SceneSink<'_>, e: &RoofSegment<'_>, end: bool, grade: f64, paint: u32) {
-    let along = perp(e.out);
-    let corner = if end { e.b } else { e.a };
-    let reach = dist(e.a, e.b) * 0.4;
-    let inset = if e.wall.is_null() {
-        fmin(reach, 12.)
-    } else {
-        let run = e.wall.direction();
-        let x = dot(sub(corner, e.wall.point(c"a")), unit(run));
-        fmin(reach, fmax(0., fmax(-x, x - length(run))) + 4.)
-    };
-    let p = add(corner, mul(along, if end { -inset } else { inset }));
-    let a = add(p, mul(e.out, 3.5));
-    let b = add(p, mul(e.out, 2. - e.overhang));
+    let pipe = e
+        .run
+        .map_or_else(|| legacy_pipe(e, end), |run| run.pipes[usize::from(end)]);
+    let along = perp(pipe.out);
+    let a = pipe.inlet;
+    let b = pipe.foot;
     let z = (e.ha + e.hb) * 0.5 - 4.;
-    let h = z - fmax(8., 0.4 * e.overhang);
+    let h = pipe.bend;
     if h <= grade + 9. {
         return;
     }
@@ -6254,7 +6446,7 @@ fn gutter_pipe(s: &mut SceneSink<'_>, e: &RoofSegment<'_>, end: bool, grade: f64
     pitched_beam(s, [a, b], [z - 2., h], 3., 3., paint);
     let (left, right) = width(b);
     s.beam(left, right, 3., grade + 6., h, paint);
-    let foot = [b, add(b, mul(e.out, 8.))];
+    let foot = [b, add(b, mul(pipe.out, 8.))];
     pitched_beam(s, foot, [grade + 9., grade + 5.], 3., 3., paint);
 }
 
@@ -6291,22 +6483,44 @@ fn gutter_model(s: &mut SceneSink<'_>, e: &RoofSegment<'_>, paint: u32) {
     let plan = s.plan();
     let cfg = plan.settings();
     let section = gutter_section(cfg.is(c"roofGutterStyle", c"half-round"));
-    let left = |q: V| xyz(add(e.a, mul(e.ma, q.x)), e.ha + q.y);
-    let right = |q: V| xyz(add(e.b, mul(e.mb, q.x)), e.hb + q.y);
+    let axis = unit(sub(e.b, e.a));
+    let (start, end) = e.run.map_or((0., 0.), |r| (r.start, r.end));
+    let left = |q: V| {
+        xyz(
+            add(
+                add(e.a, mul(axis, start)),
+                mul(if start > 0. { e.out } else { e.ma }, q.x),
+            ),
+            e.ha + q.y,
+        )
+    };
+    let right = |q: V| {
+        xyz(
+            add(
+                sub(e.b, mul(axis, end)),
+                mul(if end > 0. { e.out } else { e.mb }, q.x),
+            ),
+            e.hb + q.y,
+        )
+    };
     let caps = v(3.5, -2.5);
     for pair in section.windows(2) {
         let (x0, x1) = (left(pair[0]), left(pair[1]));
         let (y0, y1) = (right(pair[0]), right(pair[1]));
         s.quad(x0, y0, y1, x1, paint);
-        if e.down_a {
+        if e.down_a || e.cap_a || e.run.is_some() {
             s.triangle(left(caps), x0, x1, paint);
         }
-        if e.down_b {
+        if e.down_b || e.cap_b || e.run.is_some() {
             s.triangle(right(caps), y1, y0, paint);
         }
     }
     let ground = plan.field(c"foundation").number(c"grade", -12.);
-    let grade = cfg.number(c"grade", ground);
+    let grade = if e.run.is_some() {
+        finished_grade(plan)
+    } else {
+        cfg.number(c"grade", ground)
+    };
     for (drawn, end) in [(e.down_a, false), (e.down_b, true)] {
         if drawn {
             gutter_pipe(s, e, end, grade, paint);
@@ -6688,6 +6902,11 @@ impl<'a> LevelPass<'_, 'a> {
             let tag = room_tag(plan, room);
             self.draw_floor(s, i, tag);
             s.part(tag, c"ceilings");
+            let emit = emit
+                || !s.omits_roofs()
+                    && self.ceilings.profiles.kind(tag) == c"porch"
+                    && tag.field(c"ceiling").is(c"type", c"vaulted")
+                    && layer_visible(plan, c"ceilings", true);
             if s.framing() || !(emit || sloping_ceiling(tag.field(c"ceiling"))) {
                 continue;
             }
@@ -7875,6 +8094,8 @@ mod drawing_tests {
             walls: PlanRef::empty(),
             level: 0.,
             measure: None,
+            shed: None,
+            cutouts: Vec::new(),
             planes: gable.to_vec(),
         };
         env.low = 2.;
@@ -7898,6 +8119,8 @@ mod drawing_tests {
             edges: &[],
             walls: PlanRef::empty(),
             level: 0.,
+            shed: None,
+            cutouts: Vec::new(),
             planes: Vec::new(),
         };
         for _ in 0..MAX_PLANES {

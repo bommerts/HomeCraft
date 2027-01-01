@@ -3,6 +3,10 @@ use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::rc::Rc;
 
+mod edge;
+mod move_steps;
+pub(crate) use move_steps::*;
+
 const MAX_CORNERS: i32 = 1024;
 const MAX_PARTS: usize = 32768;
 const MAX_ROWS: i32 = 32768;
@@ -1826,6 +1830,7 @@ pub unsafe extern "C" fn add_deck_room(
 #[derive(Clone, Copy)]
 struct Bay<'a> {
     overhead: bool,
+    beam: bool,
     guard: bool,
     gate: bool,
     steps: bool,
@@ -1866,6 +1871,7 @@ fn bay_context<'a>(lib: PlanRef<'_>, faces: DeckFaces<'_, '_>, e: Side<'a>, base
     }
     Bay {
         overhead,
+        beam: cfg.option(c"beam", porch || overhead),
         guard: !steps && !gate && !cfg.is(c"edge", c"open"),
         gate,
         steps,
@@ -1895,6 +1901,11 @@ fn owns_corner(
             continue;
         }
         let b = bay_context(lib, faces, e, base);
+        // A layout for the complete edge owns its end posts. Do not let a
+        // neighboring automatic bay insert extra posts at those corners.
+        if b.overhead && e.wall.field(c"deckRail").has(c"postOffsets") {
+            return false;
+        }
         let stair_rail = b.steps && b.inward != 0 && b.top - grade > 3.0 * 7.75;
         if !b.guard && !b.gate && !b.overhead && !stair_rail {
             continue;
@@ -1964,16 +1975,66 @@ impl<'a> DeckLayout<'a> {
         let first = owns_corner(lib, faces, index, e.a, b.overhead, base, grade);
         let last = owns_corner(lib, faces, index, e.b, b.overhead, base, grade);
         self.deck.top = b.top;
-        if b.overhead {
-            let top = base + level.num(c"height");
+        let top = base + level.num(c"height");
+        let explicit = e.wall.field(c"deckRail").field(c"postOffsets");
+        if b.beam {
             let past = mul(u, 2.75);
             self.plank(DK_LINTEL, sub(a, past), add(end, past), 5.5, top, 9.25, 0.0);
+        }
+        if b.overhead && explicit.kind() == ARRAY {
+            let axis = unit(e.wall.direction());
+            let from = e.wall.point(c"a");
+            for entry in explicit.children().take(edge::MAX_POSTS) {
+                let at = add(from, mul(axis, entry.scalar_number()));
+                let along = dot(sub(at, e.a), u);
+                if along < -0.01 || along > dist(e.a, e.b) + 0.01 {
+                    continue;
+                }
+                // A graph junction can split a single wall into stretches.
+                if along < 0.01 && dist(at, from) > 0.01 && dist(at, e.wall.point(c"b")) > 0.01 {
+                    continue;
+                }
+                if faces.sides().take(index.unwrap_or(0)).any(|other| {
+                    let w = other.wall;
+                    if w.same_node(e.wall)
+                        || !w.is(c"kind", c"deck-railing")
+                        || (dist(at, other.a) > 0.1 && dist(at, other.b) > 0.1)
+                    {
+                        return false;
+                    }
+                    let cfg = w.field(c"deckRail");
+                    cfg.option(c"postToBeam", true)
+                        && cfg
+                            .field(c"postOffsets")
+                            .children()
+                            .take(edge::MAX_POSTS)
+                            .any(|x| dist(w.along(x.scalar_number()), at) <= 0.1)
+                }) {
+                    continue;
+                }
+                self.pier(
+                    DK_COLUMN,
+                    at,
+                    u,
+                    5.5,
+                    b.top,
+                    top - if b.beam { 9.25 } else { 0. },
+                );
+            }
+        } else if b.overhead {
             for j in 0..=count0 {
                 if (j == 0 && !first) || (j == count0 && !last) {
                     continue;
                 }
                 let at = add(a, mul(u, (len * (j as f64)) / (count0 as f64)));
-                self.pier(DK_COLUMN, at, u, 5.5, b.top, top - 9.25);
+                self.pier(
+                    DK_COLUMN,
+                    at,
+                    u,
+                    5.5,
+                    b.top,
+                    top - if b.beam { 9.25 } else { 0. },
+                );
             }
         }
         let run = RailRun {
@@ -1988,7 +2049,14 @@ impl<'a> DeckLayout<'a> {
         };
         if b.guard {
             let supports = if b.overhead {
-                (0, count0 + 1)
+                (
+                    0,
+                    if explicit.kind() == ARRAY {
+                        2
+                    } else {
+                        count0 + 1
+                    },
+                )
             } else {
                 (count0 - 1, 0)
             };
@@ -3102,6 +3170,12 @@ fn deck_railing_fields() -> InspectorFields {
     );
     fields.add(wide_str!("Edge"), c"label", wide_str!("Label"), LABEL);
     fields.add(
+        wide_str!("Edge"),
+        c"deckRail.beam",
+        wide_str!("Overhead beam"),
+        CHECK_BOX,
+    );
+    fields.add(
         wide_str!("Materials"),
         c"_finish.railing",
         wide_str!("Railing"),
@@ -3157,21 +3231,24 @@ unsafe fn edit_deck_railing(identity: *mut Json) {
     let Some(mut draft) = wall.duplicate() else {
         return;
     };
-    let inferred = if wall.field(c"deckRail").has(c"postToBeam") {
-        false
-    } else {
-        let base = unsafe { PlanRef::from_raw(floor_data()) }.num(c"elevation");
-        let faces = DeckFaces {
-            plan: drawing,
-            graph: unsafe { FaceView::from_raw(app().faces.as_ptr()) },
-        };
-        let lib = unsafe { PlanRef::from_raw(scene_library().data) };
-        let overhead = faces
-            .sides()
-            .filter(|side| side.wall.same_node(wall))
-            .any(|side| bay_context(lib, faces, side, base).overhead);
-        overhead
+    let base = unsafe { PlanRef::from_raw(floor_data()) }.num(c"elevation");
+    let faces = DeckFaces {
+        plan: drawing,
+        graph: unsafe { FaceView::from_raw(app().faces.as_ptr()) },
     };
+    let lib = unsafe { PlanRef::from_raw(scene_library().data) };
+    let mut inferred = false;
+    let mut beam = false;
+    for side in faces.sides().filter(|side| side.wall.same_node(wall)) {
+        let bay = bay_context(lib, faces, side, base);
+        inferred |= bay.overhead && !wall.field(c"deckRail").has(c"postToBeam");
+        beam |= bay.beam;
+    }
+    let mut edit = draft.edit();
+    let mut cfg = edit.ensure_object(c"deckRail");
+    if !cfg.view().has(c"beam") {
+        cfg.set_flag(c"beam", beam || cfg.view().flag(c"postToBeam"));
+    }
     if inferred {
         draft
             .edit()
@@ -3538,7 +3615,17 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         .resolve_child(o)
         .is(c"kind", c"deck-railing")
     {
-        unsafe { edit_deck_railing(o) };
+        if drawing
+            .field(c"walls")
+            .resolve_child(o)
+            .field(c"deckRail")
+            .is(c"edge", c"steps")
+            && app().sel.get() == o
+        {
+            unsafe { edge::edit_selected(None) };
+        } else {
+            unsafe { edit_deck_railing(o) };
+        }
         return true;
     }
     let (library, catalog) = unsafe {
@@ -3833,6 +3920,12 @@ unsafe extern "C" fn finish_deck(pts: *mut Json) {
     if !mark.current() {
         return;
     }
+    if tool == PlatformTool::Porch && !app().main.get().is_null() {
+        if let Some(outline) = deck_outline(points.edit()) {
+            unsafe { edge::create(level, &outline, options.view()) };
+        }
+        return;
+    }
     // SAFETY: no drawing or sketch borrow crosses the selection update.
     let (library, mut drawing) = unsafe {
         (
@@ -3957,6 +4050,10 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
             unsafe { select_one(selected) };
         }
         unsafe { changed(tag.is_some()) };
+        return true;
+    }
+    if cmd == PORCH_EDGE {
+        unsafe { edge::edit_selected(None) };
         return true;
     }
     if cmd == DECK_RAIL {
