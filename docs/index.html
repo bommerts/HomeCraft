@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HomeCraft | 2D floor plans and 3D home design for Windows</title>
+  <meta name="description" content="Download HomeCraft for Windows. Learn to draw floor plans, import a drawing, furnish rooms, walk through your design and print scaled sheets. Includes a searchable keyboard shortcut guide.">
+  <link rel="canonical" href="https://bommerts.com/homecraft/">
+  <link rel="icon" href="homecraft.png">
+  <link rel="stylesheet" href="homecraft.css">
+  <script defer src="manual.js"></script>
+</head>
+<body id="top">
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v15q6-2 10 1 4-3 10-1V5Q16 3 12 6v15"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="keys" viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M5 9h.1M9 9h.1m3.9 0h.1M17 9h.1M5 12h.1M9 12h.1m3.9 0h.1m3.9 0h.1M8 15h8"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+</svg>
+<a class="skip" href="#manual">Skip to the manual</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#top"><img src="homecraft.png" width="36" height="36" alt="">HomeCraft</a>
+    <nav aria-label="Main">
+      <a href="#manual">User manual</a>
+      <a href="#shortcuts"><svg><use href="#keys"/></svg>Shortcuts</a>
+      <a class="external" href="https://github.com/bommerts/HomeCraft">GitHub <svg><use href="#arrow"/></svg></a>
+    </nav>
+  </div>
+</header>
+<main>
+  <div class="hero">
+    <div class="wrap intro">
+      <div>
+        <div class="eyebrow"><svg viewBox="0 0 20 20" fill="currentColor" stroke="none" aria-hidden="true"><path d="M1 1h8v8H1zM11 1h8v8h-8zM1 11h8v8H1zM11 11h8v8h-8z"/></svg> Windows x64 <span></span> Free &amp; open source</div>
+        <h1>Draw in 2D.<br><em>Explore in 3D.</em></h1>
+        <p>HomeCraft lets you draw a floor plan, furnish each room and walk through your home in 3D. Start from scratch, import a .plan or .caproj file, or trace a PDF.</p>
+        <div class="buttons">
+          <a class="primary" href="https://github.com/bommerts/HomeCraft/releases/latest"><svg><use href="#download"/></svg>Download HomeCraft</a>
+          <a href="#manual"><svg><use href="#book"/></svg>User manual</a>
+        </div>
+        <div class="version">Choose the installer, portable app or ZIP on GitHub.</div>
+      </div>
+      <img src="elevation.svg" width="740" height="442" alt="Architectural drawing of a two-story house with a gabled porch">
+    </div>
+  </div>
+  <div class="wrap guide" id="manual">
+    <aside>
+      <div class="side">
+        <div class="side-title"><svg><use href="#book"/></svg>User manual</div>
+        <div class="lookup" hidden>
+          <label class="field"><svg><use href="#search"/></svg><input type="search" id="query" autocomplete="off" aria-label="Search the manual" placeholder="Search manual"></label>
+          <div id="results" hidden></div>
+        </div>
+        <details open id="contents">
+          <summary>Chapters</summary>
+          <nav aria-label="Manual chapters">
+            <a href="#start">Getting started</a>
+            <a href="#plans">Plans, imports &amp; tracing</a>
+            <a href="#workspace">Workspace &amp; editing</a>
+            <a href="#walls">Walls, rooms &amp; openings</a>
+            <a href="#floors">Floors, stairs &amp; decks</a>
+            <a href="#roof">Roofs &amp; framing</a>
+            <a href="#interiors">Cabinets, furniture &amp; finishes</a>
+            <a href="#systems">Electrical, plumbing &amp; HVAC</a>
+            <a href="#site">Terrain &amp; landscaping</a>
+            <a href="#cad">CAD, dimensions &amp; notes</a>
+            <a href="#views">3D views &amp; walkthroughs</a>
+            <a href="#details">Saved views &amp; details</a>
+            <a href="#sheets">Layout, print &amp; export</a>
+            <a href="#costs">Schedules &amp; estimates</a>
+            <a href="#settings">Customization &amp; recovery</a>
+            <a href="#shortcuts">Keyboard shortcuts</a>
+          </nav>
+        </details>
+      </div>
+    </aside>
+    <article aria-label="HomeCraft user manual">
+      <section id="start">
+        <h2>Getting started</h2>
+        <p class="lead">Try the Two-Story Starter. You’ll add a window, place a chair and compare your floor plan with the 3D model side by side.</p>
+        <figure>
+          <a href="screenshots/overview.png"><img src="screenshots/overview.png" width="2062" height="1168" alt="HomeCraft showing the Two-Story Starter in perspective on the left and the labeled first floor on the right"></a>
+          <figcaption>Two-Story Starter with vertically tiled views. Select any screenshot to see it full size.</figcaption>
+        </figure>
+        <h3>Install HomeCraft on Windows</h3>
+        <p>On a 64-bit Windows PC, choose <a href="https://github.com/bommerts/HomeCraft/releases/latest">Download HomeCraft</a>. Under <b>Assets</b> on GitHub, download and run the file ending in <code>Setup.exe</code> to install HomeCraft and add a Start menu shortcut. To run without installing, download the file ending in <code>Portable.exe</code> and open it directly, or extract the smaller portable ZIP and run <code>HomeCraft.exe</code>. Your settings stay in your Windows account, and the templates and object library work offline.</p>
+        <h3>Try your first design</h3>
+        <ol>
+          <li>Choose <b>File › Templates › Built-in Plans › Two-Story Starter</b>. Use <b>File › Save As</b> to give your project a name, such as <code>First house.house</code>.</li>
+          <li>Press <kbd>Shift+K</kbd> for a full 3D overview, then <kbd>Shift+F6</kbd> to tile both views. Drag in the 3D pane to orbit. Click in the plan to edit it.</li>
+          <li>Zoom in with the wheel. Press <kbd>Shift+W</kbd> and click a clear stretch of outside wall. Press <kbd>Space</kbd>, select the new window and press <kbd>Ctrl+E</kbd>. Change its width and choose <b>OK</b>.</li>
+          <li>In the plan, press <kbd>Ctrl+L</kbd>, search for <b>armchair</b>, select one and click inside the living room. Press <kbd>Esc</kbd> to finish placing chairs.</li>
+          <li>Choose <b>3D › Create Perspective View › Perspective Floor Overview</b> to see inside. Check the chair position, move it in plan if needed and save with <kbd>Ctrl+S</kbd>.</li>
+        </ol>
+        <p class="tip"><b>Prefer a blank page?</b> Choose <b>Blank (Imperial)</b> or <b>Blank (Metric)</b> in Built-in Plans, then <a href="#walls">draw your first room</a>. For a drawing you already have, <a href="#plans">start with an import</a>.</p>
+      </section>
+      <section id="plans">
+        <h2>Plans, imports &amp; tracing</h2>
+        <h3>Start, open and save a plan</h3>
+        <p>Use <kbd>Ctrl+N</kbd> for a new plan or <b>File › Templates › New Plan From Template</b> to choose a starting point. Try Ranch Starter for a single level or Two-Car Garage for an outbuilding. Choose <b>Edit › Dimension Units</b> to set how measurements appear.</p>
+        <p>Press <kbd>Ctrl+O</kbd> to open a project. HomeCraft saves the model, views, details and sheets in a <code>.house</code> file. Use <b>File › Save As</b> before comparing designs or rebuilding edited framing. To reuse a project setup, choose <b>File › Templates › Save as Template</b>.</p>
+        <h3>Import a .plan or .caproj file</h3>
+        <p>Choose <b>File › Open Plan</b> or drop a <code>.plan</code> or <code>.caproj</code> file on HomeCraft. For a project archive, pick one plan or import the entire project. Read the import summary for items that were skipped or approximated, then save a new <code>.house</code> file. The original stays intact. Compare each floor, stair, wall opening and roof with the original before relying on measurements.</p>
+        <h3>Import a whole Chief project</h3>
+        <p>Choose <b>File › Import › Import Chief Project</b> and select a <code>.caproj</code> archive. Review the list of plans, layouts, pictures and documents, skip anything you do not need and pick a destination folder.</p>
+        <ul>
+          <li>Each readable plan becomes its own <code>.house</code> file with its named CAD details.</li>
+          <li>Layout pages become sheets with their paper size, names, CAD, text and linked views. Any view that cannot be read becomes a labeled empty frame.</li>
+          <li>Pictures become project materials, DXF and DWG files become reusable details, and PDF and CSV files are copied beside the plans.</li>
+          <li>A text summary records what came in, what was skipped and what is missing.</li>
+        </ul>
+        <p>The original archive stays unchanged, and existing files are only replaced if you agree. Pictures and PDFs placed on layout pages, some CAD shapes and layout line styles are not read, and materials are not applied to surfaces. Check each sheet against the original.</p>
+        <h3>Trace a PDF, photo or scanned drawing</h3>
+        <ol>
+          <li>Start with a floor that has no walls. Crop the source to one straight, high-contrast floor plan. Choose <b>File › Create Floor Plan from PDF or Image</b>. Select a PDF page, PNG, JPEG, BMP or TIFF up to 64 MB.</li>
+          <li>Click both ends of a long, known dimension. Enter the actual distance in inches. For example, a 20-foot wall is <b>240</b> inches. Choose <b>Trace</b>. Use <b>Reset</b> to repeat the calibration if the scale looks wrong.</li>
+          <li>Click each proposed wall to check its ends and thickness. Skip stray lines. Use <b>Opening</b> to correct the width, change a door to a window or discard a false gap.</li>
+          <li>Choose <b>Add to Plan</b>, review the room count and confirm. Measure a second known length with <b>CAD › Dimensions › Tape Measure</b>. If the scale is wrong, undo the entire import with <kbd>Ctrl+Z</kbd> and recalibrate.</li>
+        </ol>
+        <p>Tracing runs locally and looks for up to 256 horizontal and vertical walls. Draw diagonal walls yourself and add room names and dimensions after the trace. Faint lines, labels and furniture symbols can produce false walls.</p>
+        <h3>Bring in DXF, DWG or IFC drawings</h3>
+        <p>Press <kbd>Shift+F3</kbd> to import a drawing. Choose the source units and verify a known distance. For a 2D ASCII DXF, select only the wall lines and press <kbd>Ctrl+F3</kbd> to convert them into walls. DWG needs the ODA File Converter installed in Program Files. Keep the original for comparison.</p>
+        <p>Use <b>File › Import › Import IFC (BIM)</b> for an uncompressed IFC model. Check the story heights, complex shapes, stairs and terrain after import. Some items can be simplified or omitted.</p>
+        <h3>Work with a local design assistant</h3>
+        <p>Optional for MCP users. Set the local stdio server command to the full path of <code>HomeCraft.exe</code> with the argument <code>--mcp</code>. Review your client's privacy settings before sharing drawings.</p>
+        <p><b>Edit an open drawing.</b> Choose <b>Tools › Review Assistant Changes</b> and share the whole drawing or only the current floor. The assistant can list, measure and preview items, search materials and the library, and suggest edits, additions, deletions and finishes. Return to <b>Tools › Review Assistant Changes</b> to compare before and after pictures and accept or skip each change. One undo reverses all accepted changes, and nothing changes until you approve it.</p>
+        <p>Nothing is shared until you choose it. File names, project information, pictures, prices and layouts are left out. The shared copy stays in your private app data folder, is capped at 8 MB and expires after 24 hours; choose <b>Stop sharing</b> to remove it sooner. The assistant cannot edit curved walls, mulled windows or sloped wall heights, or delete rooms.</p>
+        <p><b>Start a new floor plan.</b> Ask your client to run <code>validate_floor_plan</code>, check a PNG preview with <code>preview_floor_plan</code> and then call <code>propose_floor_plan</code>. Choose <b>File › Create Floor Plan from PDF or Image › Review latest local proposal</b> to inspect the draft as you would a trace. Only the latest proposal is kept, so save any version you want before proposing another.</p>
+      </section>
+      <section id="workspace">
+        <h2>Workspace &amp; editing</h2>
+        <h3>Find the right tool</h3>
+        <p>The active tab determines which tools you see. Click the floor plan to draw, a camera tab to navigate or a sheet to arrange pages. The <b>Child Tool Palette</b> shows related tools. Selecting an item brings up editing commands. Watch the status bar for the next click or key.</p>
+        <p>Choose <b>Customize › Tool Search</b> and type part of a name. <b>Help › Toolbar Guide</b> also shows the icon, menu path, shortcut and instructions. Select <b>Run Tool</b> to use it. Restore missing panels with <b>View › Restore Side Windows</b>.</p>
+        <h3>Navigate and select</h3>
+        <ul>
+          <li><b>Move around.</b> Roll the wheel over the area you want to see. Drag the middle button to pan. Press <kbd>F6</kbd> to fit everything, or use <b>Window › Fill Window Building Only</b> if a distant object makes the house tiny.</li>
+          <li><b>Select.</b> Press <kbd>Space</kbd> and click an object. If another item covers it, press <kbd>Tab</kbd> to cycle through objects under that point. Drag a box from empty space to select a group. Shift-click to adjust the selection.</li>
+          <li><b>Edit.</b> Drag a selection to move it. Drag an end handle to resize. Double-click or press <kbd>Ctrl+E</kbd> for exact settings. Right-click for actions that apply to that object. Press <kbd>Esc</kbd> to back out.</li>
+        </ul>
+        <h3>Place objects precisely</h3>
+        <p>Turn on <b>Edit › Snap Settings › Object Snaps</b> for endpoints, <b>Angle Snaps</b> for common directions and <b>Grid Snaps</b> for regular spacing. Hold <kbd>Ctrl</kbd> for free placement or <kbd>S</kbd> to suspend object snaps. The arrows nudge by one snap step. Shift and an arrow use the drawing grid.</p>
+        <p>In <b>Edit › Transform Objects</b>, use <b>Point to Point Move</b> to match two corners. Choose <b>Transform and Replicate</b> for an exact offset or rotation. To place a row of chairs, select one, use <b>Multiple Copy</b>, drag each copy into place and press <kbd>Esc</kbd>. Select the row and choose <b>Align and Distribute</b> to even out the gaps.</p>
+        <h3>Control layers</h3>
+        <p>Open <b>View › Active Layer Display Options</b>. Hide layers to simplify the drawing or lock them to protect objects while you edit. If something is missing or cannot be selected, check its floor, layer visibility and lock. Use <b>Tools › Layer Settings › Layer Eyedropper</b> to sample an object's layer, then <b>Layer Painter</b> to apply it to others.</p>
+      </section>
+      <section id="walls">
+        <h2>Walls, rooms &amp; openings</h2>
+        <h3>Draw a room from scratch</h3>
+        <ol>
+          <li>On a blank floor choose <b>Build › Wall › Rectangular Room</b> and drag between opposite corners. For an irregular outline, press <kbd>Shift+Q</kbd> and drag the first exterior wall instead.</li>
+          <li>For an exact wall, start drawing in the desired direction, type a length such as <code>12'6</code>, <code>150</code> inches or <code>3.2m</code>, then press <kbd>Enter</kbd>. Press <kbd>Tab</kbd> while drawing to enter coordinates.</li>
+          <li>Hold <kbd>Alt</kbd> to draw connected walls. Click each corner, snap the last end to the starting point and press <kbd>Esc</kbd>. Use <b>Build › Wall › Straight Interior Wall</b> to divide the space. Use <b>Room Divider</b> to separate areas without a visible wall.</li>
+          <li>Press <kbd>Space</kbd>, click inside a closed room and open its specifications. Set its name, type, heights and finishes. Use <b>Tools › Checks › Area Summary</b> to review the result.</li>
+        </ol>
+        <p class="tip"><b>Room missing?</b> Zoom in on the corners. Close gaps and check whether any boundary has <b>No Room Definition</b> enabled. Try <b>Build › Wall › Fix Wall Connections</b>, then <kbd>F12</kbd> to rebuild walls, floors and ceilings.</p>
+        <h3>Change the wall shape or construction</h3>
+        <p>Use <b>Build › Wall › Define Wall Types</b> to work with layers and thickness. To change one stretch, press <kbd>Ctrl+B</kbd>, click each end of that stretch, then select the new segment and edit it. Use <b>Reverse Wall Layers</b> if the outside finish faces into the room.</p>
+        <p>For a curved wall, drag between its ends, move the pointer to set the bend and click. Choose a half-wall for a low partition, a pony wall for different upper and lower sections, or a glass wall for a shower.</p>
+        <h3>Place doors and windows</h3>
+        <p>Press <kbd>Shift+E</kbd> for a hinged door or <kbd>Shift+W</kbd> for a window. Click a wall away from corners. A hinged door swings toward the side you click. Use <b>Build › Door › Change Opening/Hinge Side</b> or <b>Change Swing Side</b> to correct it. Choose <b>Doorway</b> for an open passage.</p>
+        <p>Select the opening and press <kbd>Ctrl+E</kbd> to set its size and height. To center it, select it, press <kbd>Ctrl+G</kbd> and click the wall. For a combined window, select openings in the same wall within 24 inches of each other and use <b>Build › Doors and Windows › Make Mulled Unit</b>.</p>
+        <p>For a garage door, search <b>Doors › Garage</b> in the library. Try <b>Craftsman</b>, set the width and open <b>Specialty</b> for panels and window positions. Adjust the panes in <b>Glass and hardware</b>.</p>
+        <h3>Define construction assemblies</h3>
+        <p>Choose <b>Build › Construction Assemblies</b> to define a wall, floor or roof assembly once. Its details, text, schedules and material quantities all follow that definition. You can renumber or reorder assemblies without breaking links.</p>
+        <h3>Estimate wall insulation</h3>
+        <p>Choose <b>Tools › Wall Insulation Calculator</b> to estimate a wall's effective R, RSI and U-value from its layers and framing. Start from 20 common walls or choose <b>Use Wall</b> to load one from your plan, then save, print or attach the result to a wall type. Steel stud values are approximate, and this calculator is a planning aid rather than a code compliance check.</p>
+      </section>
+      <section id="floors">
+        <h2>Floors, stairs &amp; decks</h2>
+        <h3>Add another story</h3>
+        <p>Choose <b>Build › Floor › Floor Defaults</b> to review heights, then press <kbd>Shift+X</kbd> to build a new floor. Choose how to start the floor and check its outline. Use <kbd>Shift+N</kbd> to go up and <kbd>Shift+M</kbd> to go down.</p>
+        <p>Press <kbd>F9</kbd> to see a reference floor behind the active floor. Set the two floors with <kbd>Ctrl+Shift+G</kbd>. Align shared walls, stair openings and plumbing, then turn the reference off to inspect this floor alone.</p>
+        <div class="pair">
+          <figure><a href="screenshots/first-floor.png"><img loading="lazy" src="screenshots/first-floor.png" width="2194" height="1852" alt="First floor with stairs beside the living area"></a><figcaption>First floor</figcaption></figure>
+          <figure><a href="screenshots/second-floor.png"><img loading="lazy" src="screenshots/second-floor.png" width="2194" height="1806" alt="Second floor with bedrooms around the stairs and loft"></a><figcaption>Second floor</figcaption></figure>
+        </div>
+        <h3>Connect the floors</h3>
+        <ol>
+          <li>On the lower floor press <kbd>Shift+Y</kbd> and drag in the direction of travel. Hold <kbd>Alt</kbd> to draw down instead. For a turn, choose an L-shaped, U-shaped, curved, winder or spiral stair under <b>Build › Stairs</b>.</li>
+          <li>Use <kbd>R</kbd> to rotate during placement. For a custom turn, drag a landing between flights and start a flight near its edge. Open the stair specifications to review its rise, run and width.</li>
+          <li>Select the stair and choose <b>Build › Stairs › Auto Stairwell</b>. Go upstairs and inspect the Open Below area and railings. Use a section through the stair to check clearance.</li>
+        </ol>
+        <h3>Build a foundation or outdoor space</h3>
+        <p>Use <kbd>Ctrl+Shift+U</kbd> for foundation defaults and <kbd>Ctrl+F</kbd> to generate the foundation. Check its walls and footings against the floor above. For a patio or a local pad, choose <b>Build › Slab</b> and draw its outline.</p>
+        <p>Choose <b>Build › Railing and Deck › Straight Deck Railing</b>. Start at the house, click the outside corners and end back on the wall to enclose a deck. Press <kbd>Esc</kbd>. Check planking and supports in 3D. Use <b>Deck and Porch Settings</b> to adjust the structure.</p>
+        <h3>Customize a porch and shed ceiling</h3>
+        <p>The <b>Porch</b> tool previews stairs, posts and the beam before placing them. To adjust an existing porch, select it or a railing and choose <b>Build › Railing and Deck › Porch Edges and Stairs</b>. Each edge spans the full straight run across the stair opening.</p>
+        <ul>
+          <li>On <b>Edge</b>, turn the stairs and landing or the beam on or off separately, and enter the distance from end A or B to the near edge of the opening.</li>
+          <li>On <b>Posts</b>, space posts evenly between the ends, include both ends in the count, or add, move or remove a single post. Set the post count to zero to keep only the beam.</li>
+          <li>In plan or 3D, select a tread or landing and drag the square handle on the landing along the edge to move the steps and railing opening together. Check the preview and choose <b>OK</b>, or <b>Cancel</b> to keep the original placement.</li>
+        </ul>
+        <p>For a shed porch ceiling, open <b>Room Specification › Ceiling › Vaulted (shed)</b> (or choose <b>Shed preview</b>). Pick the low edge in plan, enter a low height with either pitch or high height, choose whether walls move with the ceiling and turn on <b>Follow roof above</b> to fit under roof planes. In the section and 3D preview, red marks overlaps and gold marks uncovered gaps. Choose <b>Leave roof unchanged</b> to keep automatic roof rebuilding, or <b>Update roof to fit</b> to create or refit a manual shed roof and trim affected planes.</p>
+      </section>
+      <section id="roof">
+        <h2>Roofs &amp; framing</h2>
+        <h3>Generate a roof</h3>
+        <ol>
+          <li>Check that the exterior walls enclose the building. Press <kbd>Ctrl+R</kbd> to open <b>Build Roof</b>. Set the overhang and pitch. For example, <code>8:12</code> means an 8-inch rise over a 12-inch horizontal run.</li>
+          <li>Choose a style such as <b>Gable</b>. Review <b>Roof options</b> for floors and existing planes. Check <b>Ignore Top Floor</b> only when you want the builder to skip the highest floor.</li>
+          <li>Choose <b>Build roof planes now</b> for one pass or <b>Auto rebuild roofs</b> to follow later changes. Open a full overview and inspect the eaves, gable ends and ridge.</li>
+        </ol>
+        <p>For a mix of gables and hips, select the relevant walls, choose <b>Build › Roof › Change to Gable Walls</b> or <b>Change to Hip Walls</b>, then build with <b>Use wall settings</b>. To write a roof style back to the walls, enable <b>Update wall settings</b>, review each proposed change and choose <b>Apply All</b>.</p>
+        <h3>Draw and join roof planes</h3>
+        <p>Save a copy and turn off automatic rebuilding before making manual changes. Press <kbd>Q</kbd>, draw the baseline along the eave and click on the uphill side at the required depth. Open the plane to check pitch and height. Repeat on the facing wall.</p>
+        <p>Select one plane, press <kbd>2</kbd> and click inside the other plane. Or start <b>Build › Roof › Join Roof Planes</b> with nothing selected and click the two facing edges. If the ridge slopes unexpectedly, check both ends and the baseline angles. Even equal peak heights can produce a sloping ridge when the baselines diverge.</p>
+        <p>Use <b>Build › Roof</b> for skylights, roof holes and dormers. For a vaulted room, select the room and choose <b>Room Ceiling › Vaulted</b>. To draw your own slope, use <b>Ceiling Plane</b> and place its baseline inside the bearing wall.</p>
+        <h3>Add entry gables and roof drainage</h3>
+        <p>Select an exterior door or window and choose <b>Build › Roof › Gable Over Door or Window</b>. Review the proposed slopes, width, host wall and affected roof planes before applying. The preview notes whether the gable joins an existing eave or requires a roof rebuild, and flags hidden roofs or placement conflicts. Use <b>Delete Gable Over Opening</b> to remove it.</p>
+        <p>When you draw a manual roof plane, review each exposed eave before accepting it. To adjust drainage later, select the plane and choose <b>Build › Roof › Gutters and Downspouts</b>. Trim a gutter from end A or B, attach it to the fascia or omit it, position each downspout and choose an automatic or specific wall attachment within 48 inches. Red marks an unsupported or blocked pipe; automatic placement skips it. Choose <b>Reset eave</b> to restore automatic drainage.</p>
+        <h3>Inspect the framing</h3>
+        <p>Press <kbd>Ctrl+Shift+S</kbd> for <b>Build Framing</b>. Choose the components to build and which ones should rebuild automatically. Use <b>Build › Framing › Framing Plan View</b> to check member direction, then <b>3D › Create Perspective View › Perspective Framing Overview</b> to inspect the whole structure.</p>
+        <figure><a href="screenshots/framing.png"><img loading="lazy" src="screenshots/framing.png" width="1680" height="1092" alt="Meadow House with the wall studs and roof framing exposed"></a><figcaption>Meadow House in the framing overview.</figcaption></figure>
+        <p>Use <b>Build › Framing</b> for a joist direction line, beam, post, rafter or truss. To preserve hand edits, select members and check <b>Retain or Release Selected Framing</b> before rebuilding. Rebuilding a parent can replace edits to its members.</p>
+      </section>
+      <section id="interiors">
+        <h2>Cabinets, furniture &amp; finishes</h2>
+        <h3>Furnish a room</h3>
+        <p>Press <kbd>Ctrl+L</kbd> for the Library Browser. Search for a sofa, desk lamp or kitchen island. If a folder narrows the results, choose <b>Show All Folders</b>. Rotate and zoom the preview, select the object and click in the plan to place it. Use the dedicated building tools when you need a working opening, stair or adjustable cabinet. Items labeled <b>(Model)</b> are freestanding.</p>
+        <figure><a href="screenshots/furnished-plan.png"><img loading="lazy" src="screenshots/furnished-plan.png" width="1680" height="1092" alt="Furnished Meadow House plan with door swings and furniture outlines"></a><figcaption>Check door swings and walking space around furniture in plan view.</figcaption></figure>
+        <p>Double-click a library entry to change its dimensions before placing it. Save a preset for reuse in <b>Library › My Library</b>. Existing objects keep their sizes. To swap them, select the placed objects, right-click the new library item and choose <b>Replace Selected With This</b>.</p>
+        <p>For additional designs and commands, use <b>Tools › X18 Library</b>. Search by name, folder or type, read the hint and choose <b>Use</b>. Select an object first when applying a preset to it. Use <b>Tools › Style and Rendering Presets</b> to review and apply a coordinated palette to several selected items.</p>
+        <h3>Build a kitchen</h3>
+        <ol>
+          <li>Press <kbd>Shift+T</kbd> for base cabinets. Place them along a wall. Open a cabinet to set its width, depth and height. Use <b>Build › Cabinet › Edit Cabinet Front</b> for doors and drawers.</li>
+          <li>Use <kbd>Ctrl+T</kbd> for upper wall cabinets. Add fillers, a tall cabinet or an island from <b>Build › Cabinet</b>. Use <b>Library › Quick Place</b> for a sink, range and refrigerator.</li>
+          <li>Select the bases and choose <b>Build › Cabinet › Generate Custom Countertop</b>. Reshape the outline, use <b>Custom Counter Hole</b> where needed and drag a <b>Custom Backsplash</b> along the wall. Check the result in 3D with the cabinet doors open.</li>
+        </ol>
+        <h3>Paint surfaces and add trim</h3>
+        <p>Choose a material in the library, press <kbd>Ctrl+Alt+M</kbd> and click a surface. Alt-click samples an existing finish. Start with <b>3D › Material Painter › Component Mode</b> for one part. Switch to object, room, floor or plan mode for wider changes. Undo if more surfaces changed than intended.</p>
+        <p>Press <kbd>Shift+C</kbd> to review plan materials. Double-click a material in the browser to edit it or duplicate it for a variation. Use <b>File › Import › Import Texture as Material</b> for a custom finish. For baseboards or crown molding, select rooms and choose <b>Build › Trim Molding › Moldings of Selected Rooms</b>.</p>
+        <h3>Generate wood, masonry or tile materials</h3>
+        <p>Choose <b>3D › Materials › Material Generator</b> to create seamless wood, masonry, stone or tile finishes at real size. Pick a preset and adjust layout, sizes, joints and colors while watching the live preview. Apply the finish to your selection, paint with it or save it to your User Catalog. To revise a generated material later, run <b>Material Generator</b> again and choose <b>Edit</b> to update every surface that uses it. Raised surface texture appears in path-traced renders.</p>
+        <h3>Add an accent panel or wainscoting</h3>
+        <p>Press <kbd>Ctrl+Alt+R</kbd> and drag a rectangle on a wall in 3D for a single material region. For a continuous band, Shift-click each wall face, press <kbd>Ctrl+Shift+B</kbd>, choose the finish and set the bottom and top heights above the floor. For example, use 0 to 36 inches for a low band. Choose the target faces and confirm.</p>
+        <p>Doors and windows cut through the band. A locked wall or conflicting overlap can stop the whole batch. To repeat the finish and heights, copy a region, paste and click each new face. Finish with <kbd>Esc</kbd>.</p>
+      </section>
+      <section id="systems">
+        <h2>Electrical, plumbing &amp; HVAC</h2>
+        <h3>Lay out switches, outlets and lights</h3>
+        <p>Use <kbd>Ctrl+Shift+I</kbd> to review electrical defaults. Under <b>Build › Electrical</b>, choose an outlet or switch and click its wall. Place a light in the room. To start with a suggested arrangement, choose <b>Auto Place Outlets</b> and click inside a room. Check the result against the furniture and appliances.</p>
+        <p>Choose <b>Electrical Connection</b>, drag from a switch to a light and release. Repeat for additional lights. Select the fixtures and choose <b>Create or Edit Light Set from Selection</b> to group them. Use <b>3D › Lighting › Adjust Lights</b> to compare brightness and color with the lights on and off.</p>
+        <h3>Draw pipes and ducts</h3>
+        <ol>
+          <li>Place fixtures and registers. Under <b>Build › Plumbing and HVAC</b>, review defaults, then choose a run such as Cold Water Pipe, Drain Pipe, Supply Duct or Return Duct.</li>
+          <li>Click the start, then each bend or type a length. Hold <kbd>Shift</kbd> for 45 degrees or <kbd>Ctrl</kbd> for a free angle. Press <kbd>Esc</kbd> to finish. Click a matching end to continue.</li>
+          <li>Open the run to check its size, centerline height, length and fittings. For an automatic route, try <b>Connect Fixtures</b> or <b>Connect Registers</b>. Inspect the result in <b>3D › Camera View Options › Plumbing and HVAC X-Ray</b>.</li>
+        </ol>
+        <p class="tip">Use the model for planning. Have a qualified professional verify structural details, service routes and local requirements before construction.</p>
+      </section>
+      <section id="site">
+        <h2>Terrain &amp; landscaping</h2>
+        <h3>Set up the lot and grades</h3>
+        <ol>
+          <li>Use <b>Terrain › Property Line</b> to draw the boundary or enter survey bearings. Choose <b>Terrain › Create Terrain Perimeter</b> for the area to model. You can also select a closed CAD outline and use <b>CAD › Edit CAD › Use Selected Outline as Terrain Perimeter</b>.</li>
+          <li>In <b>Terrain › Elevation Data</b>, place points at known heights or trace elevation lines along contours. To load survey points choose <b>File › Import › Terrain Data</b> and supply CSV, TXT or XYZ with one x, y, z point per line.</li>
+          <li>Place an elevation reference point near the building to anchor the grade relative to Floor 1. Choose <b>Terrain › Build Terrain</b>, turn on <b>Show Contours</b> and check the entrances in 3D.</li>
+        </ol>
+        <p>Use <b>Terrain › Modifier</b> for a hill, valley or flat region. Add a retaining wall under <b>Terrain Wall/Curb</b>. Rebuild after edits. <b>Clear Terrain</b> removes the generated surface and contours while keeping the data for another build.</p>
+        <h3>Add paths and planting</h3>
+        <p>Choose a straight, spline or polyline driveway. Click the route from the garage to the street. Use <b>Sidewalk</b> for a footpath and <b>Garden Bed</b> to outline planting areas. For a polygon, click corners, use <kbd>Backspace</kbd> to remove the last point and <kbd>Enter</kbd> to close.</p>
+        <p>Open <b>Terrain › Plant › Plant Chooser</b>, choose a variety and place it on the site. Use <b>Grow All Plants</b> to check spacing at a larger size and <b>Plant Schedule</b> to review quantities. Fixed 3D tree models follow terrain but keep their appearance as the seasons change.</p>
+      </section>
+      <section id="cad">
+        <h2>CAD, dimensions &amp; notes</h2>
+        <h3>Draw and reshape linework</h3>
+        <p>Press <kbd>W</kbd> and drag a line, <kbd>E</kbd> for an arc, <kbd>K</kbd> to drag across a circle's diameter or <kbd>Shift+P</kbd> to draw a rectangle. For a closed shape choose <b>CAD › Lines › Polyline</b>, click each corner and finish on the first point.</p>
+        <p>Select a shape and press <kbd>3</kbd> to break it at a point. In <b>CAD › Edit CAD</b>, use <b>Offset</b> to copy a line at a fixed distance. For <b>Trim Objects</b>, select the cutting lines first and click the portions to remove. For <b>Extend Objects</b>, select the boundary first and click the lines to lengthen. Use <b>Fillet Lines</b> for a rounded corner or <b>Chamfer Lines</b> for a bevel.</p>
+        <p>To reuse a group of lines and text as one object, select the parts and choose <b>CAD › CAD Blocks › Make CAD Block</b>. Press <kbd>V</kbd> for block management. Use <b>Explode CAD Block</b> to edit its parts separately.</p>
+        <h3>Choose a dimension</h3>
+        <p>Press <kbd>Shift+A</kbd> for automatic exterior dimensions. Use <b>CAD › Automatic Dimensions</b> for interiors or to remove automatic dimensions. For individual measurements, open <b>CAD › Dimensions</b>.</p>
+        <ul>
+          <li><b>Tape Measure</b> shows the distance while you drag and leaves no mark.</li>
+          <li><b>Manual Dimension</b> picks up the objects crossed by the line. Use <b>End-to-End</b> for just the outside pair or <b>Point to Point</b> to set both ends and then place the line.</li>
+          <li><b>Interior Dimension</b> measures clear room size when you click inside. Use <b>Centerline</b> to locate centers or <b>Angular</b> to measure between two edges.</li>
+          <li><b>Baseline</b> draws a separate dimension from one origin to each point. <b>Running</b> puts those distances on one line.</li>
+        </ul>
+        <p>Use <b>Edit Extension Lines</b> to drag a measurement to the intended reference. Double-click a dimension for exact lengths. Check which object will move before accepting the change.</p>
+        <h3>Label the drawing</h3>
+        <p>Press <kbd>Y</kbd> and click where text should start. For formatted text, drag a <b>CAD › Text › Rich Text</b> box. To point to an object, press <kbd>Alt+L</kbd>, drag from the arrow tip to a bend, click where the text goes and type the note. Use angle snaps to level the leader and endpoint snaps to attach the tip.</p>
+        <p>Use <b>CAD › Text › Note</b> for a numbered note and <b>Tools › Schedules › Place Note Schedule</b> to list the wording. Mark changed areas with <b>CAD › Revision Cloud</b>.</p>
+        <h3 id="cad-use-smart-macros-and-per-view-labels">Use smart macros and per-view labels</h3>
+        <p>Choose <b>CAD › Text › Smart Macros</b> to display live sizes, framing, room, schedule and project values in notes and labels. Text updates automatically on plans, sheets, prints and DXF exports. A deleted target shows <code>[missing object]</code> and a loop shows <code>[circular macro]</code>.</p>
+        <p>To build a macro without typing names, select an object and choose <b>CAD › Text › Property Inspector</b>. Browse its live values, pick units and rounding, and choose <b>Create Macro</b>.</p>
+        <p>Choose <b>CAD › Text › Object Labels by View</b> to give each type of object different label text in plans, elevations and sections. Review the live sample before choosing <b>OK</b>.</p>
+        <h3>Track PDF redlines and review tasks</h3>
+        <p>Choose <b>CAD › Redline Manager</b> and add one or more review PDFs (up to 32 PDFs and 4,000 markups per plan; original PDFs stay unchanged and encrypted PDFs cannot be read). HomeCraft reads lines, ink, text callouts, rectangles and circles drawn on each page.</p>
+        <ol>
+          <li>Link a PDF page to a layout sheet (HomeCraft suggests matching numbers or names), or align it on a floor by matching two points.</li>
+          <li>Choose <b>Go To</b> to jump straight to the sheet or floor centered on a markup.</li>
+          <li>Track each item with a status, note, assignee and completion date. Print the correction list or export it to CSV. Markups print on sheets only if you turn that option on.</li>
+          <li>Review suggested tasks that group related markups. Merge, split or rename tasks, or update the status, note and assignee for a whole task at once.</li>
+        </ol>
+        <p>Adding a newer version of the same PDF preserves the status of existing markups.</p>
+      </section>
+      <section id="views">
+        <h2>3D views &amp; walkthroughs</h2>
+        <h3>Choose a camera</h3>
+        <p>Press <kbd>Shift+K</kbd> for a perspective of the whole house. To see inside, choose <b>3D › Create Perspective View › Perspective Floor Overview</b>. Drag to orbit and release to stop, or use <b>Spin</b> to keep turning. Middle-drag to pan and roll the wheel to zoom. Choose <b>3D › Reset to House</b> (or <b>Reset to House</b> on the camera bar) to frame the building and center rotation on it. <b>3D › Keep Camera Above Ground</b> starts on so orbits stay at or above ground level; turn it off to look from underneath. Use <b>3D › Camera View Options › Hide Camera-Facing Exterior Walls</b> to look through the near side.</p>
+        <figure><a href="screenshots/floor-overview.png"><img loading="lazy" src="screenshots/floor-overview.png" width="1680" height="1092" alt="Cutaway view of Meadow House with the kitchen, dining area, bedrooms and living room visible"></a><figcaption>Perspective Floor Overview shows how the furnished rooms connect.</figcaption></figure>
+        <p>For a view from the doorway, return to the plan, press <kbd>Shift+J</kbd> and drag from the camera position toward the subject. Hold <kbd>Shift</kbd> for any angle. Use <b>Tools › Active View › Save Active View As</b> to keep the viewpoint. Return to it through the Project Browser.</p>
+        <h3>Walk through the house or use VR</h3>
+        <p>Choose <b>3D › Create Perspective View › Walkthrough Camera</b>. Drag to look or click to capture the mouse. Walk with <kbd>W</kbd>, <kbd>A</kbd>, <kbd>S</kbd>, <kbd>D</kbd> or the arrows. Hold <kbd>Shift</kbd> to run. Press <kbd>Esc</kbd> to release the mouse and again to leave the walk.</p>
+        <p>For a compatible headset, start its OpenXR runtime, open a model view and choose <b>3D › Virtual Reality</b>. Press <kbd>Esc</kbd> to stop the session.</p>
+        <h3>Cut a section or create elevations</h3>
+        <p>Press <kbd>Shift+H</kbd> and drag a cut line across the plan. For a shallow section, press <kbd>Shift+F12</kbd> and drag from the cut to the back limit. Choose <b>3D › Create Orthographic View › Wall Elevation</b> and click near a room wall for a straight-on view. Use <b>3D › Create Auto Elevations</b> for the exterior sides.</p>
+        <h3>Set sunlight and render a still</h3>
+        <p>In <b>3D › Lighting › Sun Date, Time and Location</b>, set the site, date, time, UTC offset and north angle. Toggle shadows in <b>Camera View Options</b>. Compare <b>3D › Rendering Techniques</b> such as Standard, Clay and Physically Based from the same camera.</p>
+        <p>For a quick image use <b>File › Export › Export Picture</b>. Use <b>Path Traced Image (PNG)</b> for a still or <b>Export 360 Panorama</b> to look around from a fixed point. Start with a small preview. Increase resolution and samples once the light and framing look right.</p>
+        <h3>Record a video</h3>
+        <ol>
+          <li>In the plan choose <b>3D › Walkthroughs › Create Walkthrough Path</b>. Click along the route through doorways, use <kbd>Backspace</kbd> to correct the last point and press <kbd>Enter</kbd> to finish. You can also convert selected CAD lines.</li>
+          <li>Select the path and open <b>Walkthrough Preview</b>. Use <b>Add Key Frame</b>, click the route and press <kbd>Ctrl+E</kbd> to adjust the frame. Play the path to check turns. Press <kbd>Esc</kbd> to stop.</li>
+          <li>Choose <b>Record Walkthrough Along Path</b> to save a silent MP4. For a turn around the current target, use <b>Record Orbit Video</b>. Use even frame dimensions up to 1920 × 1080, at most 60 fps and five minutes. Windows N needs the Media Feature Pack.</li>
+        </ol>
+      </section>
+      <section id="details">
+        <h2>Saved views &amp; details</h2>
+        <h3>Save a plan view for a sheet</h3>
+        <p>Frame the area you want. Open <b>Tools › Layer Settings › Manage Saved Views</b>, copy the active layer set, give it a name such as Kitchen plan and check <b>Save floor, pan and zoom</b>. Open it from the Project Browser to return to that exact spot.</p>
+        <p>Press <kbd>Ctrl+U</kbd> and choose the linked view under <b>Plan or detail</b>. To change what appears on the sheet, use <b>Update floor, pan and zoom</b> in Manage Saved Views. Panning inside the sheet frame detaches it from the saved position.</p>
+        <h3>Make and reuse a construction detail</h3>
+        <ol>
+          <li>Select CAD geometry and text, press <kbd>Shift+V</kbd> and save the selection as a detail. To try an example, load the construction examples in <b>CAD › CAD Detail Management</b>.</li>
+          <li>Choose <b>Insert</b> for a linked instance. To revise the source, place an editable copy, change its parts, select them and choose <b>Update from selection</b> on the original. Duplicate first to keep two variations.</li>
+          <li>In <b>CAD › Detail Browser</b>, choose <b>This plan › Save to My Details</b>. Open another project, switch to <b>My Details</b> and drag the detail into the plan. This project gets its own copy.</li>
+        </ol>
+        <p>Use <b>Export</b> for a portable <code>.hcdetail</code> with resources or a full-size 2D DXF in inches. DXF turns notes into text and leaves out images and links. You can also import details from a <code>.plan</code> or <code>.caproj</code> file in the Detail Browser, choosing one floor or detail or <b>All named detail views</b> (duplicates with identical content are skipped; up to 4,096 items per view). My Details holds up to 512 details or 32 MB in your Windows profile. Export important ones before removing them.</p>
+        <h3>Link callouts and share notes</h3>
+        <p>Send a detail to layout and number it. Add <b>CAD › Text › Callout</b>, then press <kbd>Ctrl+E</kbd> to link it to a view, page or placed detail. Double-click to follow the link. A question mark means the target needs attention.</p>
+        <p>In <b>CAD › Text › Text Macro Management</b>, define a name such as <code>trim</code>. Put <code>%trim%</code> in notes to reuse the wording. For live measurements and object data, use <a href="#cad-use-smart-macros-and-per-view-labels">Smart Macros and the Property Inspector</a>. Use <b>CAD › Detail Designations</b> for floor-specific wording. On a sheet, the detail frame's floor selects the text.</p>
+        <p><b>CAD › Create Detail Sheet</b> arranges details in a numbered grid or stacked wall section. For a stack, use the same scale throughout and mark each detail's origin and the next section's starting point with construction points.</p>
+        <h3>Share office standards between projects</h3>
+        <p>Choose <b>Tools › Office Standards</b>, then <b>New Library</b> or <b>Open Library</b> in a folder your projects can reach (up to 2,000 items or 32 MB). Choose <b>Publish</b> to share templates, details, macros, wall types, construction assemblies and drawing standards from the open project.</p>
+        <p>In another project, open the same library to see what is new or changed. Compare both versions and keep the office item, the project item or both. Use <b>History</b> to restore any of the last five versions of an item. Undo reverses changes made to the open project.</p>
+      </section>
+      <section id="sheets">
+        <h2>Layout, print &amp; export</h2>
+        <h3>Make a scaled sheet</h3>
+        <ol>
+          <li>Enter the project name and other title information in <b>File › Project Information</b>. Choose <b>File › Print › Drawing Sheet Setup</b> for paper and orientation. <kbd>Alt+F3</kbd> shows the printable area on the plan.</li>
+          <li>Choose <b>File › Open Layout</b> to edit existing pages. Use <kbd>Ctrl+Shift+N</kbd> for a new layout. If prompted, keep existing pages unless you want to replace them. Use <b>Tools › Layout › Insert Page After</b> to add a sheet.</li>
+          <li>Activate your plan and press <kbd>Ctrl+U</kbd>. Choose the view and target page. Set the scale, for example 1/4 inch per foot, and position the frame on the sheet. Send elevations and 3D views from their own tabs.</li>
+          <li>Use <b>Tools › Layout › Title Block</b> and <b>Edit Page Template (Page 0)</b> for repeating information. Use <b>Layout Page Tools</b> for an image, line, callout, dimension or revision cloud. Use <kbd>Shift+N</kbd> and <kbd>Shift+M</kbd> to move between pages.</li>
+        </ol>
+        <h3>Set titles, revisions and page numbers</h3>
+        <p>In <b>File › Layout Options</b>, enable automatic titles and choose Existing, Proposed, No prefix or From file name. For example, a file ending in <code>-AB</code> uses Existing and <code>-N</code> uses Proposed. Review the exceptions for view names and layer sets. Use a frame's <b>Title</b> tab for a custom title or scale label. Hiding the label leaves the drawing scale unchanged.</p>
+        <p>Use <b>Tools › Layout › Edit Page Information</b> for individual sheets. After reordering, use <b>Renumber Pages</b> and place a <b>Layout Page Table</b> for the index. Record an issue with <b>Add Layout Revision</b> and place the <b>Layout Revision Table</b> on that page.</p>
+        <h3>Generate a complete sheet set</h3>
+        <p>Choose <b>Tools › Layout › Generate Sheet Set</b> to build a full set of pages from a template you can save and reuse. Review the page list, scales and numbers before confirming. Any pages you already created or edited stay intact, and one undo reverses the batch.</p>
+        <h3>Check drawings, revisions and renovations</h3>
+        <ul>
+          <li><b>Drawing Inspector.</b> Choose <b>Tools › Checks › Drawing Inspector</b> to find broken references, unresolved text, empty title block fields, items off the paper, missing pictures, conflicting notes, open redlines and missing prices. Choose <b>Go To</b> to fix an item or <b>Ignore</b> to leave it alone. You can also run this check automatically before printing or exporting a PDF.</li>
+          <li><b>Compare revisions.</b> Choose <b>Tools › Compare Drawing Revisions</b> to compare your drawing with its last saved copy, a backup or another <code>.house</code> file. Review differences on the drawing or as a list, and optionally place revision clouds.</li>
+          <li><b>Renovation overlay.</b> Choose <b>Tools › Renovation Overlay</b> to keep an existing condition from the current drawing or an as-built file. View existing, demolition, proposed or combined work and list material differences. Quantities are estimates and demolition is not priced.</li>
+        </ul>
+        <h3>Print or save a PDF</h3>
+        <p>Choose <b>Tools › Layout › Update Layout Views › Update All Views</b>. Press <kbd>Alt+F2</kbd> for Print Preview. Check for clipped labels, missing links and empty frames. Press <kbd>Ctrl+P</kbd> to print or choose <b>File › Export › Current Page as PDF</b> or <b>Layout Pages as PDF</b> for a set of up to 128 pages.</p>
+        <p class="tip"><b>Check the scale.</b> Print at actual size on matching paper. On a sheet drawn at 1/4 inch per foot, a 12-foot wall should measure 3 inches. Check a dimension before printing a full set.</p>
+        <h3>Share editable drawings and models</h3>
+        <ul>
+          <li><b>CAD.</b> Use <b>File › Export › Export Drawing</b> for the current view or all floors. DXF coordinates use inches. DWG conversion needs the ODA File Converter.</li>
+          <li><b>BIM.</b> Choose <b>Export IFC (BIM)</b> for IFC4 in meters. Open the result in the receiving application and compare a known length.</li>
+          <li><b>3D.</b> In <b>File › Export › 3D Model Formats</b>, choose OBJ (inches), STL (millimeters), GLB, glTF, USDZ, COLLADA or 3D Studio. Keep any companion files with the exported model.</li>
+        </ul>
+      </section>
+      <section id="costs">
+        <h2>Schedules &amp; estimates</h2>
+        <h3>List doors, windows and room finishes</h3>
+        <p>Open <b>Tools › Schedules</b> and choose a schedule such as Door Schedule. Review the entries and correct missing sizes or labels on the original objects. Choose <b>Place in Plan</b>, <b>Send to Layout</b> or CSV. Repeat for cabinets, room finishes, electrical items or plumbing fixtures as needed. Fill in panel circuit numbers manually.</p>
+        <h3>Estimate materials and costs</h3>
+        <ol>
+          <li>Choose <b>Tools › Materials List</b>. Calculate for all floors, the current floor, a room or a selection. For a kitchen remodel, select the cabinets first and calculate from the selection.</li>
+          <li>Compare quantities and units with the drawing. Enter current unit prices, extra material for waste, labor, equipment, markup and tax as appropriate. Replace built-in allowances with supplier quotes.</li>
+          <li>Press <kbd>Ctrl+M</kbd> to review the Master List. <b>Update From Master List</b> brings rates into the project. <b>Update to Master List</b> sends changes back for reuse. Check which direction you want before updating.</li>
+          <li>Recalculate after design changes. Use <b>Generate a Report</b> or <b>File › Export Materials List</b> for a CSV you can check in a spreadsheet. Save the plan along with the dated estimate.</li>
+        </ol>
+        <p>For floor and room totals use <b>Tools › Checks › Area Summary</b>. Use <b>Tools › Project Standards and Analysis</b> to compare room types, bring defaults and details into a project or add schedule and view presets.</p>
+        <h3>Import priced lists and fill missing prices</h3>
+        <p>Choose <b>Tools › Materials List › Import Priced Materials List</b> to load a CSV with quantities and prices and review every line before changing the plan. Update the plan, the Master List or both, and choose whether imported rows replace calculated lines, update only prices or add new lines. Re-importing the same file updates its lines without double-counting. Review subtotals by category, floor, supplier or accounting code, and export <b>Full estimate CSV</b> to edit in a spreadsheet and bring back in.</p>
+        <p>Choose <b>Tools › Materials List › Complete Estimate</b> to spot missing prices, quantities, units and accounting codes. HomeCraft suggests matches only from your Master List, the current project, saved lists or a price file you pick, and updates only the lines you check.</p>
+      </section>
+      <section id="settings">
+        <h2>Customization &amp; recovery</h2>
+        <h3>Make a workspace</h3>
+        <p>Arrange the side panels, choose a view and open <b>Customize › Customize Toolbars</b>. Search for a command, choose its toolbar, select <b>Add</b> and move the button into position. Choose <b>OK</b>. <b>Restore Default</b> resets the selected toolbar.</p>
+        <p>Choose <b>Customize › Workspaces</b>, name the arrangement and click <b>Save Current</b>. Choose <b>Use</b> to restore a saved layout, toolbar choices and shortcuts. You can keep up to 16 workspaces in your Windows profile.</p>
+        <p>Use <b>Customize › Import Workspace</b> to load a Chief Architect hotkey XML, <code>.toolbar</code> file, macro JSON, or a UTF-8 CSV, TSV or JSON export (or a ZIP combining them). Review ready, <b>Released</b> (built-in shortcuts replaced by imported ones) and skipped rows before confirming. When an imported shortcut clashes with one of yours, HomeCraft asks which to keep. Use <b>Map Tool</b> to point a shortcut or button to another HomeCraft command, or <b>Skip Row</b> to leave it out. Switch to the saved workspace in <b>Customize › Workspaces</b> to apply it. Supported Chief macros convert into live Smart Macros in one undo step; Ruby and other scripts never run, and skipped macros list the reason.</p>
+        <h3>Recover work</h3>
+        <p>For a recent mistake, use <kbd>Ctrl+Z</kbd> or open <b>Edit › Undo History</b>. Undo and redo share up to 50 edits. Save separate versions before major changes.</p>
+        <p>After an interruption, choose a recovery copy at startup or use <b>File › Recover Auto Save</b>. Check the newest usable drawing and save it under a new name. <b>Ignore</b> hides a copy from startup while leaving it available in the menu. <b>Cancel</b> dismisses the current prompt. <b>Delete</b> removes a copy after confirmation.</p>
+        <p>Use <b>File › Manage Auto Archives</b> to inspect archives. HomeCraft keeps up to 30 autosaves within 256 MiB. Keep separate backups of important projects. If a project approaches the 32 MiB file limit, check <b>3D › Materials › Remove Unused Textures</b> and review large imported images.</p>
+        <h3>Check for updates</h3>
+        <p>Choose <b>Help › Check for Updates</b>. Accept the download and save any open work when prompted. HomeCraft checks the file's checksum, installs the update silently and reopens automatically. Startup and daily checks are independent settings in <b>Edit › Preferences › General</b>. Setup updates the installed copy. Portable copies stay unchanged; to update one, download the <a href="https://github.com/bommerts/HomeCraft/releases/latest">latest portable app or ZIP</a>.</p>
+        <p><a href="screenshots/preferences.png">View the update settings in Preferences</a></p>
+      </section>
+      <section id="shortcuts">
+        <h2>Keyboard shortcuts</h2>
+        <p class="lead">Click the view you want to control first. The same key can draw a line in a plan, move the camera in a walkthrough or edit a layout sheet.</p>
+        <p>These are the default Windows keys for HomeCraft 0.2.4. A plus sign means press the keys together. A slash separates alternatives. To change a shortcut, open <b>Customize › Keyboard Shortcuts</b>, choose a view and find the command. Check <b>Include unassigned</b> to give a tool its first shortcut. You can also assign a two- or three-key sequence starting with a letter and separated by commas, such as <code>W, A</code> (pressed within 0.9 seconds), or separate alternative shortcuts with <code>|</code>.</p>
+        <div class="filters" hidden>
+          <label class="field"><svg><use href="#search"/></svg><input type="search" id="filter" aria-label="Filter keyboard shortcuts" placeholder="Find a key or action, e.g. Ctrl+R or roof"></label>
+          <button type="button" id="print">Print shortcuts</button>
+        </div>
+        <p id="matches" role="status"></p>
+        <div class="keygroup">
+          <h3>Files, windows and panels</h3>
+          <table aria-label="Files, windows and panels"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Ctrl+N</kbd></td><td>New plan</td></tr>
+            <tr><td><kbd>Ctrl+O</kbd></td><td>Open a plan</td></tr>
+            <tr><td><kbd>Ctrl+S</kbd></td><td>Save the project</td></tr>
+            <tr><td><kbd>Ctrl+W</kbd> / <kbd>Ctrl+F4</kbd></td><td>Close the active view</td></tr>
+            <tr><td><kbd>Ctrl+Tab</kbd></td><td>Next tab</td></tr>
+            <tr><td><kbd>Ctrl+Shift+Tab</kbd></td><td>Previous tab</td></tr>
+            <tr><td><kbd>Shift+F6</kbd></td><td>Tile views vertically</td></tr>
+            <tr><td><kbd>F7</kbd></td><td>Swap views</td></tr>
+            <tr><td><kbd>Ctrl+L</kbd></td><td>Library Browser</td></tr>
+            <tr><td><kbd>`</kbd></td><td>Active Layer Display Options (backtick)</td></tr>
+            <tr><td><kbd>~</kbd></td><td>Preferences (tilde)</td></tr>
+            <tr><td><kbd>F1</kbd></td><td>Help</td></tr>
+            <tr><td><kbd>F5</kbd></td><td>Refresh the display</td></tr>
+            <tr><td><kbd>F6</kbd></td><td>Fit the view or sheet to the window</td></tr>
+            <tr><td><kbd>NumAdd</kbd> / <kbd>NumSub</kbd></td><td>Zoom in or out with the numeric keypad plus or minus</td></tr>
+            <tr><td><kbd>Shift+Z</kbd></td><td>Zoom into a point or rectangle</td></tr>
+            <tr><td><kbd>F8</kbd></td><td>Toggle color</td></tr>
+            <tr><td><kbd>Shift+F9</kbd></td><td>Show or hide the reference grid</td></tr>
+            <tr><td><kbd>Ctrl+F9</kbd></td><td>Toggle grid snaps</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Selection and editing</h3>
+          <table aria-label="Selection and editing"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Space</kbd></td><td>Select Objects</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>Cancel, clear selection or return to the previous tool</td></tr>
+            <tr><td><kbd>Shift+Esc</kbd></td><td>Go forward to the next tool</td></tr>
+            <tr><td><kbd>Tab</kbd></td><td>Cycle through objects at the last click</td></tr>
+            <tr><td><kbd>Ctrl+E</kbd> / <kbd>Enter</kbd></td><td>Open the selected object's specifications</td></tr>
+            <tr><td><kbd>Ctrl+A</kbd></td><td>Select all visible items on the active floor</td></tr>
+            <tr><td><kbd>Ctrl+Z</kbd></td><td>Undo</td></tr>
+            <tr><td><kbd>Ctrl+Y</kbd> / <kbd>Ctrl+Shift+Z</kbd></td><td>Redo</td></tr>
+            <tr><td><kbd>Ctrl+X</kbd></td><td>Cut</td></tr>
+            <tr><td><kbd>Ctrl+C</kbd></td><td>Copy</td></tr>
+            <tr><td><kbd>Ctrl+V</kbd></td><td>Paste</td></tr>
+            <tr><td><kbd>Ctrl+Alt+V</kbd></td><td>Paste at the original position</td></tr>
+            <tr><td><kbd>Ctrl+Alt+C</kbd></td><td>Copy on the next move</td></tr>
+            <tr><td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td><td>Delete selection</td></tr>
+            <tr><td><kbd>Ctrl+Space</kbd></td><td>Open Delete Objects to remove categories by scope</td></tr>
+            <tr><td><kbd>Arrows</kbd></td><td>Nudge one snap step or scroll the plan</td></tr>
+            <tr><td><kbd>Shift+Arrows</kbd></td><td>Nudge one drawing grid step</td></tr>
+            <tr><td><kbd>Ctrl+D</kbd></td><td>Make parallel or perpendicular to a reference</td></tr>
+            <tr><td><kbd>Ctrl+G</kbd></td><td>Center an object on a wall</td></tr>
+            <tr><td><kbd>3</kbd></td><td>Add a break to a wall or selected CAD shape</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Drawing and mouse controls</h3>
+          <table aria-label="Drawing and mouse controls"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Wheel</kbd></td><td>Zoom around the pointer</td></tr>
+            <tr><td><kbd>Middle drag</kbd></td><td>Pan the plan</td></tr>
+            <tr><td><kbd>Right-click</kbd></td><td>Select and show the context menu</td></tr>
+            <tr><td><kbd>Shift+Click</kbd> / <kbd>Ctrl+Click</kbd></td><td>Add to or toggle a selection</td></tr>
+            <tr><td><kbd>Shift+Drag</kbd> / <kbd>Ctrl+Drag</kbd></td><td>Add or toggle objects in a selection box</td></tr>
+            <tr><td><kbd>Both buttons</kbd></td><td>Cancel the current action with both mouse buttons</td></tr>
+            <tr><td><kbd>Shift</kbd></td><td>Constrain angles while drawing or dragging</td></tr>
+            <tr><td><kbd>Ctrl</kbd></td><td>Temporarily bypass grid, angle and object snaps</td></tr>
+            <tr><td><kbd>S</kbd></td><td>Hold to suspend object snaps in plan</td></tr>
+            <tr><td><kbd>Alt</kbd> / <kbd>Right drag</kbd></td><td>Chain walls while drawing</td></tr>
+            <tr><td><kbd>Tab</kbd></td><td>Enter coordinates while drawing a wall</td></tr>
+            <tr><td><kbd>Enter</kbd></td><td>Apply a typed length or finish a path</td></tr>
+            <tr><td><kbd>Backspace</kbd></td><td>Remove the last sketch or path point</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Building and finishes</h3>
+          <table aria-label="Building and finishes"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Shift+Q</kbd></td><td>Straight exterior wall</td></tr>
+            <tr><td><kbd>Alt+Q</kbd></td><td>General wall defaults</td></tr>
+            <tr><td><kbd>Ctrl+B</kbd></td><td>Break wall</td></tr>
+            <tr><td><kbd>Shift+E</kbd></td><td>Hinged door</td></tr>
+            <tr><td><kbd>Shift+W</kbd></td><td>Window</td></tr>
+            <tr><td><kbd>Shift+Y</kbd></td><td>Straight stairs</td></tr>
+            <tr><td><kbd>R</kbd> / <kbd>Shift+R</kbd></td><td>Rotate stairs during placement in either direction</td></tr>
+            <tr><td><kbd>Alt</kbd></td><td>Draw stairs down</td></tr>
+            <tr><td><kbd>Shift+T</kbd></td><td>Base cabinet</td></tr>
+            <tr><td><kbd>Ctrl+T</kbd></td><td>Wall cabinet</td></tr>
+            <tr><td><kbd>Ctrl+Shift+T</kbd></td><td>Cabinet defaults</td></tr>
+            <tr><td><kbd>T</kbd></td><td>Soffit</td></tr>
+            <tr><td><kbd>Ctrl+Shift+I</kbd></td><td>Electrical defaults</td></tr>
+            <tr><td><kbd>Ctrl+Alt+M</kbd></td><td>Material Painter</td></tr>
+            <tr><td><kbd>Alt+Click</kbd></td><td>Sample a finish while painting</td></tr>
+            <tr><td><kbd>Ctrl+Alt+R</kbd></td><td>Wall material region</td></tr>
+            <tr><td><kbd>Ctrl+Shift+B</kbd></td><td>Apply a material band to selected walls</td></tr>
+            <tr><td><kbd>Shift+C</kbd></td><td>Plan materials</td></tr>
+            <tr><td><kbd>Ctrl+M</kbd></td><td>Master List for estimates</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Floors, roofs and framing</h3>
+          <table aria-label="Floors, roofs and framing"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Shift+X</kbd></td><td>Build new floor</td></tr>
+            <tr><td><kbd>Shift+N</kbd> / <kbd>PageUp</kbd></td><td>Go up one floor in plan or 3D</td></tr>
+            <tr><td><kbd>Shift+M</kbd> / <kbd>PageDown</kbd></td><td>Go down one floor in plan or 3D</td></tr>
+            <tr><td><kbd>F9</kbd></td><td>Toggle reference display</td></tr>
+            <tr><td><kbd>Ctrl+Shift+G</kbd></td><td>Change floor and reference</td></tr>
+            <tr><td><kbd>Ctrl+Shift+Y</kbd></td><td>Floor defaults</td></tr>
+            <tr><td><kbd>F12</kbd></td><td>Rebuild walls, floors and ceilings</td></tr>
+            <tr><td><kbd>Ctrl+F</kbd></td><td>Build foundation</td></tr>
+            <tr><td><kbd>Ctrl+Shift+U</kbd></td><td>Foundation defaults</td></tr>
+            <tr><td><kbd>Ctrl+R</kbd></td><td>Build roof</td></tr>
+            <tr><td><kbd>Q</kbd></td><td>Draw a roof plane</td></tr>
+            <tr><td><kbd>2</kbd></td><td>Join roof planes</td></tr>
+            <tr><td><kbd>Ctrl+Shift+S</kbd></td><td>Build framing</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>CAD, dimensions and text</h3>
+          <table aria-label="CAD, dimensions and text"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Shift+F3</kbd></td><td>Import a DXF or DWG drawing</td></tr>
+            <tr><td><kbd>Shift+F4</kbd></td><td>Export a DXF or DWG drawing</td></tr>
+            <tr><td><kbd>Ctrl+F3</kbd></td><td>Convert CAD lines to walls</td></tr>
+            <tr><td><kbd>W</kbd></td><td>Draw line</td></tr>
+            <tr><td><kbd>E</kbd></td><td>Draw arc</td></tr>
+            <tr><td><kbd>K</kbd></td><td>Draw circle</td></tr>
+            <tr><td><kbd>Shift+P</kbd></td><td>Draw rectangular polyline</td></tr>
+            <tr><td><kbd>Shift+A</kbd></td><td>Automatic exterior dimensions</td></tr>
+            <tr><td><kbd>Y</kbd></td><td>Text</td></tr>
+            <tr><td><kbd>Alt+L</kbd></td><td>Leader line</td></tr>
+            <tr><td><kbd>Alt+A</kbd></td><td>Text line with arrow</td></tr>
+            <tr><td><kbd>V</kbd></td><td>CAD block management</td></tr>
+            <tr><td><kbd>Shift+V</kbd></td><td>CAD detail management</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Cameras and overviews</h3>
+          <table aria-label="Cameras and overviews"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Shift+J</kbd></td><td>Draw a full camera in plan</td></tr>
+            <tr><td><kbd>Shift+K</kbd></td><td>Perspective full overview</td></tr>
+            <tr><td><kbd>H</kbd></td><td>Orthographic full overview</td></tr>
+            <tr><td><kbd>Shift+G</kbd></td><td>Orthographic floor overview</td></tr>
+            <tr><td><kbd>Shift+H</kbd></td><td>Cross section or elevation</td></tr>
+            <tr><td><kbd>Shift+F12</kbd></td><td>Back clipped cross section</td></tr>
+            <tr><td><kbd>Ctrl+1</kbd></td><td>3D view defaults</td></tr>
+            <tr><td><kbd>Ctrl+Alt+S</kbd></td><td>Start camera spin. Esc stops it</td></tr>
+            <tr><td><kbd>Alt+O</kbd></td><td>Mouse orbit</td></tr>
+            <tr><td><kbd>Alt+P</kbd></td><td>Mouse pan</td></tr>
+            <tr><td><kbd>Alt+D</kbd></td><td>Mouse dolly</td></tr>
+            <tr><td><kbd>Alt+T</kbd></td><td>Mouse tilt</td></tr>
+            <tr><td><kbd>Alt+Shift+O</kbd></td><td>Keyboard orbit with arrow keys</td></tr>
+            <tr><td><kbd>Alt+Shift+P</kbd></td><td>Keyboard pan with arrow keys</td></tr>
+            <tr><td><kbd>Alt+Shift+D</kbd></td><td>Keyboard dolly with arrow keys</td></tr>
+            <tr><td><kbd>Alt+Shift+T</kbd></td><td>Keyboard tilt with arrow keys</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>3D camera movement</h3>
+          <table aria-label="3D camera movement"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>F</kbd></td><td>Move forward</td></tr>
+            <tr><td><kbd>B</kbd> / <kbd>Shift+B</kbd></td><td>Move back</td></tr>
+            <tr><td><kbd>L</kbd> / <kbd>Shift+L</kbd></td><td>Move left</td></tr>
+            <tr><td><kbd>R</kbd> / <kbd>Shift+R</kbd></td><td>Move right</td></tr>
+            <tr><td><kbd>U</kbd> / <kbd>Shift+U</kbd></td><td>Move up</td></tr>
+            <tr><td><kbd>D</kbd> / <kbd>Shift+D</kbd></td><td>Move down</td></tr>
+            <tr><td><kbd>I</kbd> / <kbd>Shift+I</kbd></td><td>Move in toward the target</td></tr>
+            <tr><td><kbd>O</kbd> / <kbd>Shift+O</kbd></td><td>Move out from the target</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Walkthrough</h3>
+          <table aria-label="Walkthrough"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>W</kbd> / <kbd>S</kbd></td><td>Walk forward or backward</td></tr>
+            <tr><td><kbd>A</kbd> / <kbd>D</kbd></td><td>Move left or right</td></tr>
+            <tr><td><kbd>Arrows</kbd></td><td>Move in a walkthrough</td></tr>
+            <tr><td><kbd>Shift</kbd></td><td>Hold while walking to run</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>Release the mouse, exit a walk or stop playback</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Layout and printing</h3>
+          <table aria-label="Layout and printing"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Ctrl+Shift+N</kbd></td><td>New layout</td></tr>
+            <tr><td><kbd>Ctrl+U</kbd></td><td>Send the active view to layout</td></tr>
+            <tr><td><kbd>Alt+F3</kbd></td><td>Show the drawing sheet on the plan</td></tr>
+            <tr><td><kbd>Shift+N</kbd></td><td>Previous layout page</td></tr>
+            <tr><td><kbd>Shift+M</kbd></td><td>Next layout page</td></tr>
+            <tr><td><kbd>Y</kbd></td><td>Layout text</td></tr>
+            <tr><td><kbd>W</kbd></td><td>Layout line</td></tr>
+            <tr><td><kbd>Shift+P</kbd></td><td>Layout rectangle</td></tr>
+            <tr><td><kbd>K</kbd></td><td>Layout circle or oval</td></tr>
+            <tr><td><kbd>F6</kbd></td><td>Fit the sheet</td></tr>
+            <tr><td><kbd>Alt+F2</kbd></td><td>Print preview</td></tr>
+            <tr><td><kbd>Ctrl+P</kbd></td><td>Print</td></tr>
+          </tbody></table>
+        </div>
+        <div class="keygroup">
+          <h3>Classic preset additions</h3>
+          <p>In <b>Edit › Preferences › Edit › Keyboard shortcuts</b>, select <b>Classic HomeCraft keys</b> to use these additional bindings. Camera controls take priority in 3D.</p>
+          <table aria-label="Classic preset additions"><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody>
+            <tr><td><kbd>Home</kbd></td><td>Fit plan</td></tr>
+            <tr><td><kbd>I</kbd></td><td>Interior wall in plan</td></tr>
+            <tr><td><kbd>D</kbd></td><td>Hinged door in plan</td></tr>
+            <tr><td><kbd>N</kbd></td><td>Window in plan</td></tr>
+            <tr><td><kbd>O</kbd></td><td>Doorway in plan</td></tr>
+            <tr><td><kbd>B</kbd></td><td>Base cabinet in plan</td></tr>
+            <tr><td><kbd>R</kbd> / <kbd>Shift+R</kbd></td><td>Rotate placement or selection 90 degrees in plan</td></tr>
+            <tr><td><kbd>4</kbd></td><td>Walkthrough</td></tr>
+            <tr><td><kbd>5</kbd></td><td>Layout</td></tr>
+          </tbody></table>
+        </div>
+      </section>
+      <a class="up" href="#top">↑ Back to top</a>
+    </article>
+  </div>
+</main>
+<footer><div class="wrap"><a href="https://bommerts.com/">bommerts</a><span>HomeCraft 0.2.4 for Windows</span><a href="https://github.com/bommerts/HomeCraft">Source code</a><a href="https://github.com/bommerts/HomeCraft/blob/main/LICENSE">GPL v3</a></div></footer>
+</body>
+</html>

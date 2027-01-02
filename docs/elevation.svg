@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 740 442" fill="none" stroke="#c0e5ff" stroke-width="1.4" stroke-linejoin="round">
+  <title>Front elevation of a two-story home with a gabled porch and garage</title>
+  <defs>
+    <pattern id="siding" width="10" height="6" patternUnits="userSpaceOnUse">
+      <rect width="10" height="6" fill="#113863" stroke="none"/>
+      <path d="M0 1h10" stroke="#73b5ed" stroke-width=".65"/>
+    </pattern>
+    <pattern id="shingles" width="16" height="8" patternUnits="userSpaceOnUse">
+      <rect width="16" height="8" stroke="none" fill="#10345b"/>
+      <path d="M0 0h16M0 4h16M5 0v4m8 0v4" stroke="#69abe5" stroke-width=".55"/>
+    </pattern>
+    <pattern id="seam" width="14" height="20" patternUnits="userSpaceOnUse" patternTransform="skewX(-13)">
+      <rect width="14" height="20" fill="#144270" stroke="none"/>
+      <path d="M1 0v20" stroke="#92ceff"/>
+    </pattern>
+    <pattern id="brick" width="24" height="12" patternUnits="userSpaceOnUse">
+      <path d="M0 1h24M0 7h24M4 1v6m12 0v6" stroke="#87b6da" stroke-width=".85"/>
+    </pattern>
+    <g id="sash">
+      <rect width="33" height="64" fill="#102c4d"/>
+      <path d="M3 3h27v57H3zM3 32h27m-27 2h27M16 3v29M3 17h27" stroke-width="1"/>
+      <path d="M6 54l14-14M12 54l8-8" stroke="#6298c9" stroke-width=".7"/>
+      <path d="M-2 64h37v3H-2zM-2-3h37v3H-2z" fill="#265585"/>
+    </g>
+    <g id="pair"><use xlink:href="#sash"/><use xlink:href="#sash" x="33"/></g>
+    <g id="pillar">
+      <path d="M-3 0h22v5H-3zM0 5h16l2 65H-2zM-5 70h26v5H-5z" fill="#224e7b"/>
+      <path d="M3 6L2 69m11-63 1 63" stroke="#7caad8"/>
+      <path d="M-3 75h22v31H-3z" fill="#11325b"/><path d="M-3 75h22v31H-3z" fill="url(#brick)"/>
+    </g>
+    <g id="panel" fill="#102f55">
+      <path d="M0 0h39v20H0zM3 3h33v14H3z" stroke-width="1"/>
+    </g>
+    <g id="bay">
+      <use xlink:href="#panel"/><path d="M19 3v14M3 10h33" stroke-width=".8"/>
+      <use xlink:href="#panel" y="23"/><use xlink:href="#panel" y="46"/><use xlink:href="#panel" y="69"/>
+    </g>
+    <g id="pine" stroke="#80bae5" stroke-width="1.15">
+      <path d="M0 0v-156m0-26 -6 24 3-1-9 13 5-2-10 22 7-3-15 24 10-3-18 28 13-6-21 28 13-3-17 23 13-4-19 25 17-3-9 9 19-5-2 4 26-7 23 7-4-6 23 5-10-11 17 3-20-24 14 3-19-22 12 2-20-26 10 3-17-24 9 3-15-24 6 3-10-21 4 2-9-16 3 1z"/>
+      <path d="M0-43l29 19M0-62l26 19M0-79l19 15M0-96l16 12M0-120l11 10M0-143l7 6M0-36l-26 14M0-54l-34 21M0-69l-27 16M0-91l-18 15M0-113l-12 11M0-133l-7 8"/>
+    </g>
+    <g id="bush" stroke-width="1.1"><path fill="#10345b" d="M0 0q-5-9 3-12-3-9 8-10 6-11 14-3 13-7 16 5 10 2 8 13 4 2 1 7z"/><path d="M5-7l4-5 4 1 7-7 6 4 5-3 6 4m-20 9 6-4 6 3 6-3 7 4"/></g>
+    <path id="tick" d="M-4 4l8-8" stroke-width="2.4"/>
+  </defs>
+  <g stroke="#65ace7" opacity=".85" stroke-width=".9">
+    <path d="M20 68h651M25 201h678M8 235h688M80 21v389m608-226v221M442 32v382M261 31v375" stroke-dasharray="13 5 2 5"/>
+    <path d="M50 58v313M39 359h676M92 349v58m564-59v59m-229-52v55M78 390h593"/>
+    <use xlink:href="#tick" x="50" y="68"/><use xlink:href="#tick" x="50" y="359"/>
+    <use xlink:href="#tick" x="92" y="390"/><use xlink:href="#tick" x="427" y="390"/><use xlink:href="#tick" x="656" y="390"/>
+  </g>
+  <g fill="#a2d6ff" stroke="none" font-family="Consolas, monospace" font-size="13" text-anchor="middle">
+    <text transform="translate(42 213) rotate(-90)">28'-0"</text><text x="259" y="383">32'-0"</text><text x="542" y="383">22'-0"</text>
+  </g>
+  <use xlink:href="#pine" transform="translate(100 358) scale(1 1.22)"/>
+  <use xlink:href="#pine" transform="translate(668 357) scale(.98 1.04)"/>
+  <use xlink:href="#pine" transform="translate(703 359) scale(.67)"/>
+  <path d="M372 110V47h34v72z" fill="#13375c"/><path d="M372 110V47h34v72z" fill="url(#brick)"/>
+  <path d="M369 41h40v7h-40zM376 41v-7h11v7m5 0v-7h10v7" fill="#12345c"/>
+  <path d="M92 151h372v208H92z" fill="url(#siding)"/>
+  <path d="M74 154l92-86h295l85 86z" fill="url(#shingles)"/>
+  <path d="M74 154h472v6H74z" fill="#255384"/>
+  <path d="M272 160v45m7-45v45m164-45v45m7-45v45"/>
+  <use xlink:href="#sash" transform="translate(309 167) scale(.83)"/><use xlink:href="#sash" transform="translate(375 167) scale(.83)"/>
+  <path d="M92 359V147l96-88 96 88v212z" fill="url(#siding)"/>
+  <path d="M74 158L188 50l114 108-5 5L188 61 79 163z" fill="#285980" stroke-width="2"/>
+  <path d="M91 160l97-92 97 92M93 160h190M99 153v172m178-172v172"/>
+  <path d="M134 115h108m-54-47v47m-35 0 35-23 35 23" stroke-width="2"/>
+  <use xlink:href="#sash" x="138" y="138"/><use xlink:href="#sash" x="171" y="138"/><use xlink:href="#sash" x="204" y="138"/>
+  <path d="M410 236l61-98h91l108 98z" fill="url(#shingles)"/>
+  <path d="M427 359V224l116-97 113 97v135z" fill="url(#siding)"/>
+  <path d="M402 235l141-117 134 117-5 5-129-112-136 112z" fill="#285980" stroke-width="2"/>
+  <path d="M421 234l122-101 116 101M428 236h228M431 243h220v116H431z" fill="#11325b"/>
+  <path d="M431 243h220v116H431z" fill="url(#brick)"/>
+  <path d="M487 179h106m-50-46v46m-36 0 36-21 33 21" stroke-width="2"/>
+  <path d="M525 190h36v25h-36z" fill="#102b4d"/><path d="M529 195h28m-28 5h28m-28 5h28m-28 5h28"/>
+  <path d="M449 359V252h184v107z" fill="#1a416c"/><path d="M453 359V257h176v102"/>
+  <use xlink:href="#bay" x="458" y="263"/><use xlink:href="#bay" x="501" y="263"/><use xlink:href="#bay" x="544" y="263"/><use xlink:href="#bay" x="587" y="263"/>
+  <path d="M86 244l24-34h309l12 34z" fill="url(#seam)"/><path d="M86 244h345v7H86z" fill="#244d79"/>
+  <path d="M103 251h317v91H103z" fill="url(#siding)"/>
+  <use xlink:href="#pair" x="147" y="263"/>
+  <path d="M279 344v-88h85v88zM297 344v-83h49v83z" fill="#102b4d"/>
+  <path d="M284 262h9v61h-9zM350 262h9v61h-9zM302 265h39v35h-39zM315 265v35m13-35v35m-26-17h39m-39 24h39v30h-39zM334 303h6"/>
+  <path d="M90 344h336v15H90z" fill="url(#brick)"/><path d="M88 342h340v4H88z" fill="#285980"/>
+  <use xlink:href="#pillar" x="99" y="238"/><use xlink:href="#pillar" x="248" y="238"/><use xlink:href="#pillar" x="383" y="238"/>
+  <path d="M229 241l94-67 94 67z" fill="url(#siding)"/>
+  <path d="M225 239l98-72 98 72-4 5-94-69-94 69z" fill="#29547a" stroke-width="2"/>
+  <path d="M245 238h156m-158 6h162m-82-68v62m-68 0 68-36 68 36m-103 0 35-36 35 36" stroke-width="2"/>
+  <path d="M271 346h103v5H271zM265 351h115v4H265zM260 355h125v4H260z" fill="#193b64"/>
+  <g stroke="#91c7ee"><use xlink:href="#bush" x="57" y="358"/><use xlink:href="#bush" x="99" y="358"/><use xlink:href="#bush" x="140" y="358"/><use xlink:href="#bush" x="180" y="358"/><use xlink:href="#bush" x="394" y="358"/><use xlink:href="#bush" x="635" y="358"/></g>
+  <path d="M15 359h712" stroke-width="2"/><path d="M50 363h172m-43 4h90m134-4h227m-54 4h116M28 355h12m646-1h35"/>
+</svg>
